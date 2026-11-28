@@ -1,5 +1,10 @@
 # Rust successor — M6 plan (cutover)
 
+Status 2026-11-28, evening: **M6d and M6e done** ([RUST-M6-PROGRESS.md](RUST-M6-PROGRESS.md)).
+Every router backend names a workload, including `qwen3coder30b` through
+the new llm-router `llmctl_next_load` handoff. Next: M6f, the switch to
+the cutover state per host (mbp2, m5, workstation).
+
 Status 2026-11-28: **M6c passed** twice from a fresh container
 ([RUST-M6-REHEARSAL.md](RUST-M6-REHEARSAL.md)). One change for this plan:
 in R2, run `catalog export` before step 3 stops the agent (the export asks

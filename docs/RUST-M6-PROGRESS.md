@@ -2,16 +2,16 @@
 
 Work log for [RUST-M6-PLAN.md](RUST-M6-PLAN.md). Newest status first.
 
-**Status 2026-11-28, evening:** **M6e mostly done.** Left: the `dsv41`
-round trip (its weights are in cold storage; `dsv41 restore` first) and
-the m5 `llama-swap` intent (item 4).
+**Status 2026-11-28, evening:** **M6e done** (owner: "Finish the two open
+items then commit and push"). Every router backend names a workload; audit
+`--unexplained` 0 after each round trip. Next: M6f.
 
 | Item | Result |
 |---|---|
-| 1 Lanes | `glm53` (readiness 900, raised to 1500 after an 849 s cold load), `flash-uncensored` (1800), `dsv41` (3600) adopted while stopped with `--allow-unverified` (a stopped unit cannot prove its model; the round trip does); `llmctl_next:` on their router backends (llm-router `a0452a4`, `56e0c12`); units added to `llmctl_next.units` (7 -> 11, with `vllm-engine2`). Round trips through llm-router (`longjob --router`, forced operator switches): `flash-uncensored` in 326 s, request OK, back 111 s; `glm53` in 849 s, request OK, back 116 s; `dsv41` not run |
+| 1 Lanes | `glm53` (readiness 900, raised to 1500 after an 849 s cold load), `flash-uncensored` (1800), `dsv41` (3600) adopted while stopped with `--allow-unverified` (a stopped unit cannot prove its model; the round trip does); `llmctl_next:` on their router backends (llm-router `a0452a4`, `56e0c12`); units added to `llmctl_next.units` (7 -> 11, with `vllm-engine2`). Round trips through llm-router (`longjob --router`, forced operator switches): `flash-uncensored` in 326 s, request OK, back 111 s; `glm53` in 849 s, request OK, back 116 s; `dsv41` (after `dsv41 restore`, 20 min) in 292 s, request OK, back 109 s, then `dsv41 archive --yes` (the owner's cold storage of 2026-11-17 kept) |
 | 2 `vllm-engine2` | adopted as a stopped workload (GPU 1, readiness 600), manual stop recorded |
 | 3 `qwen3coder30b` | llm-router `llmctl_next_load` (`1ddcdf2`, 5 tests): after `run ollama-gpu1` the router asks `llmctl-next load ollama-gpu1 qwen3-coder:30b --wait`; a failed load fails the switch and never runs the script. Catalog `estimated_vram_gb: 24` for `qwen3-coder:30b` (the first try was refused: no measured need, no estimate). Round trip: in 29 s (operations `Run ollama-gpu1`, `Load ollama-gpu1`), request OK, back 93 s |
-| 4 Intents | `llamacpp-router` and `vllm-engine2`: manual stop (no effect); `llmster` already manual; m5 `llama-swap` still `none` (no intent-only verb; a restart in a window sets it) |
+| 4 Intents | `llamacpp-router` and `vllm-engine2`: manual stop (no effect); `llmster` already manual; m5 `llama-swap` `running` (one `run llama-swap --wait` through the agent: stop and start, the loaded lane `mimo9b-m5` came back on its next request) |
 
 Found on the way:
 
