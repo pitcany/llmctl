@@ -1,5 +1,9 @@
 # Rust successor — M6 plan (cutover)
 
+Status 2026-11-28, night: **M6f done: the cutover state is on all three
+hosts** ([RUST-M6-PROGRESS.md](RUST-M6-PROGRESS.md)). M6g, the
+seven-day acceptance window, starts now.
+
 Status 2026-11-28, evening: **M6d and M6e done** ([RUST-M6-PROGRESS.md](RUST-M6-PROGRESS.md)).
 Every router backend names a workload, including `qwen3coder30b` through
 the new llm-router `llmctl_next_load` handoff. Next: M6f, the switch to

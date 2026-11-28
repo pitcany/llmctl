@@ -2,6 +2,37 @@
 
 Work log for [RUST-M6-PLAN.md](RUST-M6-PLAN.md). Newest status first.
 
+**Status 2026-11-28, night:** **M6f done** (owner: "Do M6f"). The cutover
+state is on, in the order mbp2, m5, workstation. Per host: signature
+"before" = "after" = the agent record (mbp2 `sha256:882624d7…`, m5
+`16e77500…`, workstation `59535f27…`); no engine pid changed because of
+the switch; catalog import only `present` rows (8 / 14 / 54, no new);
+history 34 rows on the workstation; `catalog export` gives back the
+bundle's 74 rows by id. Drills (M6f step 9) passed: Mac start and stop of
+a lane through Mac llmctl is one agent `LaneSwap` each, and refused with
+the agent down (both Macs); `llm-unit` on a unit not enrolled refused
+(exit 5); `LLMCTL_NEXT_DISABLED=1` refused (`llm-unit` exit 4, Python
+exit 1); a Python-guard stop of the stopped `ollama-gpu1` is one agent
+operation with no effect; a router switch with the agent down fails with
+"nothing changed"; a raw stop of the disposable enrolled unit `m6f-drill`
+is one audit finding, and `llm-heal` reports it and repairs nothing. Live
+R1 drills: mbp2 (settings and mac-heal back, one legacy write straight to
+llama-swap, forward again) and workstation (settings, router, heal back;
+one delegated write; forward again). Audit `--all --unexplained` since
+the cutover: 1, the planned drill finding.
+
+Findings: (1) `history import` gives a Python session row to whichever
+host imports it (sessions have no host column), so the two workstation
+sessions are also on m5 and mbp2 as read-only rows; import history on the
+workstation only. (2) `preset list` cannot name a workload and shows
+every preset `unlinked` since `vllm-engine2` is a second vLLM workload;
+the Python guard and the router pass the workload, so runs work. (3)
+Python `llmctl stop` refuses a unit that is not serving before any write,
+so the drill on a stopped unit runs through `llm-unit` (the same guard).
+
+Records and the reversal: `~/AI/docs/RUNBOOK.md`, entry of 2026-11-28
+(M6f). Next: M6g, the seven-day acceptance window.
+
 **Status 2026-11-28, evening:** **M6e done** (owner: "Finish the two open
 items then commit and push"). Every router backend names a workload; audit
 `--unexplained` 0 after each round trip. Next: M6f.
