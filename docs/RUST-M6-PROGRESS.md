@@ -2,6 +2,23 @@
 
 Work log for [RUST-M6-PLAN.md](RUST-M6-PLAN.md). Newest status first.
 
+**Status 2026-11-28, later:** **M6d done** (owner: "Let's do M6d"). The
+M6 build runs on all three hosts with every switch off: llmctl-next 0.2.0
+at `f8c27bb`, protocol 1 (workstation sha256 `212d198ca3e2ed30…`, swapped
+under the host lock; mbp2 and m5 `1df4062538e7a6d7…`, built on mbp2).
+`~/.local/state/llmctl-next` is a symlink to `llmctl-next-m4a` (decision
+3) and holds the copied `hosts.json` and `hosts/`. Python llmctl
+`f8c27bb` in `~/AI/.venv` (llmctl-api restarted, pin moved); `~/AI` at
+`f26006d2`, llm-router at `ca42338` (restarted idle), `mac-heal` files on
+both Macs, Mac `~/local-llm` `19d46dc`. Checks: journals 150 / 19 / 50
+unchanged; serving signature unchanged (`sha256:d659839ce2b86107`);
+`audit --all --unexplained` 0; one delegated write through `llm-unit`
+(one agent operation, no effect); a router switch to the active backend
+answers `already_active`. Not run: a real router switch (tutor downtime).
+Record and rollback: `~/AI/docs/RUNBOOK.md`, entry of 2026-11-28; backups
+in `<data dir>/deploy-backups/2026-11-28-f8c27bb/`. Next: M6e (adopt what
+no agent owns).
+
 **Status 2026-11-28:** M6c passed: the cutover, R1 and R2 ran twice in a
 row from a fresh Debian 12 container, 75 of 75 checks each at `fb4a2cc`
 ([RUST-M6-REHEARSAL.md](RUST-M6-REHEARSAL.md), `scripts/rehearsal_m6c.sh`).
