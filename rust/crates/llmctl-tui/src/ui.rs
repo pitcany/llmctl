@@ -114,8 +114,9 @@ fn action_hints(app: &App) -> &'static str {
         Screen::Catalog if app.catalog_rows().get(app.catalog_sel).is_none() => "/ search · s scan · r refresh",
         Screen::Catalog if app.read_only && matches!(app.catalog_rows().get(app.catalog_sel), Some(CatalogRow::Found { .. })) =>
             "/ search · s scan · ↑↓ select",
-        Screen::Catalog if app.read_only => "/ search · Enter related workload · s scan · ↑↓ select",
-        Screen::Ops if app.read_only => "↑↓ select · r refresh · ? help",
+        Screen::Catalog if app.read_only => "/ search · s scan · ↑↓ select",
+        Screen::Ops if app.ops.is_empty() => "r refresh · ? help",
+        Screen::Ops if app.read_only => "↑↓ operation · l service logs · PgUp/PgDn details · r refresh",
         Screen::Hosts => match app.host_rows().get(app.hosts_sel) {
             Some(HostRow::Engine { .. }) => "Enter show models · ↑↓ select engine · r refresh · ? help",
             Some(HostRow::Model { owner: None, .. }) => "↑↓ select model · Esc engines · r refresh",
@@ -138,19 +139,19 @@ fn action_hints(app: &App) -> &'static str {
         },
         Screen::Ops => match app.ops.get(app.ops_sel) {
             Some((h, o)) if !app.host_stale(h) && !o.status.is_terminal() => {
-                "↑↓ select · C cancel · r refresh"
+                "↑↓ operation · l service logs · PgUp/PgDn details · C cancel · r refresh"
             }
-            Some((h, o)) if !app.host_stale(h) && !o.acknowledged => "↑↓ select · A acknowledge · r refresh",
-            _ => "↑↓ select · r refresh",
+            Some((h, o)) if !app.host_stale(h) && !o.acknowledged => "↑↓ operation · l service logs · PgUp/PgDn details · A acknowledge · r refresh",
+            _ => "↑↓ operation · l service logs · PgUp/PgDn details · r refresh",
         },
-        Screen::Logs => "↑↓ pick · enter open · f follow · PgUp/PgDn scroll · End newest · q quit",
+        Screen::Logs => "↑↓ select source · Enter open · f pause/follow · PgUp/PgDn scroll · End live",
         Screen::Gpu => "↑↓ / PgUp/PgDn scroll · Home/End · r refresh",
-        Screen::Audit => "r refresh · ? help · q quit",
+        Screen::Audit => "↑↓ select event · Enter details · r refresh · ? help",
         Screen::Catalog => match app.catalog_rows().get(app.catalog_sel) {
             Some(CatalogRow::Model {
                 model, stale: false, ..
-            }) if model.enabled => "/ search · Enter workload · D disable · s scan",
-            Some(CatalogRow::Model { stale: false, .. }) => "/ search · Enter workload · E enable · s scan",
+            }) if model.enabled => "/ search · D disable · s scan · ↑↓ select",
+            Some(CatalogRow::Model { stale: false, .. }) => "/ search · E enable · s scan · ↑↓ select",
             Some(CatalogRow::Found { stale: false, .. }) => "/ search · R record weight · s scan",
             _ => "/ search · s scan · r refresh",
         },
@@ -528,10 +529,8 @@ fn op_line(app: &App, host: &str, op: &OperationView) -> Line<'static> {
 
 fn op_detail(app: &App, host: &str, op: &OperationView) -> Vec<Line<'static>> {
     let mut lines = vec![
-        Line::styled(format!("operation {} on {host}", op.id), BOLD),
-        Line::raw(format!("key {}", op.idempotency_key)),
         Line::raw(format!(
-            "{} {} — {}  (updated {})",
+            "{host} · {} {} — {}  (updated {})",
             op.kind,
             op.workload,
             op.status,
@@ -632,9 +631,11 @@ fn op_detail(app: &App, host: &str, op: &OperationView) -> Vec<Line<'static>> {
     if let Some(r) = &op.recovery {
         lines.push(Line::styled(format!("recovery: {}", compact(r)), STALE));
     }
-    if !op.acknowledged && matches!(op.status.as_str(), "needs_attention" | "interrupted") {
+    if !app.read_only && !op.acknowledged && matches!(op.status.as_str(), "needs_attention" | "interrupted") {
         lines.push(Line::styled("not acknowledged: A acknowledges (after a look)", BAD));
     }
+    lines.push(Line::styled(format!("Operation ID: {}", op.id), DIM));
+    lines.push(Line::styled(format!("Request deduplication key: {}", op.idempotency_key), DIM));
     lines
 }
 
@@ -661,10 +662,12 @@ fn draw_ops(f: &mut Frame, app: &App, area: Rect) {
         None if errors > 0 => vec![Line::styled("some hosts did not answer (see above)", STALE)],
         None => vec![Line::styled("nothing selected", DIM)],
     };
-    f.render_widget(
-        Paragraph::new(detail).block(boxed(" Details ".into())).wrap(Wrap { trim: false }),
-        parts[1],
-    );
+    let inner = parts[1].inner(ratatui::layout::Margin::new(1, 1));
+    let paragraph = Paragraph::new(detail).wrap(Wrap { trim: false });
+    let max = paragraph.line_count(inner.width).saturating_sub(inner.height as usize).min(u16::MAX as usize) as u16;
+    app.ops_max.set(max);
+    app.ops_page.set(inner.height.saturating_sub(1));
+    f.render_widget(paragraph.block(boxed(" Details ".into())).scroll((app.ops_scroll.min(max), 0)), parts[1]);
 }
 
 /// " · m5 STALE, skipped" for screens that ask only reachable hosts.
@@ -682,18 +685,19 @@ fn stale_note(app: &App) -> String {
 fn draw_logs(f: &mut Frame, app: &App, area: Rect) {
     let parts = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(40), Constraint::Min(10)])
+        .constraints([Constraint::Length((area.width / 3).min(40)), Constraint::Min(10)])
         .split(area);
     let targets = app.log_targets();
     let mut items: Vec<ListItem> = targets
         .iter()
         .map(|t| {
             let label = match &t.lane {
-                Some(l) => format!("    lane {}", truncate(l, 24)),
-                None => format!("{:<12} {}", truncate(&t.host, 12), truncate(&t.workload, 24)),
+                Some(lane) => format!("  lane {lane}"),
+                None if parts[0].width < 38 => format!("{}\n  {}", t.host, t.workload),
+                None => format!("{} · {}", t.host, t.workload),
             };
             let style = if app.logs.target.as_ref() == Some(t) { BOLD } else { Style::new() };
-            ListItem::new(Line::styled(label, style))
+            ListItem::new(label).style(style)
         })
         .collect();
     if items.is_empty() {
@@ -702,37 +706,56 @@ fn draw_logs(f: &mut Frame, app: &App, area: Rect) {
     let mut state = ListState::default()
         .with_selected((app.logs.picker_sel < targets.len()).then_some(app.logs.picker_sel));
     f.render_stateful_widget(
-        List::new(items).block(boxed(" Pick ".into())).highlight_style(SEL),
+        List::new(items).block(boxed(" Select source ".into())).highlight_symbol("→ ").highlight_style(SEL),
         parts[0],
         &mut state,
     );
 
     let title = match &app.logs.target {
         Some(t) => format!(
-            " {} · {} ",
+            " Open: {} · {} ",
             t.label(),
             if app.logs.follow { "following" } else { "paused" }
         ),
         None => " Logs ".to_string(),
     };
-    let inner_h = parts[1].height.saturating_sub(2) as usize;
-    let mut body: Vec<Line> = Vec::new();
-    if let Some(e) = &app.logs.error {
-        body.push(Line::styled(format!("error: {e}"), BAD));
+    let block = boxed(title);
+    let inner = block.inner(parts[1]);
+    f.render_widget(block, parts[1]);
+    if inner.is_empty() { return; }
+    let message = if let Some(e) = &app.logs.error {
+        Some(Line::styled(format!("error: {e}"), BAD))
+    } else if app.logs.target.is_none() {
+        Some(Line::styled("Select a source and press Enter to open its logs.", DIM))
+    } else if app.logs.lines.is_empty() {
+        Some(Line::styled(if app.logs.in_flight { "reading…" } else { "(no lines yet)" }, DIM))
+    } else {
+        None
+    };
+    let mut log_area = inner;
+    if let Some(message) = message {
+        let notice = Paragraph::new(message).wrap(Wrap { trim: false });
+        let height = notice.line_count(inner.width).min(inner.height as usize) as u16;
+        let parts = Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).split(inner);
+        f.render_widget(notice, parts[0]);
+        log_area = parts[1];
     }
-    if app.logs.target.is_none() {
-        body.push(Line::styled("enter opens the picked log; f toggles follow", DIM));
-    } else if app.logs.lines.is_empty() && app.logs.error.is_none() {
-        body.push(Line::styled(
-            if app.logs.in_flight { "reading…" } else { "(no lines yet)" },
-            DIM,
-        ));
+    let height = usize::from(log_area.height);
+    let page = height.saturating_sub(1).max(1);
+    app.logs.page_rows.set(page);
+    // Only wrap enough of the tail to draw the viewport and locate the previous page.
+    let mut rows = 0;
+    let mut start = app.logs.lines.len();
+    let needed = height.saturating_add(app.logs.scroll).saturating_add(page);
+    while start > 0 && rows < needed {
+        start -= 1;
+        rows += Paragraph::new(app.logs.lines[start].as_str()).wrap(Wrap { trim: false }).line_count(inner.width);
     }
-    let room = inner_h.saturating_sub(body.len());
-    let end = app.logs.lines.len().saturating_sub(app.logs.scroll);
-    let start = end.saturating_sub(room);
-    body.extend(app.logs.lines[start..end].iter().map(|l| Line::raw(l.clone())));
-    f.render_widget(Paragraph::new(body).block(boxed(title)), parts[1]);
+    let max = rows.saturating_sub(height);
+    app.logs.max_scroll.set(max);
+    let offset = max.saturating_sub(app.logs.scroll).min(u16::MAX as usize) as u16;
+    let body: Vec<_> = app.logs.lines[start..].iter().map(|line| Line::raw(line.as_str())).collect();
+    f.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }).scroll((offset, 0)), log_area);
 }
 
 // ---- GPUs / memory ------------------------------------------------------
@@ -770,7 +793,9 @@ fn draw_gpu(f: &mut Frame, app: &App, area: Rect) {
     if app.gpu.is_empty() {
         lines.push(Line::styled("asking the agents…", DIM));
     }
+    let mut sections = Vec::new();
     for h in &app.hosts {
+        sections.push((lines.len(), h.name.as_str()));
         if h.is_stale() {
             lines.push(Line::from(vec![
                 Span::styled(format!("{:<12}", h.name), BOLD),
@@ -834,23 +859,9 @@ fn draw_gpu(f: &mut Frame, app: &App, area: Rect) {
                 };
                 let fstyle = if c.foreign.is_empty() { Style::new() } else { BAD };
                 lines.push(Line::from(vec![
-                    Span::raw(format!("  gpu {:<3} {free_s} enrolled {:<24} ", c.index, truncate(&enrolled, 24))),
-                    Span::styled(format!("foreign {foreign}"), fstyle),
+                    Span::raw(format!("  gpu {:<3} {free_s} services {enrolled} · ", c.index)),
+                    Span::styled(format!("other processes {foreign}"), fstyle),
                 ]));
-            }
-        }
-        if let Some(Ok(v)) = &g.vram {
-            for r in &v.records {
-                let per = r
-                    .per_card_mib
-                    .iter()
-                    .map(|(c, m)| format!("{} on gpu {c}", gib(*m)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                lines.push(Line::styled(
-                    format!("  measured {:<16} {:<30} {per}", truncate(&r.workload, 16), truncate(&r.model, 30)),
-                    DIM,
-                ));
             }
         }
         for l in &g.lanes {
@@ -886,16 +897,44 @@ fn draw_gpu(f: &mut Frame, app: &App, area: Rect) {
                 if loaded.is_empty() { String::new() } else { format!(" — {}", loaded.join(", ")) }
             )));
         }
+        if let Some(Ok(v)) = &g.vram {
+            if !v.records.is_empty() {
+                lines.push(Line::styled("  Previous VRAM measurements", BOLD));
+            }
+            for r in &v.records {
+                let per = r
+                    .per_card_mib
+                    .iter()
+                    .map(|(c, m)| format!("{} on gpu {c}", gib(*m)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(Line::styled(
+                    format!("  {} · {} · {} · {per}", app.fmt_time(r.measured_at, "%Y-%m-%d %H:%M"), r.workload, r.model),
+                    DIM,
+                ));
+            }
+        }
     }
-    let paragraph = Paragraph::new(lines)
-        .block(boxed(" GPUs / memory ".into()))
-        .wrap(Wrap { trim: false });
-    let max = paragraph
-        .line_count(area.width)
-        .saturating_sub(area.height.saturating_sub(2) as usize)
-        .min(u16::MAX as usize) as u16;
+    let inner = area.inner(ratatui::layout::Margin::new(1, 1));
+    let mut starts = Vec::new();
+    let mut row = 0;
+    let mut previous = 0;
+    for (index, host) in sections {
+        row += wrapped_height(&lines[previous..index], inner.width);
+        starts.push((row, host));
+        previous = index;
+    }
+    let height = row + wrapped_height(&lines[previous..], inner.width);
+    let max = height.saturating_sub(inner.height as usize).min(u16::MAX as usize) as u16;
     app.gpu_max.set(max);
-    f.render_widget(paragraph.scroll((app.gpu_scroll.min(max), 0)), area);
+    let scroll = app.gpu_scroll.min(max);
+    let title = starts.iter().rev().find(|(row, _)| *row <= usize::from(scroll))
+        .map_or_else(|| " GPUs / memory ".into(), |(_, host)| format!(" GPUs / memory · {host} "));
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(boxed(title)).scroll((scroll, 0)), area);
+}
+
+fn wrapped_height(lines: &[Line<'_>], width: u16) -> usize {
+    lines.iter().map(|line| Paragraph::new(line.clone()).wrap(Wrap { trim: false }).line_count(width)).sum()
 }
 
 // ---- Catalog ------------------------------------------------------------
@@ -990,7 +1029,7 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
         items.extend(lines.into_iter().map(ListItem::new));
     }
     let title = format!(
-        " Catalog ({} rows){} · / Search [{}] ",
+        " Catalog · stored models ({}){} · / Search [{}] ",
         rows.len(),
         stale_note(app),
         app.catalog_query
@@ -1003,6 +1042,19 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
         Some(CatalogRow::Model { host, model, .. }) => {
             let mut out = vec![
                 Line::styled(format!("{} · {}", host, model.name), BOLD),
+                match app.catalog_launch(host, model) {
+                    Some(RunRow::Workload(w)) => Line::raw(format!("Enter open in Run · service {}", w.workload.name)),
+                    Some(RunRow::Preset { preset, .. }) => {
+                        let service = preset.link.as_ref().map(|l| l.workload.as_str()).unwrap_or("unknown");
+                        Line::raw(format!("Enter open in Run · service {service} · preset {}", preset.alias))
+                    }
+                    None if app.host_stale(host) => Line::styled("Host offline · launch availability unknown", STALE),
+                    None if !app.presets.iter().any(|h| h.host == *host) =>
+                        Line::styled("Checking launch configurations…", DIM),
+                    None if app.presets.iter().any(|h| h.host == *host && h.result.is_err()) =>
+                        Line::styled("Service link unverified · launch configurations unavailable", STALE),
+                    None => Line::raw("No configured service here · w search configured variants in Run"),
+                },
                 Line::raw(format!("id {} · engine {} · origin {}", model.id, model.engine, model.origin)),
                 Line::raw(format!(
                     "store {} · source {}",
@@ -1090,8 +1142,10 @@ fn draw_audit(f: &mut Frame, app: &App, area: Rect) {
     let mut items: Vec<ListItem> = Vec::new();
     let mut selectable = Vec::new();
     let mut total = 0usize;
+    let no_hosts = !app.hosts.is_empty() && app.hosts.iter().all(|h| h.is_stale());
     if app.audit.is_empty() {
-        items.push(ListItem::new(Line::styled("asking the agents…", DIM)));
+        let status = if no_hosts { "No reachable hosts" } else { "asking the agents…" };
+        items.push(ListItem::new(Line::styled(status, DIM)));
     }
     for h in &app.audit {
         match &h.result {
@@ -1123,7 +1177,15 @@ fn draw_audit(f: &mut Frame, app: &App, area: Rect) {
             }
         }
     }
-    let title = format!(" Audit: foreign writes ({total}){} ", stale_note(app));
+    let title = if no_hosts || (!app.audit.is_empty() && app.audit.iter().all(|h| h.result.is_err())) {
+        " Audit · Changes outside llmctl · hosts unavailable ".into()
+    } else if app.audit.is_empty() {
+        " Audit · Checking for changes outside llmctl… ".into()
+    } else if app.audit.iter().any(|h| h.result.is_err()) {
+        format!(" Audit · Changes outside llmctl ({total} on responding hosts) ")
+    } else {
+        format!(" Audit: foreign writes ({total}) · Changes outside llmctl{} ", stale_note(app))
+    };
     let mut state = ListState::default().with_selected(selectable.get(app.audit_sel).copied());
     f.render_stateful_widget(List::new(items).block(boxed(title)).highlight_style(SEL), area, &mut state);
 }
@@ -1174,6 +1236,16 @@ pub fn plan_lines(p: &PlanResponse, host: &str) -> Vec<Line<'static>> {
 
 fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
     let (title, lines): (String, Vec<Line>) = match m {
+        Modal::AuditDetail { host, event } => (
+            " Audit event · PgUp/PgDn scroll · Esc back ".into(),
+            vec![
+                Line::styled(format!("{host} · service {}", event.workload), BOLD),
+                Line::raw(format!("{} · {}", app.fmt_time(event.observed_at, "%Y-%m-%d %H:%M:%S"), event.what)),
+                Line::raw(format!("Before: {}", fmt_seen(&event.before_state))),
+                Line::raw(format!("After: {}", fmt_seen(&event.after_state))),
+                Line::raw(format!("Actor: {}", event.actor.as_deref().unwrap_or("unknown"))),
+            ],
+        ),
         Modal::Help => (
             format!(" Help · {} ", app.screen.title()),
             vec![
@@ -1351,7 +1423,7 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
     f.render_widget(Clear, rect);
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     let max_scroll = paragraph.line_count(rect.width.saturating_sub(2)).saturating_sub(rect.height.saturating_sub(2) as usize);
-    let scroll = if matches!(m, Modal::Preview { .. }) {
+    let scroll = if matches!(m, Modal::Preview { .. } | Modal::AuditDetail { .. }) {
         app.preview_max.set(max_scroll.min(u16::MAX as usize) as u16);
         app.preview_scroll.min(app.preview_max.get())
     } else {

@@ -451,3 +451,91 @@ fn an_older_reply_cannot_enable_a_reopened_stop_preview() {
     assert!(matches!(app.modal, Some(Modal::Preview { plan: PreviewPlan::Loading, .. })));
     assert!(app.on_key(key(KeyCode::Char('y')), now).is_empty());
 }
+
+#[test]
+fn wrapped_log_lines_are_readable_from_start_to_live_tail() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::Instant;
+
+    for (width, height) in [(80, 25), (132, 42)] {
+        let mut app = base_app();
+        app.screen = Screen::Logs;
+        app.logs.target = Some(LogTarget { host: "workstation".into(), workload: "flash".into(), lane: None });
+        app.logs.lines = vec![format!("START {} END-OF-ENTRY", "word ".repeat(1200))];
+        let at_tail = render(&app, width, height);
+        assert!(at_tail.contains("END-OF-ENTRY") && !at_tail.contains("START"));
+        let mut found_start = false;
+        for _ in 0..12 {
+            app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), Instant::now());
+            if render(&app, width, height).contains("START") {
+                found_start = true;
+                break;
+            }
+        }
+        assert!(found_start && !app.logs.follow);
+        app.on_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), Instant::now());
+        assert!(app.logs.follow && render(&app, width, height).contains("END-OF-ENTRY"));
+    }
+}
+
+#[test]
+fn audit_waits_for_evidence_and_pins_open_details_across_refreshes() {
+    use llmctl_tui::app::Msg;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::Instant;
+
+    let mut app = base_app();
+    app.screen = Screen::Audit;
+    let loading = render(&app, 80, 25);
+    assert!(loading.contains("Checking") && !loading.contains("writes (0)"));
+    let event = AuditFinding {
+        id: 3, host: "m5".into(), workload: "example".into(), kind: "foreign_transition".into(),
+        what: "unit".into(), before_state: "stopped".into(), after_state: "running".into(),
+        actor: None, observed_at: t0(),
+    };
+    let report = |events| Msg::Audit(vec![HostResult { host: "m5".into(), result: Ok(events) }]);
+    let now = Instant::now();
+    app.on_msg(report(vec![event.clone()]), now);
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
+    app.on_msg(report(vec![AuditFinding { id: 4, ..event.clone() }, event]), now);
+    for (width, height) in [(80, 25), (132, 42)] {
+        let frame = render(&app, width, height);
+        for label in ["Audit event", "m5 · service example", "Before: stopped", "After: running", "Actor: unknown"] {
+            assert!(frame.contains(label), "{frame}");
+        }
+    }
+    app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
+    assert_eq!(app.audit_sel, 1);
+}
+
+#[test]
+fn catalog_advertises_only_the_service_enter_will_open() {
+    use llmctl_tui::search::Browse;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::Instant;
+
+    let mut app = base_app();
+    app.screen = Screen::Catalog;
+    app.read_only = true;
+    let now = Instant::now();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let records = &mut app.catalog[0].result.as_mut().unwrap().models;
+    records[0].name = "only-in-storage".into();
+    let configured = app.hosts[0].shown().unwrap().workloads[0].model.clone();
+    records[1].name = configured.clone();
+    for (width, height) in [(80, 25), (132, 42)] {
+        app.screen = Screen::Catalog;
+        app.catalog_sel = 0;
+        let frame = render(&app, width, height);
+        assert!(frame.contains("No configured service here") && !frame.contains("Enter open in Run"));
+        assert!(app.on_key(enter, now).is_empty());
+        assert_eq!(app.screen, Screen::Catalog);
+        app.catalog_sel = 1;
+        assert!(render(&app, width, height).contains("Enter open in Run · service vllm-engine"));
+        app.on_key(enter, now);
+        assert_eq!(app.browse, Browse::Hosts(configured.clone()));
+        let selected = &app.variant_hosts(&configured)[app.model_sel];
+        assert_eq!(selected.workload.as_deref(), Some("vllm-engine"));
+        assert_eq!(selected.name, "qwen38-unc");
+    }
+}

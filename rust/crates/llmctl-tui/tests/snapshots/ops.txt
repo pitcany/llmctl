@@ -15,16 +15,16 @@
 │                                                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌ Details ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│operation 0b5f2c9e-aaaa on workstation                                                                                            │
-│key run-vllm-engine-r42-1                                                                                                         │
-│run vllm-engine — needs_attention  (updated 30 s ago)                                                                             │
+│workstation · run vllm-engine — needs_attention  (updated 30 s ago)                                                               │
 │  ✓  1. stop ollama-gpu1                                                                                                          │
 │  ✗  2. start vllm-engine                                                                                                         │
 │result: {"error":"readiness timeout after 600 s"}                                                                                 │
 │recovery: {"restored":["ollama-gpu1"],"serving":true}                                                                             │
 │not acknowledged: A acknowledges (after a look)                                                                                   │
+│Operation ID: 0b5f2c9e-aaaa                                                                                                       │
+│Request deduplication key: run-vllm-engine-r42-1                                                                                  │
 │                                                                                                                                  │
 │                                                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-↑↓ select · A acknowledge · r refresh
+↑↓ operation · l service logs · PgUp/PgDn details · A acknowledge · r refresh

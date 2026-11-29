@@ -46,6 +46,18 @@ impl App {
                 Some(self.on_enter(now))
             }
             KeyCode::Esc if self.screen == Screen::Hosts => Some(self.host_key(key, now)),
+            KeyCode::Char('l') if self.screen == Screen::Ops => {
+                let target = self.ops.get(self.ops_sel).map(|(host, op)| (host.clone(), op.workload.clone()));
+                Some(self.logs_for_selection(target, now))
+            }
+            KeyCode::Char('w') if self.screen == Screen::Catalog => {
+                self.query.clone_from(&self.catalog_query);
+                self.browse = Browse::Models;
+                self.model_sel = 0;
+                self.screen = Screen::Run;
+                self.message = None;
+                Some(self.on_enter(now))
+            }
             KeyCode::Enter if self.screen == Screen::Catalog => Some(self.catalog_target(now)),
             _ if self.screen == Screen::Run => self.run_navigation(key, now),
             _ => None,
@@ -157,33 +169,28 @@ impl App {
         }
     }
 
+    pub(crate) fn catalog_launch<'a>(&'a self, host: &str, model: &CatalogModel) -> Option<RunRow<'a>> {
+        let exact = |id: &str| model.name == id || model.source.as_deref() == Some(id);
+        self.all_run_rows().into_iter().find(|row| match row {
+            RunRow::Workload(w) => w.host == host && exact(&w.workload.model),
+            RunRow::Preset { host: h, preset, .. } => {
+                *h == host && preset.link.is_some() && (exact(&preset.model_id) || exact(&preset.served_name))
+            }
+        })
+    }
+
     fn catalog_target(&mut self, now: Instant) -> Vec<Request> {
         let rows = self.catalog_rows();
-        if rows.get(self.catalog_sel).is_none() {
+        let Some(CatalogRow::Model { host, model, .. }) = rows.get(self.catalog_sel) else {
             return Vec::new();
-        }
-        let selected = rows.get(self.catalog_sel).and_then(|row| {
-            let CatalogRow::Model { host, model, .. } = row else {
-                return None;
-            };
-            let exact = |id: &str| model.name == id || model.source.as_deref() == Some(id);
-            self.all_run_rows().iter().find_map(|row| match row {
-                RunRow::Workload(w) if w.host == *host && exact(&w.workload.model) => {
-                    Some((run_key(row), w.workload.model.clone()))
-                }
-                RunRow::Preset { host: h, preset, .. }
-                    if h == host
-                        && preset.link.is_some()
-                        && (exact(&preset.model_id) || exact(&preset.served_name)) =>
-                {
-                    Some((run_key(row), preset.served_name.clone()))
-                }
-                _ => None,
-            })
-        });
-        let Some(((host, preset, name), model)) = selected else {
-            self.message = Some("No configured workload for this catalog record on this host".into());
+        };
+        let Some(target) = self.catalog_launch(host, model) else {
             return Vec::new();
+        };
+        let (host, preset, name) = run_key(&target);
+        let model = match target {
+            RunRow::Workload(w) => w.workload.model.clone(),
+            RunRow::Preset { preset, .. } => preset.served_name.clone(),
         };
         self.query.clear();
         self.browse = Browse::Hosts(model.clone());

@@ -54,6 +54,23 @@ fn all_host_arrival_orders_preserve_the_first_target_and_removal_disarms_it() {
 }
 
 #[test]
+fn operation_logs_replace_the_previous_service_and_reset_its_cursor() {
+    use llmctl_client::wire::OpStatus;
+    use llmctl_tui::app::LogTarget;
+    let mut app = App::new(vec!["workstation".into()], true);
+    reply(&mut app, "workstation", &[("flash", "Flash"), ("vllm-engine", "Qwen")]);
+    app.screen = Screen::Ops;
+    app.ops.push(("workstation".into(), common::op("op-123", OpKind::Run, "vllm-engine", OpStatus::Succeeded, &[])));
+    app.logs.target = Some(LogTarget { host: "workstation".into(), workload: "flash".into(), lane: None });
+    app.logs.lines.push("old service output".into());
+    app.logs.cursor = Some("old cursor".into());
+    assert!(matches!(press(&mut app, KeyCode::Char('l')).as_slice(),
+        [Request::Logs { target, cursor: None, .. }] if target.host == "workstation" && target.workload == "vllm-engine"));
+    assert!(app.logs.lines.is_empty());
+    assert_eq!(app.screen, Screen::Logs);
+}
+
+#[test]
 fn quality_is_searchable_and_the_host_picker_names_the_launch_service() {
     let mut app = App::new(vec!["workstation".into()], false);
     let id = "qwen3.8-flash-next-strata";

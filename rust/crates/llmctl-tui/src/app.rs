@@ -297,6 +297,7 @@ impl From<Result<PlanResponse, ApiErr>> for PreviewPlan {
 #[derive(Debug, Clone)]
 pub enum Modal {
     Help,
+    AuditDetail { host: String, event: AuditFinding },
     /// A yes/no question in front of a write that has no plan (cancel,
     /// acknowledge).
     Confirm { title: String, lines: Vec<String>, on_yes: Request },
@@ -337,7 +338,9 @@ pub struct LogsView {
     pub in_flight: bool,
     pub last_req: Option<Instant>,
     pub picker_sel: usize,
-    /// Lines up from the bottom (0 = newest at the bottom).
+    pub page_rows: std::cell::Cell<usize>,
+    pub max_scroll: std::cell::Cell<usize>,
+    /// Wrapped rows up from the bottom (0 = newest at the bottom).
     pub scroll: usize,
     last_run: Option<String>,
 }
@@ -447,6 +450,9 @@ pub struct App {
     pub ops: Vec<(String, OperationView)>,
     pub ops_errors: Vec<(String, String)>,
     pub ops_sel: usize,
+    pub ops_scroll: u16,
+    pub ops_max: std::cell::Cell<u16>,
+    pub ops_page: std::cell::Cell<u16>,
     pub audit: Vec<HostResult<Vec<AuditFinding>>>,
     pub audit_sel: usize,
     pub gpu: Vec<HostGpu>,
@@ -504,6 +510,9 @@ impl App {
             ops: Vec::new(),
             ops_errors: Vec::new(),
             ops_sel: 0,
+            ops_scroll: 0,
+            ops_max: Default::default(),
+            ops_page: Default::default(),
             audit: Vec::new(),
             audit_sel: 0,
             gpu: Vec::new(),
@@ -605,6 +614,10 @@ impl App {
     /// the status call again.
     pub fn reachable_hosts(&self) -> Vec<String> {
         self.hosts.iter().filter(|h| !h.is_stale()).map(|h| h.name.clone()).collect()
+    }
+
+    fn audit_events(&self) -> impl Iterator<Item = (&str, &AuditFinding)> {
+        self.audit.iter().flat_map(|h| h.result.iter().flatten().map(|event| (h.host.as_str(), event)))
     }
 
     pub fn host_stale(&self, host: &str) -> bool {
@@ -710,8 +723,13 @@ impl App {
             Screen::Run if self.presets_pace.due(now, PRESETS_EVERY) => {
                 out.push(self.presets_request(now))
             }
-            Screen::Catalog if self.catalog_pace.due(now, CATALOG_EVERY) => {
-                out.push(self.catalog_request(now))
+            Screen::Catalog => {
+                if self.presets_pace.due(now, PRESETS_EVERY) {
+                    out.push(self.presets_request(now));
+                }
+                if self.catalog_pace.due(now, CATALOG_EVERY) {
+                    out.push(self.catalog_request(now));
+                }
             }
             Screen::Logs => {
                 // Lanes come with the memory answer; ask once for the picker.
@@ -807,6 +825,9 @@ impl App {
         if !self.hosts_pace.in_flight() {
             out.push(self.hosts_request(now, true));
         }
+        if self.screen == Screen::Catalog && !self.presets_pace.in_flight() {
+            out.push(self.presets_request(now));
+        }
         match self.screen {
             Screen::Hosts => out.extend(self.request_engine_models(now)),
             Screen::Ops if !self.ops_pace.in_flight() => out.push(self.ops_request(now)),
@@ -868,6 +889,9 @@ impl App {
         if self.hosts.is_empty() {
             return out;
         }
+        if self.screen == Screen::Catalog && !self.presets_pace.in_flight() {
+            out.push(self.presets_request(now));
+        }
         match self.screen {
             Screen::Ops if !self.ops_pace.in_flight() => out.push(self.ops_request(now)),
             Screen::Audit if !self.audit_pace.in_flight() => out.push(self.audit_request(now)),
@@ -922,8 +946,21 @@ impl App {
                 }
             }
             Screen::Ops => {
+                let previous = self.ops_sel;
                 step(&mut self.ops_sel, self.ops.len(), up, down);
+                if previous != self.ops_sel {
+                    self.ops_scroll = 0;
+                }
                 match key.code {
+                    KeyCode::PageDown | KeyCode::PageUp => {
+                        let page = self.ops_page.get().max(1);
+                        self.ops_scroll = if key.code == KeyCode::PageDown {
+                            self.ops_scroll.saturating_add(page).min(self.ops_max.get())
+                        } else {
+                            self.ops_scroll.min(self.ops_max.get()).saturating_sub(page)
+                        };
+                        Vec::new()
+                    }
                     KeyCode::Char('I') if !self.read_only => {
                         if let Some((host, op)) = self.ops.get(self.ops_sel) {
                             if op.result.as_ref().and_then(|r| r["draining"].as_bool()) == Some(true)
@@ -943,12 +980,15 @@ impl App {
                 }
             }
             Screen::Audit => {
-                let n: usize = self
-                    .audit
-                    .iter()
-                    .map(|h| h.result.as_ref().map(|f| f.len()).unwrap_or(0))
-                    .sum();
+                let n = self.audit_events().count();
                 step(&mut self.audit_sel, n, up, down);
+                if key.code == KeyCode::Enter {
+                    let detail = self.audit_events().nth(self.audit_sel).map(|(host, event)| {
+                        Modal::AuditDetail { host: host.to_owned(), event: event.clone() }
+                    });
+                    self.preview_scroll = 0;
+                    self.modal = detail;
+                }
                 Vec::new()
             }
             Screen::Logs => {
@@ -967,15 +1007,16 @@ impl App {
                         Vec::new()
                     }
                     KeyCode::PageUp => {
-                        self.logs.scroll = (self.logs.scroll + 20).min(self.logs.lines.len());
+                        self.logs.scroll = self.logs.scroll.saturating_add(self.logs.page_rows.get().max(1)).min(self.logs.max_scroll.get());
                         self.logs.follow = false;
                         Vec::new()
                     }
                     KeyCode::PageDown => {
-                        self.logs.scroll = self.logs.scroll.saturating_sub(20);
+                        self.logs.scroll = self.logs.scroll.min(self.logs.max_scroll.get()).saturating_sub(self.logs.page_rows.get().max(1));
                         Vec::new()
                     }
                     KeyCode::End => {
+                        self.logs.follow = true;
                         self.logs.scroll = 0;
                         Vec::new()
                     }
@@ -1063,9 +1104,7 @@ impl App {
         }
         self.message = None;
         self.screen = Screen::Logs;
-        if let Some(i) = self.log_targets().iter().position(|t| t == &target) {
-            self.logs.picker_sel = i;
-        }
+        self.logs.picker_sel = self.log_targets().iter().position(|t| t == &target).unwrap_or(usize::MAX);
         self.logs.gen += 1;
         self.logs.target = Some(target.clone());
         self.logs.lines.clear();
@@ -1243,7 +1282,7 @@ impl App {
     }
 
     fn modal_key(&mut self, key: KeyEvent) -> Vec<Request> {
-        if matches!(self.modal, Some(Modal::Preview { .. })) {
+        if matches!(self.modal, Some(Modal::Preview { .. } | Modal::AuditDetail { .. })) {
             match key.code {
                 KeyCode::PageDown => { self.preview_scroll = self.preview_scroll.saturating_add(8).min(self.preview_max.get()); return Vec::new(); }
                 KeyCode::PageUp => { self.preview_scroll = self.preview_scroll.min(self.preview_max.get()).saturating_sub(8); return Vec::new(); }
@@ -1255,6 +1294,12 @@ impl App {
         match self.modal.take() {
             None => Vec::new(),
             Some(Modal::Help) => Vec::new(),
+            Some(m @ Modal::AuditDetail { .. }) => {
+                if !(no || key.code == KeyCode::Enter) {
+                    self.modal = Some(m);
+                }
+                Vec::new()
+            }
             Some(Modal::Confirm { title, lines, on_yes }) => {
                 if yes {
                     self.message = Some(format!("{title}: sent, waiting for the agent"));
@@ -1484,6 +1529,8 @@ impl App {
                 if let Some((h, id)) = keep {
                     if let Some(i) = self.ops.iter().position(|(hh, o)| *hh == h && o.id == id) {
                         self.ops_sel = i;
+                    } else {
+                        self.ops_scroll = 0;
                     }
                 }
                 clamp(&mut self.ops_sel, self.ops.len());
@@ -1491,7 +1538,12 @@ impl App {
             }
             Msg::Audit(per_host) => {
                 self.audit_pace.finish();
+                let keep = self.audit_events().nth(self.audit_sel).map(|(host, event)| (host.to_owned(), event.id));
                 self.audit = per_host;
+                if let Some((host, id)) = keep {
+                    let index = self.audit_events().position(|(h, event)| h == host && event.id == id);
+                    self.audit_sel = index.unwrap_or(usize::MAX);
+                }
                 Vec::new()
             }
             Msg::Gpu(per_host) => {
