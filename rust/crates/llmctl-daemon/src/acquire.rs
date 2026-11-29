@@ -336,18 +336,18 @@ pub async fn log_tail(path: &Path, max: usize) -> String {
 /// Drop terminal colour sequences (`ESC [ … letter`): the journal is read
 /// as plain text.
 fn strip_ansi(text: &str) -> String {
+    enum Mode { Text, ControlSequence }
+    let mut mode = Mode::Text;
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            chars.next();
-            for d in chars.by_ref() {
-                if d.is_ascii_alphabetic() {
-                    break;
-                }
+        match mode {
+            Mode::Text if c == '\u{1b}' && chars.next_if_eq(&'[').is_some() => {
+                mode = Mode::ControlSequence;
             }
-        } else {
-            out.push(c);
+            Mode::Text => out.push(c),
+            Mode::ControlSequence if ('@'..='~').contains(&c) => mode = Mode::Text,
+            Mode::ControlSequence => {}
         }
     }
     out
@@ -356,6 +356,11 @@ fn strip_ansi(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_text_resumes_after_non_letter_csi_finals() {
+        assert_eq!(strip_ansi("A\x1b[2~B\x1b[1@C\x1b[?25l完"), "ABC完");
+    }
 
     fn store(kind: StoreKind, path: &str) -> ModelStore {
         ModelStore { name: "s".into(), kind, path: path.into(), reserve_gib: 20, workload: None }

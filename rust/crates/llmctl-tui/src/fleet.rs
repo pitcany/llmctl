@@ -33,15 +33,17 @@ pub struct HostTarget {
 
 /// One host's answer (or the lack of one).
 #[derive(Debug, Clone)]
+pub enum HostObservation {
+    Fresh(StatusResponse),
+    Offline { cached: Option<StatusResponse>, error: String },
+}
+
+#[derive(Debug, Clone)]
 pub struct HostSnapshot {
     pub name: String,
     pub local: bool,
-    /// The status from this refresh; `None` = no answer in time.
-    pub fresh: Option<StatusResponse>,
-    /// The cached status shown, marked STALE, when there is no fresh one.
-    pub cached: Option<StatusResponse>,
-    /// Why there is no fresh status.
-    pub error: Option<String>,
+    /// Latest read, with the last known observation on a connection failure.
+    pub observation: HostObservation,
     pub agent_version: Option<String>,
     /// Last time this host answered (this refresh when fresh).
     pub last_seen: Option<DateTime<Utc>>,
@@ -51,11 +53,26 @@ pub struct HostSnapshot {
 impl HostSnapshot {
     /// The status to draw: fresh, else the cached one.
     pub fn shown(&self) -> Option<&StatusResponse> {
-        self.fresh.as_ref().or(self.cached.as_ref())
+        match &self.observation {
+            HostObservation::Fresh(status) => Some(status),
+            HostObservation::Offline { cached, .. } => cached.as_ref(),
+        }
+    }
+
+    pub(crate) fn replace_with(&mut self, mut next: Self) {
+        if let HostObservation::Offline { cached, .. } = &mut next.observation {
+            if let Some(previous) = self.shown() {
+                if cached.as_ref().is_none_or(|disk| disk.generated_at <= previous.generated_at) {
+                    *cached = Some(previous.clone());
+                }
+            }
+            next.last_seen = next.last_seen.max(self.last_seen);
+        }
+        *self = next;
     }
 
     pub fn is_stale(&self) -> bool {
-        self.fresh.is_none()
+        matches!(self.observation, HostObservation::Offline { .. })
     }
 }
 
@@ -103,18 +120,14 @@ pub async fn fetch_one(t: &HostTarget, timeout: Duration) -> HostSnapshot {
     match asked {
         Ok((health, Ok(status))) => {
             if let Some(path) = &t.cache_path {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(path, serde_json::to_string(&status).unwrap_or_default());
+                // Disk caching is best effort. The app retains its last observation in memory.
+                let _ = llmctl_client::write_status_cache(path, &status);
             }
             let now = Utc::now();
             HostSnapshot {
                 name: t.name.clone(),
                 local: t.local,
-                fresh: Some(status),
-                cached: None,
-                error: None,
+                observation: HostObservation::Fresh(status),
                 agent_version: health.map(|h| h.daemon_version),
                 last_seen: Some(now),
                 fetched_at: now,
@@ -140,9 +153,7 @@ fn stale(t: &HostTarget, error: String) -> HostSnapshot {
     HostSnapshot {
         name: t.name.clone(),
         local: t.local,
-        fresh: None,
-        cached,
-        error: Some(error),
+        observation: HostObservation::Offline { cached, error },
         agent_version: None,
         last_seen: t.last_seen,
         fetched_at: Utc::now(),

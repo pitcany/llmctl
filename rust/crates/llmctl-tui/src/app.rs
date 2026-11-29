@@ -121,10 +121,11 @@ pub enum Request {
     Logs { gen: u64, target: LogTarget, cursor: Option<String> },
     /// The plan preview (read-only on the agent). `profile`: a preset's
     /// resolved router profile env, applied by the run.
-    Plan { host: String, kind: OpKind, workload: String, profile: Option<ProfileRequest> },
+    Plan { generation: u64, host: String, kind: OpKind, workload: String, profile: Option<ProfileRequest> },
     /// Admit exactly the previewed plan: the agent refuses with
     /// `stale_plan` if the revision or the stop targets moved.
     Admit {
+        attempt: u64,
         host: String,
         kind: OpKind,
         workload: String,
@@ -140,10 +141,10 @@ pub enum Request {
     RefreshCatalog { hosts: Vec<String> },
     /// Resolve a preset and plan its run (writes nothing; a drifted
     /// profile answers `preset_drift`).
-    PresetPlan { host: String, alias: String },
+    PresetPlan { generation: u64, host: String, alias: String },
     /// Write a preset's render into its profile env (the `s` key on a
     /// drift refusal), then the App plans again.
-    PresetSync { host: String, alias: String },
+    PresetSync { generation: u64, host: String, alias: String },
     /// Enable or disable one catalog record.
     ModelEnable { host: String, model: String, enabled: bool },
     /// Record one weight a scan found.
@@ -201,15 +202,17 @@ pub enum Msg {
     Audit(Vec<HostResult<Vec<AuditFinding>>>),
     Gpu(Vec<HostGpu>),
     Logs { gen: u64, target: LogTarget, result: Result<LogPage, ApiErr> },
-    Planned { host: String, kind: OpKind, workload: String, result: Result<PlanResponse, ApiErr> },
+    Planned { generation: u64, host: String, kind: OpKind, workload: String, result: Result<PlanResponse, ApiErr> },
     /// The admit landed (`replayed` = an earlier admit with the same key)
     /// or failed for a reason other than a stale plan.
-    Admitted { host: String, result: Result<(OperationView, bool), ApiErr> },
+    Admitted { attempt: u64, host: String, result: Result<(OperationView, bool), ApiErr> },
     /// The agent refused the confirmation because the world moved; `fresh`
     /// is a new preview to confirm (or not).
-    StaleRefused { host: String, kind: OpKind, workload: String, reason: String, fresh: Result<PlanResponse, ApiErr> },
+    StaleRefused { attempt: u64, host: String, kind: OpKind, workload: String, reason: String, fresh: Result<PlanResponse, ApiErr> },
     /// Live progress of an admitted operation.
     OpUpdate { host: String, op: OperationView },
+    WatchInterrupted { host: String, id: String, status: WatchStatus },
+    AdmissionUnknown { attempt: u64, host: String, detail: String },
     /// A cancel or acknowledge answered.
     WriteDone { host: String, what: &'static str, result: Result<OperationView, ApiErr> },
     /// The Run screen's preset lists.
@@ -219,14 +222,15 @@ pub enum Msg {
     /// One preset resolved: the workload to run, the profile to switch to
     /// (`None` = the active env already renders it) and the plan preview.
     PresetPlanned {
+        generation: u64,
         host: String,
         alias: String,
         result: Result<Box<PresetResolved>, ApiErr>,
     },
     /// A store scan answered (read-only; rows for the `a` key).
     ScanDone { host: String, result: Result<ScanResponse, ApiErr> },
-    /// A preset sync or a catalog write answered; `text` is the one line
-    /// to show (the App re-plans a preset after its sync).
+    /// A sync result belongs to the preview that requested it.
+    PresetSynced { generation: u64, host: String, alias: String, result: Result<String, ApiErr> },
     SimpleWrite { host: String, what: &'static str, result: Result<String, ApiErr> },
 }
 
@@ -236,6 +240,37 @@ pub struct PresetResolved {
     pub workload: String,
     pub profile: Option<ProfileRequest>,
     pub plan: Result<PlanResponse, ApiErr>,
+}
+
+#[derive(Debug, Clone)]
+pub enum WatchStatus {
+    Current,
+    Retrying(String),
+    Expired,
+}
+
+#[derive(Debug, Clone)]
+pub enum Progress {
+    Admitting,
+    Refused(String),
+    Unknown(String),
+    Observed { op: OperationView, watch: WatchStatus },
+}
+
+#[derive(Debug, Clone)]
+pub enum PreviewPlan {
+    Loading,
+    Ready(PlanResponse),
+    Failed(ApiErr),
+}
+
+impl From<Result<PlanResponse, ApiErr>> for PreviewPlan {
+    fn from(result: Result<PlanResponse, ApiErr>) -> Self {
+        match result {
+            Ok(plan) => Self::Ready(plan),
+            Err(error) => Self::Failed(error),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -253,17 +288,19 @@ pub enum Modal {
         workload: String,
         alias: Option<String>,
         profile: Option<ProfileRequest>,
-        plan: Option<Result<PlanResponse, ApiErr>>,
+        plan: PreviewPlan,
         /// Set when the agent refused the previous confirmation as stale.
         refused: Option<String>,
     },
     /// Live progress after admission.
     Progress {
+        attempt: u64,
+        alias: Option<String>,
+        profile: Option<ProfileRequest>,
         host: String,
         kind: OpKind,
         workload: String,
-        op: Option<OperationView>,
-        error: Option<String>,
+        state: Progress,
     },
 }
 
@@ -285,19 +322,41 @@ pub struct LogsView {
 }
 
 #[derive(Debug, Default)]
-struct Pace {
-    in_flight: bool,
-    last: Option<Instant>,
+enum Pace {
+    #[default]
+    Ready,
+    Pending(Instant),
+    RefreshAfterReply,
+    CoolingDown(Instant),
 }
 
 impl Pace {
+    fn in_flight(&self) -> bool {
+        matches!(self, Self::Pending(_) | Self::RefreshAfterReply)
+    }
+
     fn due(&self, now: Instant, every: Duration) -> bool {
-        !self.in_flight && self.last.is_none_or(|t| now.duration_since(t) >= every)
+        match self {
+            Self::Ready => true,
+            Self::CoolingDown(start) => now.duration_since(*start) >= every,
+            _ => false,
+        }
     }
 
     fn start(&mut self, now: Instant) {
-        self.in_flight = true;
-        self.last = Some(now);
+        *self = Self::Pending(now);
+    }
+
+    fn finish(&mut self) {
+        match self {
+            Self::Pending(start) => *self = Self::CoolingDown(*start),
+            Self::RefreshAfterReply => *self = Self::Ready,
+            _ => {}
+        }
+    }
+
+    fn invalidate(&mut self) {
+        *self = if self.in_flight() { Self::RefreshAfterReply } else { Self::Ready };
     }
 }
 
@@ -352,6 +411,7 @@ pub struct App {
     pub gpu: Vec<HostGpu>,
     pub logs: LogsView,
     pub modal: Option<Modal>,
+    last_admit_attempt: u64,
     /// One line at the bottom: the last result or refusal.
     pub message: Option<String>,
     /// The Run screen's preset lists, per host (the Macs hold none).
@@ -361,9 +421,7 @@ pub struct App {
     pub catalog_sel: usize,
     /// Latest store scan per host (read-only; rows the `a` key records).
     pub scans: Vec<(String, Result<ScanResponse, String>)>,
-    /// The preset whose profile sync was confirmed and is being written;
-    /// its answer re-opens the preview and re-plans.
-    pending_preset: Option<(String, String)>,
+    preview_generation: u64,
     /// Hosts never asked yet: the first refresh asks every host.
     first_hosts: bool,
     hosts_pace: Pace,
@@ -394,12 +452,13 @@ impl App {
             gpu: Vec::new(),
             logs: LogsView { follow: true, ..LogsView::default() },
             modal: None,
+            last_admit_attempt: 0,
             message: None,
             presets: Vec::new(),
             catalog: Vec::new(),
             catalog_sel: 0,
             scans: Vec::new(),
-            pending_preset: None,
+            preview_generation: 0,
             first_hosts: true,
             hosts_pace: Pace::default(),
             ops_pace: Pace::default(),
@@ -664,15 +723,15 @@ impl App {
     /// `r`: ask the shown screen again now, unreachable hosts included.
     fn refresh_now(&mut self, now: Instant) -> Vec<Request> {
         let mut out = Vec::new();
-        if !self.hosts_pace.in_flight {
+        if !self.hosts_pace.in_flight() {
             out.push(self.hosts_request(now, true));
         }
         match self.screen {
-            Screen::Ops if !self.ops_pace.in_flight => out.push(self.ops_request(now)),
-            Screen::Audit if !self.audit_pace.in_flight => out.push(self.audit_request(now)),
-            Screen::Gpu if !self.gpu_pace.in_flight => out.push(self.gpu_request(now)),
-            Screen::Run if !self.presets_pace.in_flight => out.push(self.presets_request(now)),
-            Screen::Catalog if !self.catalog_pace.in_flight => out.push(self.catalog_request(now)),
+            Screen::Ops if !self.ops_pace.in_flight() => out.push(self.ops_request(now)),
+            Screen::Audit if !self.audit_pace.in_flight() => out.push(self.audit_request(now)),
+            Screen::Gpu if !self.gpu_pace.in_flight() => out.push(self.gpu_request(now)),
+            Screen::Run if !self.presets_pace.in_flight() => out.push(self.presets_request(now)),
+            Screen::Catalog if !self.catalog_pace.in_flight() => out.push(self.catalog_request(now)),
             Screen::Logs => {
                 if let Some(t) = self.logs.target.clone() {
                     if !self.logs.in_flight {
@@ -724,11 +783,11 @@ impl App {
             return out;
         }
         match self.screen {
-            Screen::Ops if !self.ops_pace.in_flight => out.push(self.ops_request(now)),
-            Screen::Audit if !self.audit_pace.in_flight => out.push(self.audit_request(now)),
-            Screen::Gpu if !self.gpu_pace.in_flight => out.push(self.gpu_request(now)),
-            Screen::Run if !self.presets_pace.in_flight => out.push(self.presets_request(now)),
-            Screen::Catalog if !self.catalog_pace.in_flight => out.push(self.catalog_request(now)),
+            Screen::Ops if !self.ops_pace.in_flight() => out.push(self.ops_request(now)),
+            Screen::Audit if !self.audit_pace.in_flight() => out.push(self.audit_request(now)),
+            Screen::Gpu if !self.gpu_pace.in_flight() => out.push(self.gpu_request(now)),
+            Screen::Run if !self.presets_pace.in_flight() => out.push(self.presets_request(now)),
+            Screen::Catalog if !self.catalog_pace.in_flight() => out.push(self.catalog_request(now)),
             _ => {}
         }
         out
@@ -743,6 +802,11 @@ impl App {
             Screen::Hosts => {
                 let n = self.workload_rows().len();
                 step(&mut self.hosts_sel, n, up, down);
+                if matches!(key.code, KeyCode::Char('s' | 'S')) {
+                    if let Some(row) = self.workload_rows().get(self.hosts_sel) {
+                        return self.start_preview(OpKind::Stop, row.host.to_owned(), row.workload.name.clone(), row.stale);
+                    }
+                }
                 if key.code == KeyCode::Enter {
                     // Enter on a workload: its log, following.
                     let picked = self
@@ -761,40 +825,33 @@ impl App {
             Screen::Run => {
                 let n = self.run_rows().len();
                 step(&mut self.run_sel, n, up, down);
-                // Owned before any &mut self call: which row is selected.
-                enum Picked {
-                    Preset { host: String, alias: String, stale: bool },
-                    Workload,
-                    None,
-                }
-                let rows = self.run_rows();
-                let picked = match rows.get(self.run_sel) {
-                    Some(RunRow::Preset { host, preset, stale }) => Picked::Preset {
-                        host: host.to_string(),
-                        alias: preset.alias.clone(),
-                        stale: *stale,
-                    },
-                    Some(RunRow::Workload(_)) => Picked::Workload,
-                    None => Picked::None,
-                };
                 let kind = match key.code {
-                    KeyCode::Enter => Some(OpKind::Run),
-                    KeyCode::Char('S') => Some(OpKind::Stop),
-                    KeyCode::Char('T') => Some(OpKind::Restart),
-                    _ => None,
+                    KeyCode::Enter => OpKind::Run,
+                    KeyCode::Char('s' | 'S') => OpKind::Stop,
+                    KeyCode::Char('T') => OpKind::Restart,
+                    _ => return Vec::new(),
                 };
-                match (picked, kind) {
-                    (Picked::Preset { host, alias, stale }, Some(OpKind::Run)) => {
-                        self.start_preset_preview(&host, &alias, stale)
+                match self.run_rows().get(self.run_sel) {
+                    Some(RunRow::Workload(w)) => {
+                        self.start_preview(kind, w.host.to_owned(), w.workload.name.clone(), w.stale)
                     }
-                    (Picked::Preset { alias, .. }, Some(_)) => {
-                        self.message = Some(format!(
-                            "preset {alias}: enter runs it (a preset is always a run)"
-                        ));
+                    Some(RunRow::Preset { host, preset, stale }) => {
+                        let (host, alias, stale) = (host.to_string(), preset.alias.clone(), *stale);
+                        if kind == OpKind::Run {
+                            return self.start_preset_preview(&host, &alias, stale);
+                        }
+                        if let Some(link) = &preset.link {
+                            if kind == OpKind::Stop && link.active {
+                                return self.start_preview(kind, host, link.workload.clone(), stale);
+                            }
+                        }
+                        self.message = Some(match &preset.link {
+                            Some(link) => format!("Select workload {} on {host} to {kind} its engine.", link.workload),
+                            None => format!("Preset {alias} has no linked workload on {host}."),
+                        });
                         Vec::new()
                     }
-                    (Picked::Workload, Some(kind)) => self.start_preview(kind),
-                    _ => Vec::new(),
+                    None => Vec::new(),
                 }
             }
             Screen::Ops => {
@@ -923,17 +980,7 @@ impl App {
         vec![self.logs_request(now, target)]
     }
 
-    fn start_preview(&mut self, kind: OpKind) -> Vec<Request> {
-        let Some((host, workload, stale)) = self
-            .run_rows()
-            .get(self.run_sel)
-            .and_then(|r| match r {
-                RunRow::Workload(w) => Some((w.host.to_string(), w.workload.name.clone(), w.stale)),
-                RunRow::Preset { .. } => None,
-            })
-        else {
-            return Vec::new();
-        };
+    fn start_preview(&mut self, kind: OpKind, host: String, workload: String, stale: bool) -> Vec<Request> {
         if self.read_only {
             self.message = Some("read-only (--read-only): writes are off".into());
             return Vec::new();
@@ -944,16 +991,17 @@ impl App {
             ));
             return Vec::new();
         }
+        self.preview_generation += 1;
         self.modal = Some(Modal::Preview {
             host: host.clone(),
             kind,
             workload: workload.clone(),
             alias: None,
             profile: None,
-            plan: None,
+            plan: PreviewPlan::Loading,
             refused: None,
         });
-        vec![Request::Plan { host, kind, workload, profile: None }]
+        vec![Request::Plan { generation: self.preview_generation, host, kind, workload, profile: None }]
     }
 
     /// Enter on a preset: resolve it on the agent (read-only), then the
@@ -969,16 +1017,17 @@ impl App {
             return Vec::new();
         }
         let (host, alias) = (host.to_string(), alias.to_string());
+        self.preview_generation += 1;
         self.modal = Some(Modal::Preview {
             host: host.clone(),
             kind: OpKind::Run,
             workload: String::new(),
             alias: Some(alias.clone()),
             profile: None,
-            plan: None,
+            plan: PreviewPlan::Loading,
             refused: None,
         });
-        vec![Request::PresetPlan { host, alias }]
+        vec![Request::PresetPlan { generation: self.preview_generation, host, alias }]
     }
 
     /// `e`/`d` on a catalog record: enable or disable, behind y/n.
@@ -1091,10 +1140,6 @@ impl App {
                     vec![on_yes]
                 } else if no {
                     self.message = Some(format!("{title}: not sent"));
-                    // A declined sync leaves no preview to reopen later.
-                    if matches!(on_yes, Request::PresetSync { .. }) {
-                        self.pending_preset = None;
-                    }
                     Vec::new()
                 } else {
                     self.modal = Some(Modal::Confirm { title, lines, on_yes });
@@ -1104,7 +1149,7 @@ impl App {
             Some(Modal::Preview { host, kind, workload, alias, profile, plan, refused }) => {
                 // `s` on a preset whose profile drifted: offer the sync (a
                 // write: comments kept, previous bytes beside the file).
-                let drift = matches!(&plan, Some(Err(e)) if e.is(crate::api::DRIFT_CODE));
+                let drift = matches!(&plan, PreviewPlan::Failed(e) if e.is(crate::api::DRIFT_CODE));
                 if key.code == KeyCode::Char('s') && drift && alias.is_some() {
                     if self.read_only {
                         self.message = Some("read-only (--read-only): writes are off".into());
@@ -1112,7 +1157,6 @@ impl App {
                         return Vec::new();
                     }
                     let a = alias.clone().expect("checked");
-                    self.pending_preset = Some((host.clone(), a.clone()));
                     self.modal = Some(Modal::Confirm {
                         title: "Sync preset".into(),
                         lines: vec![
@@ -1120,13 +1164,16 @@ impl App {
                             "Values merged, comments kept, previous bytes kept beside it.".into(),
                             "The plan then previews again with the synced profile.".into(),
                         ],
-                        on_yes: Request::PresetSync { host, alias: a },
+                        on_yes: Request::PresetSync { generation: self.preview_generation, host, alias: a },
                     });
                     return Vec::new();
                 }
                 match (&plan, yes, no) {
-                    (Some(Ok(p)), true, _) => {
+                    (PreviewPlan::Ready(p), true, _) => {
+                        self.last_admit_attempt += 1;
+                        let attempt = self.last_admit_attempt;
                         let req = Request::Admit {
+                            attempt,
                             host: host.clone(),
                             kind,
                             workload: workload.clone(),
@@ -1135,7 +1182,7 @@ impl App {
                             profile: profile.clone(),
                         };
                         self.modal =
-                            Some(Modal::Progress { host, kind, workload, op: None, error: None });
+                            Some(Modal::Progress { attempt, host, kind, workload, alias, profile, state: Progress::Admitting });
                         vec![req]
                     }
                     (_, _, true) => {
@@ -1173,13 +1220,13 @@ impl App {
     pub fn on_msg(&mut self, msg: Msg, now: Instant) -> Vec<Request> {
         match msg {
             Msg::HostsDone => {
-                self.hosts_pace.in_flight = false;
+                self.hosts_pace.finish();
                 Vec::new()
             }
             Msg::Hosts(snaps) => {
                 for s in snaps {
                     match self.hosts.iter_mut().find(|h| h.name == s.name) {
-                        Some(h) => *h = s,
+                        Some(h) => h.replace_with(s),
                         None => self.hosts.push(s),
                     }
                 }
@@ -1193,7 +1240,7 @@ impl App {
                 self.on_enter_if_idle(now)
             }
             Msg::Ops(per_host) => {
-                self.ops_pace.in_flight = false;
+                self.ops_pace.finish();
                 let mut ops = Vec::new();
                 let mut errors = Vec::new();
                 for h in per_host {
@@ -1218,12 +1265,12 @@ impl App {
                 Vec::new()
             }
             Msg::Audit(per_host) => {
-                self.audit_pace.in_flight = false;
+                self.audit_pace.finish();
                 self.audit = per_host;
                 Vec::new()
             }
             Msg::Gpu(per_host) => {
-                self.gpu_pace.in_flight = false;
+                self.gpu_pace.finish();
                 self.gpu = per_host;
                 Vec::new()
             }
@@ -1256,26 +1303,29 @@ impl App {
                 }
                 Vec::new()
             }
-            Msg::Planned { host, kind, workload, result } => {
+            Msg::Planned { generation, host, kind, workload, result } => {
+                if generation != self.preview_generation { return Vec::new(); }
                 if let Some(Modal::Preview { host: h, kind: k, workload: w, plan, .. }) = &mut self.modal {
                     if *h == host && *k == kind && *w == workload {
-                        *plan = Some(result);
+                        *plan = result.into();
                     }
                 }
                 Vec::new()
             }
-            Msg::StaleRefused { host, kind, workload, reason, fresh } => {
+            Msg::StaleRefused { attempt, host, kind, workload, reason, fresh } => {
                 // The old confirmation is void: show the fresh plan and ask
                 // again. Nothing ran. A preset preview keeps its alias and
                 // profile (the fresh plan may change them: re-resolving is
                 // the `s`/retry path, not this one).
                 let (alias, profile) = match &self.modal {
-                    Some(Modal::Preview { host: h, kind: k, workload: w, alias, profile, .. })
-                        if *h == host && *k == kind && *w == workload =>
+                    Some(Modal::Progress { attempt: shown, alias, profile, .. }) if *shown == attempt =>
                     {
                         (alias.clone(), profile.clone())
                     }
-                    _ => (None, None),
+                    _ => {
+                        self.message = Some(format!("{host}: {kind} {workload} was refused because the plan changed"));
+                        return Vec::new();
+                    }
                 };
                 self.modal = Some(Modal::Preview {
                     host,
@@ -1283,12 +1333,12 @@ impl App {
                     workload,
                     alias,
                     profile,
-                    plan: Some(fresh),
+                    plan: fresh.into(),
                     refused: Some(reason),
                 });
                 Vec::new()
             }
-            Msg::Admitted { host, result } => {
+            Msg::Admitted { attempt, host, result } => {
                 match result {
                     Ok((op, replayed)) => {
                         self.message = Some(format!(
@@ -1297,26 +1347,46 @@ impl App {
                             short(&op.id)
                         ));
                         self.upsert_op(&host, &op);
-                        if let Some(Modal::Progress { host: h, op: slot, .. }) = &mut self.modal {
-                            if *h == host {
-                                *slot = Some(op);
+                        if let Some(Modal::Progress { attempt: shown, state, .. }) = &mut self.modal {
+                            if *shown == attempt {
+                                *state = Progress::Observed { op, watch: WatchStatus::Current };
                             }
                         }
                     }
                     Err(e) => {
                         self.message = Some(format!("not admitted: {e}"));
-                        if let Some(Modal::Progress { error, .. }) = &mut self.modal {
-                            *error = Some(e.to_string());
+                        if let Some(Modal::Progress { attempt: shown, state, .. }) = &mut self.modal {
+                            if *shown == attempt {
+                                *state = Progress::Refused(e.to_string());
+                            }
                         }
+                    }
+                }
+                Vec::new()
+            }
+            Msg::AdmissionUnknown { attempt, host, detail } => {
+                self.message = Some(format!("{host}: {detail}"));
+                if let Some(Modal::Progress { attempt: shown, state, .. }) = &mut self.modal {
+                    if *shown == attempt {
+                        *state = Progress::Unknown(detail);
+                    }
+                }
+                Vec::new()
+            }
+            Msg::WatchInterrupted { host, id, status } => {
+                if let Some(Modal::Progress { host: shown, state: Progress::Observed { op, watch }, .. }) = &mut self.modal {
+                    if *shown == host && op.id == id && !op.status.is_terminal() {
+                        *watch = status;
                     }
                 }
                 Vec::new()
             }
             Msg::OpUpdate { host, op } => {
                 self.upsert_op(&host, &op);
-                if let Some(Modal::Progress { host: h, op: slot, .. }) = &mut self.modal {
-                    if *h == host && slot.as_ref().is_none_or(|o| o.id == op.id) {
-                        *slot = Some(op.clone());
+                if let Some(Modal::Progress { host: shown, state: Progress::Observed { op: last, watch }, .. }) = &mut self.modal {
+                    if *shown == host && last.id == op.id {
+                        *last = op.clone();
+                        *watch = WatchStatus::Current;
                     }
                 }
                 if op.status.is_terminal() {
@@ -1342,14 +1412,14 @@ impl App {
                 Vec::new()
             }
             Msg::Presets(per_host) => {
-                self.presets_pace.in_flight = false;
+                self.presets_pace.finish();
                 self.presets = per_host;
                 let n = self.run_rows().len();
                 clamp(&mut self.run_sel, n);
                 Vec::new()
             }
             Msg::Catalog(per_host) => {
-                self.catalog_pace.in_flight = false;
+                self.catalog_pace.finish();
                 // Drop scan rows of hosts whose catalog answer failed; a
                 // write against them would race a stale view.
                 self.catalog = per_host;
@@ -1360,7 +1430,8 @@ impl App {
                 clamp(&mut self.catalog_sel, n);
                 Vec::new()
             }
-            Msg::PresetPlanned { host, alias, result } => {
+            Msg::PresetPlanned { generation, host, alias, result } => {
+                if generation != self.preview_generation { return Vec::new(); }
                 if let Some(Modal::Preview { host: h, alias: a, workload, profile, plan, .. }) =
                     &mut self.modal
                 {
@@ -1370,9 +1441,9 @@ impl App {
                                 let resolved = *boxed;
                                 *workload = resolved.workload;
                                 *profile = resolved.profile;
-                                *plan = Some(resolved.plan);
+                                *plan = resolved.plan.into();
                             }
-                            Err(e) => *plan = Some(Err(e)),
+                            Err(e) => *plan = PreviewPlan::Failed(e),
                         }
                     }
                 }
@@ -1409,43 +1480,28 @@ impl App {
                 }
                 Vec::new()
             }
+            Msg::PresetSynced { generation, host, alias, result } => {
+                match result {
+                    Ok(text) => {
+                        self.message = Some(format!("{host}: {text}; Enter on preset {alias} previews it again"));
+                        let still_selected = matches!(self.run_rows().get(self.run_sel),
+                            Some(RunRow::Preset { host: h, preset, stale: false }) if *h == host && preset.alias == alias);
+                        if generation == self.preview_generation && self.screen == Screen::Run
+                            && self.modal.is_none() && still_selected {
+                            return self.start_preset_preview(&host, &alias, false);
+                        }
+                    }
+                    Err(e) => self.message = Some(format!("{host}: sync {alias} failed: {e}")),
+                }
+                Vec::new()
+            }
             Msg::SimpleWrite { host, what, result } => {
                 match result {
                     Ok(text) => {
                         self.message = Some(format!("{host}: {text}"));
-                        if what == "sync" {
-                            // The profile now renders the preset: reopen the
-                            // preview (the sync's confirm closed it) and
-                            // plan again.
-                            // Only when no other modal opened meanwhile: the
-                            // answer must not replace what the user is in.
-                            if let Some((p_host, alias)) = self.pending_preset.take() {
-                                if p_host == host && self.modal.is_some() {
-                                    self.message = Some(format!(
-                                        "{host}: {text}; Enter on preset {alias} previews it again"
-                                    ));
-                                } else if p_host == host {
-                                    self.modal = Some(Modal::Preview {
-                                        host: p_host.clone(),
-                                        kind: OpKind::Run,
-                                        workload: String::new(),
-                                        alias: Some(alias.clone()),
-                                        profile: None,
-                                        plan: None,
-                                        refused: None,
-                                    });
-                                    return vec![Request::PresetPlan { host: p_host, alias }];
-                                }
-                            }
-                        }
-                        if matches!(what, "enable" | "disable" | "add") {
-                            self.catalog_pace.last = None;
-                        }
+                        self.catalog_pace.invalidate();
                     }
                     Err(e) => {
-                        if what == "sync" {
-                            self.pending_preset = None;
-                        }
                         self.message = Some(format!("{host}: {what} refused: {e}"));
                     }
                 }
@@ -1456,11 +1512,11 @@ impl App {
 
     fn on_enter_if_idle(&mut self, now: Instant) -> Vec<Request> {
         let idle = match self.screen {
-            Screen::Ops => self.ops_pace.last.is_none(),
-            Screen::Audit => self.audit_pace.last.is_none(),
-            Screen::Gpu => self.gpu_pace.last.is_none(),
-            Screen::Run => self.presets_pace.last.is_none(),
-            Screen::Catalog => self.catalog_pace.last.is_none(),
+            Screen::Ops => matches!(self.ops_pace, Pace::Ready),
+            Screen::Audit => matches!(self.audit_pace, Pace::Ready),
+            Screen::Gpu => matches!(self.gpu_pace, Pace::Ready),
+            Screen::Run => matches!(self.presets_pace, Pace::Ready),
+            Screen::Catalog => matches!(self.catalog_pace, Pace::Ready),
             _ => false,
         };
         if idle {

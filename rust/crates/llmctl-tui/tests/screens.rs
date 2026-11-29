@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use common::*;
 use llmctl_client::wire::{AuditFinding, EngineReport, OpStatus, PhaseStatus, VramRecordView, VramResponse};
 use llmctl_core::OpKind;
-use llmctl_tui::app::{App, HostGpu, HostResult, LaneHost, LogTarget, Modal, Request, Screen};
+use llmctl_tui::app::{App, HostGpu, HostResult, LaneHost, LogTarget, Modal, PreviewPlan, Request, Screen};
 
 const W: u16 = 132;
 const H: u16 = 30;
@@ -142,6 +142,49 @@ fn run_screen() {
 }
 
 #[test]
+fn stopped_workload_shows_its_configured_model_at_80_columns() {
+    let mut app = base_app();
+    let mut flash = workload("flash", "Stopped", "NotReady", "stopped (manual)", None);
+    flash.model = "qwen3.8-flash-next-strata".into();
+    let llmctl_tui::fleet::HostObservation::Fresh(status) = &mut app.hosts[0].observation else { panic!("expected fresh workstation") };
+    status.workloads.push(flash);
+    for screen in [Screen::Hosts, Screen::Run] {
+        app.screen = screen;
+        let text = render(&app, 80, 24);
+        assert!(text.contains("Configured model  qwen3.8-flash-next-strata"), "{text}");
+        assert!(!text.contains("qwen3.8-flash-next-strata ✓"), "{text}");
+    }
+}
+
+#[test]
+fn stop_from_a_serving_preset_targets_its_engine_and_respects_write_guards() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::Instant;
+
+    let mut app = base_app();
+    app.screen = Screen::Run;
+    let stop = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+    let now = Instant::now();
+    let requests = app.on_key(stop, now);
+    assert!(matches!(requests.as_slice(), [Request::Plan { host, workload, kind: OpKind::Stop, profile: None, .. }]
+        if host == "workstation" && workload == "vllm-engine"));
+
+    app.modal = None;
+    app.run_sel = 1;
+    assert!(app.on_key(stop, now).is_empty());
+    assert!(app.modal.is_none());
+
+    app.screen = Screen::Hosts;
+    app.read_only = true;
+    assert!(app.on_key(stop, now).is_empty());
+    assert!(app.message.as_deref().unwrap().contains("read-only"));
+    app.read_only = false;
+    app.hosts_sel = app.workload_rows().len() - 1;
+    assert!(app.on_key(stop, now).is_empty());
+    assert!(app.message.as_deref().unwrap().contains("STALE"));
+}
+
+#[test]
 fn ops_screen() {
     let mut app = base_app();
     app.screen = Screen::Ops;
@@ -243,7 +286,7 @@ fn preview_modal() {
         workload: "vllm-engine".into(),
         alias: None,
         profile: None,
-        plan: Some(Ok(plan_response(OpKind::Run, "vllm-engine", 42, &["ollama-gpu1"]))),
+        plan: PreviewPlan::Ready(plan_response(OpKind::Run, "vllm-engine", 42, &["ollama-gpu1"])),
         refused: None,
     });
     assert_snapshot("preview", &render(&app, W, H));
@@ -262,7 +305,7 @@ fn preview_modal_of_a_preset_names_its_profile() {
             env_source: "~/.config/llmctl/vllm-engine.env.qwen27b".into(),
             model: "qwen3.8-27b".into(),
         }),
-        plan: Some(Ok(plan_response(OpKind::Run, "vllm-engine", 42, &["ollama-gpu1"]))),
+        plan: PreviewPlan::Ready(plan_response(OpKind::Run, "vllm-engine", 42, &["ollama-gpu1"])),
         refused: None,
     });
     assert_snapshot("preview_preset", &render(&app, W, H));
@@ -278,10 +321,10 @@ fn preview_modal_of_a_drifted_preset_offers_the_sync() {
         workload: "vllm-engine".into(),
         alias: Some("qwen38-unc".into()),
         profile: None,
-        plan: Some(Err(llmctl_tui::api::ApiErr::api(
+        plan: PreviewPlan::Failed(llmctl_tui::api::ApiErr::api(
             llmctl_tui::api::DRIFT_CODE,
             "profile does not render preset qwen38-unc (VLLM_MAX_MODEL_LEN); `--sync` writes it",
-        ))),
+        )),
         refused: None,
     });
     let text = render(&app, W, H);
@@ -299,7 +342,7 @@ fn stale_refused_preview_modal() {
         workload: "vllm-engine".into(),
         alias: None,
         profile: None,
-        plan: Some(Ok(plan_response(OpKind::Run, "vllm-engine", 43, &["ollama-gpu1", "llama-router"]))),
+        plan: PreviewPlan::Ready(plan_response(OpKind::Run, "vllm-engine", 43, &["ollama-gpu1", "llama-router"])),
         refused: Some("inventory revision moved 42 -> 43: the stop targets changed".into()),
     });
     assert_snapshot("preview_refused", &render(&app, W, H));
@@ -342,4 +385,29 @@ fn agent_text_never_puts_control_characters_on_the_terminal() {
             assert!(!cell.symbol().chars().any(char::is_control), "{screen:?}: control char {:?} in a cell", cell.symbol());
         }
     }
+}
+
+#[test]
+fn an_older_reply_cannot_enable_a_reopened_stop_preview() {
+    use llmctl_tui::app::Msg;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = base_app();
+    app.screen = Screen::Hosts;
+    let now = std::time::Instant::now();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let first = app.on_key(key(KeyCode::Char('s')), now);
+    let [Request::Plan { host, kind, workload, generation, .. }] = first.as_slice() else {
+        panic!("expected a stop preview");
+    };
+    app.on_key(key(KeyCode::Esc), now);
+    app.on_key(key(KeyCode::Char('s')), now);
+    app.on_msg(Msg::Planned {
+        generation: *generation,
+        host: host.clone(),
+        kind: *kind,
+        workload: workload.clone(),
+        result: Ok(plan_response(*kind, workload, 42, &[])),
+    }, now);
+    assert!(matches!(app.modal, Some(Modal::Preview { plan: PreviewPlan::Loading, .. })));
+    assert!(app.on_key(key(KeyCode::Char('y')), now).is_empty());
 }

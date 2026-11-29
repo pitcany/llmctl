@@ -697,8 +697,18 @@ fn handle(conn: &mut Connection, msg: DbMsg) -> Result<(), Box<dyn std::error::E
         }
         DbMsg::InsertUpgrade(boxed, tx) => {
             let row = *boxed;
-            let out = conn
-                .execute(
+            let out = (|| -> rusqlite::Result<()> {
+                let txn = conn.transaction()?;
+                // Restaging replaces the old install. Keep the new history row
+                // and the invalidation of the prior preview in one transaction.
+                use crate::upgrade_state::StageStatus;
+                txn.execute(
+                    "UPDATE upgrades SET status=?1, updated_at=?2
+                     WHERE workload=?3 AND env_path=?4 AND status=?5",
+                    params![StageStatus::Superseded.as_str(), row.updated_at.to_rfc3339(),
+                            row.workload, row.env_path, StageStatus::Validated.as_str()],
+                )?;
+                txn.execute(
                     "INSERT INTO upgrades(id, workload, from_version, to_version, env_path,
                                           interpreter, status, detail, operation_id,
                                           created_at, updated_at)
@@ -718,9 +728,9 @@ fn handle(conn: &mut Connection, msg: DbMsg) -> Result<(), Box<dyn std::error::E
                         row.created_at.to_rfc3339(),
                         row.updated_at.to_rfc3339(),
                     ],
-                )
-                .map(|_| ())
-                .map_err(DbError::from);
+                )?;
+                txn.commit()
+            })().map_err(DbError::from);
             let _ = tx.send(out);
         }
         DbMsg::UpdateUpgradeStatus(id, status, detail, op_id, tx) => {

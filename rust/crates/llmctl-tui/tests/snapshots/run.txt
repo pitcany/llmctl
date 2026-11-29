@@ -27,4 +27,4 @@
 │                                                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-↑↓ select · enter run (presets, preview) · S stop · T restart (workloads) · q quit
+s stop serving engine · enter run preset · ↑↓ select · q quit

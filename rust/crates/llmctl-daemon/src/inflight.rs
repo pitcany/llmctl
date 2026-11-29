@@ -98,6 +98,27 @@ pub fn busy(counts: &BTreeMap<u16, u64>, stopping: &[(String, u16)]) -> Vec<(Str
         .collect()
 }
 
+pub(crate) enum DrainDecision {
+    Unavailable,
+    Clear,
+    Wait,
+    Refuse(Vec<(String, u64)>),
+}
+
+impl DrainDecision {
+    pub fn observe(counts: Option<&BTreeMap<u16, u64>>, targets: &[(String, u16)], expired: bool) -> Self {
+        let Some(counts) = counts else { return Self::Unavailable };
+        let remaining = busy(counts, targets);
+        if remaining.is_empty() {
+            Self::Clear
+        } else if expired {
+            Self::Refuse(remaining)
+        } else {
+            Self::Wait
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

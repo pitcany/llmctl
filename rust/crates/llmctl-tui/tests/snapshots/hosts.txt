@@ -27,4 +27,4 @@
 │                                                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-↑↓ select · enter logs · r refresh · ? help · q quit
+s stop engine · enter logs · ↑↓ select · r refresh · ? help · q quit

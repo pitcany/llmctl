@@ -439,9 +439,7 @@ impl OpManager {
         }
         if let Some(path) = coord::lease_path(&inv.platform, def) {
             if let Some(l) = lease::read_active(&path, lease::MAX_AGE_S) {
-                let on_this = l.names(def.name.as_str(), &def.unit.name);
-                let inside_holder = coord::under_lease() == Some(l.pid);
-                if !on_this && !inside_holder {
+                if !l.permits(def.name.as_str(), &def.unit.name, coord::under_lease()) {
                     return Err(OpsError::LaneLeased {
                         workload: def.name.to_string(),
                         what: l.what(),
@@ -503,23 +501,21 @@ impl OpManager {
         let budget = inflight::wait_budget();
         let deadline = tokio::time::Instant::now() + budget;
         loop {
-            let Some(counts) = inflight::in_flight(router, std::time::Duration::from_secs(3)).await
-            else {
-                tracing::debug!(router, "llm-router gave no in-flight counts; not blocking");
-                return Ok(());
-            };
-            let busy = inflight::busy(&counts, &stopping);
-            if busy.is_empty() {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(OpsError::RequestsInFlight {
+            use inflight::DrainDecision;
+            let counts = inflight::in_flight(router, std::time::Duration::from_secs(3)).await;
+            match DrainDecision::observe(counts.as_ref(), &stopping, tokio::time::Instant::now() >= deadline) {
+                DrainDecision::Clear => return Ok(()),
+                DrainDecision::Unavailable => {
+                    tracing::debug!(router, "router gave no in-flight counts");
+                    return Ok(());
+                }
+                DrainDecision::Refuse(busy) => return Err(OpsError::RequestsInFlight {
                     workload: def.name.to_string(),
                     busy,
                     waited_ms: budget.as_millis() as u64,
-                });
+                }),
+                DrainDecision::Wait => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
             }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
 

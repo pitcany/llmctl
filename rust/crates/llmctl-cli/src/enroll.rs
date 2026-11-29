@@ -99,31 +99,80 @@ fn legacy_store_for(store_dir: &std::path::Path, legacy_dir: &std::path::Path) -
 /// The store at `path`. While it does not exist, the pre-M6 store at `legacy`
 /// (if this data dir has one, see [`legacy_store_for`]) is read; the next
 /// save writes `path`.
-fn load_hosts_at(path: &std::path::Path, legacy: Option<&std::path::Path>) -> Hosts {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(_) => match legacy.map(|l| (l, std::fs::read_to_string(l))) {
-            Some((legacy, Ok(text))) if legacy != path => {
-                eprintln!(
-                    "note: no {}; reading the enrollments at {} (copy hosts.json and hosts/ into the data dir)",
-                    path.display(),
-                    legacy.display()
-                );
-                text
-            }
-            _ => return Hosts::default(),
-        },
-    };
-    serde_json::from_str(&text).unwrap_or_default()
+fn load_hosts_at(path: &Path, legacy: Option<&Path>) -> Hosts {
+    read_store(path, legacy).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        Hosts::default()
+    })
 }
 
-pub fn save_hosts(hosts: &Hosts) -> Result<(), String> {
-    let path = hosts_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+fn read_store(path: &Path, legacy: Option<&Path>) -> Result<Hosts, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("invalid {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match legacy {
+            Some(old) if old != path => {
+                let stored = read_store(old, None)?;
+                if !stored.hosts.is_empty() {
+                    eprintln!("no {}; reading enrollments from {}", path.display(), old.display());
+                }
+                Ok(stored)
+            }
+            _ => Ok(Hosts::default()),
+        },
+        Err(e) => Err(format!("reading {}: {e}", path.display())),
     }
-    let text = serde_json::to_string_pretty(hosts).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+/// Own the enrollment transition through its remote effects and local commit.
+struct EnrollmentEdit {
+    path: PathBuf,
+    _lock: std::fs::File,
+    hosts: Hosts,
+}
+
+impl EnrollmentEdit {
+    fn begin() -> Result<Self, String> {
+        let dir = store_dir();
+        let legacy = legacy_store_for(&dir, &llmctl_daemon::app::legacy_data_dir());
+        Self::open(&dir, legacy.as_deref())
+    }
+
+    fn open(dir: &Path, legacy: Option<&Path>) -> Result<Self, String> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        let lock = std::fs::OpenOptions::new().read(true).write(true)
+            .create(true).truncate(false).mode(0o600).open(dir.join("hosts.lock"))
+            .map_err(|e| format!("opening enrollment lock: {e}"))?;
+        // SAFETY: lock owns the descriptor for the lifetime of the edit.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(format!("cannot lock enrollments: {}", std::io::Error::last_os_error()));
+        }
+        let path = dir.join("hosts.json");
+        let hosts = read_store(&path, legacy)?;
+        Ok(Self { path, _lock: lock, hosts })
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let write = || -> std::io::Result<()> {
+            let mut tmp = tempfile::NamedTempFile::new_in(self.path.parent().expect("store directory"))?;
+            serde_json::to_writer_pretty(&mut tmp, &self.hosts)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(&self.path)?;
+            Ok(())
+        };
+        write().map_err(|e| format!("writing {}: {e}", self.path.display()))
+    }
+}
+
+pub fn record_contacts(observed: &Hosts) -> Result<(), String> {
+    let mut edit = EnrollmentEdit::begin()?;
+    for host in &mut edit.hosts.hosts {
+        if let Some(sample) = observed.hosts.iter().find(|s| s.io_platform_uuid == host.io_platform_uuid) {
+            host.last_seen = host.last_seen.max(sample.last_seen);
+        }
+    }
+    edit.save()
 }
 
 pub fn find_host<'a>(hosts: &'a Hosts, name: &str) -> Option<&'a HostRecord> {
@@ -259,6 +308,18 @@ pub async fn bridge_health(alias: &str) -> Result<HealthResponse, String> {
         .health()
         .await
         .map_err(|e| format!("agent health over bridge: {e}"))
+}
+
+/// Only commit an enrollment after the restarted daemon answers for the expected host.
+fn verify_enrollment(health: &HealthResponse, name: &str) -> Result<(), String> {
+    if health.host != name {
+        return Err(format!("expected agent {name}, got {}", health.host));
+    }
+    let protocol = llmctl_client::wire::PROTOCOL_VERSION;
+    if !health.supported_protocols.contains(&protocol) {
+        return Err(format!("agent {name} does not support protocol {protocol}"));
+    }
+    Ok(())
 }
 
 /// Build the agent on the host from a local source tree (M3-D.3: built on
@@ -414,7 +475,8 @@ pub async fn host_add(
         return Err(format!("M3 targets the arm64 Macs; {alias} reports {arch}"));
     }
 
-    let mut hosts = load_hosts();
+    let mut edit = EnrollmentEdit::begin()?;
+    let hosts = &mut edit.hosts;
     // Identity rules (decision 3): the UUID is the host.
     if let Some(existing) = hosts.hosts.iter().find(|h| h.io_platform_uuid == uuid) {
         if existing.ssh_alias != alias {
@@ -424,7 +486,9 @@ pub async fn host_add(
             );
         }
     }
-    let name = name.unwrap_or_else(|| alias.to_string());
+    let existing = hosts.hosts.iter().find(|h| h.io_platform_uuid == uuid);
+    let enrolled_at = existing.map(|h| h.enrolled_at).unwrap_or_else(Utc::now);
+    let name = name.or_else(|| existing.map(|h| h.name.clone())).unwrap_or_else(|| alias.to_string());
     llmctl_core::HostId::new(&name)
         .map_err(|e| format!("host name {name:?} cannot be an agent host id: {e}"))?;
     if let Some(existing) = hosts.hosts.iter().find(|h| h.name == name) {
@@ -475,6 +539,7 @@ pub async fn host_add(
 
     bootstrap_agent(alias, &name)?;
     let health = bridge_health(alias).await?;
+    verify_enrollment(&health, &name)?;
     let record = HostRecord {
         name: name.clone(),
         io_platform_uuid: uuid,
@@ -484,11 +549,11 @@ pub async fn host_add(
         arch,
         agent_version: Some(health.daemon_version.clone()),
         protocol: Some(health.protocol),
-        enrolled_at: Utc::now(),
+        enrolled_at,
         last_seen: Some(Utc::now()),
     };
     hosts.hosts.push(record.clone());
-    save_hosts(&hosts)?;
+    edit.save()?;
     Ok(record)
 }
 
@@ -499,8 +564,9 @@ pub async fn host_upgrade(
     local_binary: Option<PathBuf>,
     source_dir: Option<PathBuf>,
 ) -> Result<(), String> {
-    let mut hosts = load_hosts();
-    let (alias, host_name) = find_host(&hosts, name)
+    let mut edit = EnrollmentEdit::begin()?;
+    let hosts = &mut edit.hosts;
+    let (alias, host_name) = find_host(hosts, name)
         .map(|h| (h.ssh_alias.clone(), h.name.clone()))
         .ok_or_else(|| format!("no enrolled host named {name}"))?;
 
@@ -529,12 +595,13 @@ pub async fn host_upgrade(
     bootstrap_agent(&alias, &host_name)?;
     // After: health + protocol check two.
     let after = bridge_health(&alias).await?;
+    verify_enrollment(&after, &host_name)?;
     if let Some(h) = hosts.hosts.iter_mut().find(|h| h.ssh_alias == alias) {
         h.agent_version = Some(after.daemon_version.clone());
         h.protocol = Some(after.protocol);
         h.last_seen = Some(Utc::now());
     }
-    save_hosts(&hosts)?;
+    edit.save()?;
     println!(
         "agent on {name} upgraded: {} (protocol {}) -> {} (protocol {})",
         before.daemon_version, before.protocol, after.daemon_version, after.protocol
@@ -545,35 +612,26 @@ pub async fn host_upgrade(
 /// `host remove <name>`: boot out the agent, remove its plist and binary.
 /// The data dir (journal, inventory) is kept unless `purge`.
 pub fn host_remove(name: &str, purge: bool) -> Result<(), String> {
-    let mut hosts = load_hosts();
+    let mut edit = EnrollmentEdit::begin()?;
+    let hosts = &mut edit.hosts;
     let Some(record) = hosts.hosts.iter().find(|h| &h.name == name).cloned() else {
         return Err(format!("no enrolled host named {name}"));
     };
     let alias = &record.ssh_alias;
-    let _ = ssh(
+    ssh(
         alias,
         &format!(
-            "launchctl bootout gui/$(id -u)/{AGENT_LABEL} 2>/dev/null || true"
+            "job=gui/$(id -u)/{AGENT_LABEL}; if launchctl print \"$job\" >/dev/null 2>&1; then launchctl bootout \"$job\"; fi"
         ),
-    );
-    let _ = ssh(
-        alias,
-        &format!("rm -f ~/Library/LaunchAgents/{AGENT_LABEL}.plist ~/.local/bin/llmctl-next"),
-    );
+    )?;
+    ssh(alias, &format!("rm -f ~/Library/LaunchAgents/{AGENT_LABEL}.plist ~/.local/bin/llmctl-next"))?;
     if purge {
-        let _ = ssh(alias, "rm -rf ~/.local/state/llmctl-next");
+        ssh(alias, "rm -rf ~/.local/state/llmctl-next")?;
     }
     hosts.hosts.retain(|h| &h.name != name);
-    save_hosts(&hosts)?;
+    edit.save()?;
     let _ = std::fs::remove_file(status_cache_path(name));
-    println!(
-        "removed agent from {name} (data dir kept{})",
-        if purge {
-            " and purged"
-        } else {
-            "; pass --purge to delete it"
-        }
-    );
+    println!("removed agent from {name} (data dir {})", if purge { "purged" } else { "kept" });
     Ok(())
 }
 
@@ -639,6 +697,19 @@ exit 0
 
     fn bootstraps(calls: &[String]) -> usize {
         calls.iter().filter(|c| *c == "bootstrap").count()
+    }
+
+    #[test]
+    fn concurrent_edit_and_malformed_store_leave_the_enrollment_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit = EnrollmentEdit::open(dir.path(), None).unwrap();
+        assert!(EnrollmentEdit::open(dir.path(), None).is_err());
+        edit.save().unwrap();
+        drop(edit);
+        let path = dir.path().join("hosts.json");
+        std::fs::write(&path, "partial").unwrap();
+        assert!(EnrollmentEdit::open(dir.path(), None).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "partial");
     }
 
     #[test]
@@ -774,7 +845,9 @@ exit 0
             enrolled_at: Utc::now(),
             last_seen: None,
         });
-        save_hosts(&hosts).unwrap();
+        let mut edit = EnrollmentEdit::begin().unwrap();
+        edit.hosts = hosts.clone();
+        edit.save().unwrap();
         let back = load_hosts();
         assert_eq!(back, hosts);
         assert!(find_host(&back, "mbp2").is_some());

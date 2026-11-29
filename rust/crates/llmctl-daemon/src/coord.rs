@@ -125,7 +125,7 @@ pub enum LockRefusal {
 }
 
 #[cfg(unix)]
-fn flock_exclusive_nonblocking(file: &File) -> std::io::Result<bool> {
+pub(crate) fn flock_exclusive_nonblocking(file: &File) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
     // SAFETY: `flock` on a descriptor this function borrows for the call.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };

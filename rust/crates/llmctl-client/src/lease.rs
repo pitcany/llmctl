@@ -32,6 +32,14 @@ pub struct Lease {
 }
 
 impl Lease {
+    pub fn permits(&self, workload: &str, unit: &str, holder: Option<u32>) -> bool {
+        holder == Some(self.pid) || self.names(workload, unit)
+    }
+
+    fn is_active(&self, max_age_s: f64) -> bool {
+        self.age_s <= max_age_s && pid_alive(self.pid)
+    }
+
     /// What the lease is on, for messages.
     pub fn what(&self) -> String {
         if !self.swap.is_empty() {
@@ -99,7 +107,7 @@ pub fn read_active(path: &Path, max_age_s: f64) -> Option<Lease> {
         .ok()?
         .as_secs_f64();
     let lease = parse(&std::fs::read_to_string(path).ok()?, now)?;
-    (lease.age_s <= max_age_s && pid_alive(lease.pid)).then_some(lease)
+    lease.is_active(max_age_s).then_some(lease)
 }
 
 /// Linux: the pid has a `/proc` entry. Elsewhere there is no cheap answer;

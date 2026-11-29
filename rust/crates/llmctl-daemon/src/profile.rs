@@ -143,6 +143,21 @@ pub async fn resolve(
     }))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    AlreadyInPlace,
+    Swapped,
+}
+
+impl std::fmt::Display for ApplyOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::AlreadyInPlace => "already in place",
+            Self::Swapped => "swapped",
+        })
+    }
+}
+
 /// The file half of an `ApplyEnvFile` step. Returns what happened, for the
 /// journal (never the contents).
 pub async fn apply_file(
@@ -150,11 +165,11 @@ pub async fn apply_file(
     source: &str,
     source_digest: &str,
     backup: Option<&str>,
-) -> Result<&'static str, String> {
+) -> Result<ApplyOutcome, String> {
     use std::os::unix::fs::PermissionsExt;
     let path = Path::new(path);
     if file_digest(path).await == source_digest {
-        return Ok("already in place");
+        return Ok(ApplyOutcome::AlreadyInPlace);
     }
     let bytes = tokio::fs::read(source)
         .await
@@ -184,7 +199,7 @@ pub async fn apply_file(
         write_replacing(Path::new(backup), &current, env_mode).await?;
     }
     write_replacing(path, &bytes, new_mode).await?;
-    Ok("swapped")
+    Ok(ApplyOutcome::Swapped)
 }
 
 /// Write `bytes` to `path` through a private temp file and a rename, so a
@@ -369,7 +384,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(p("e.env")).unwrap(), "OLD=1\n");
         assert!(!Path::new(&p("e.bak")).exists());
 
-        assert_eq!(apply_file(&p("e.env"), &p("e.env.new"), &new, Some(&p("e.bak"))).await, Ok("swapped"));
+        assert_eq!(apply_file(&p("e.env"), &p("e.env.new"), &new, Some(&p("e.bak"))).await, Ok(ApplyOutcome::Swapped));
         assert_eq!(std::fs::read_to_string(p("e.env")).unwrap(), "NEW=1\n");
         assert_eq!(std::fs::read_to_string(p("e.bak")).unwrap(), "OLD=1\n");
         // The profile was 0600 (set below before the swap): its contents do
@@ -383,16 +398,16 @@ mod tests {
         // the new bytes (it must still undo the first swap).
         assert_eq!(
             apply_file(&p("e.env"), &p("e.env.new"), &new, Some(&p("e.bak"))).await,
-            Ok("already in place")
+            Ok(ApplyOutcome::AlreadyInPlace)
         );
         assert_eq!(std::fs::read_to_string(p("e.bak")).unwrap(), "OLD=1\n");
 
         // The restore reads the backup; a restore when nothing was swapped
         // is a no-op even if the backup is stale or missing.
-        assert_eq!(apply_file(&p("e.env"), &p("e.bak"), &old, None).await, Ok("swapped"));
+        assert_eq!(apply_file(&p("e.env"), &p("e.bak"), &old, None).await, Ok(ApplyOutcome::Swapped));
         assert_eq!(std::fs::read_to_string(p("e.env")).unwrap(), "OLD=1\n");
         std::fs::remove_file(p("e.bak")).unwrap();
-        assert_eq!(apply_file(&p("e.env"), &p("e.bak"), &old, None).await, Ok("already in place"));
+        assert_eq!(apply_file(&p("e.env"), &p("e.bak"), &old, None).await, Ok(ApplyOutcome::AlreadyInPlace));
     }
 
     #[test]

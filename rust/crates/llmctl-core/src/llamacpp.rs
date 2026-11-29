@@ -411,6 +411,7 @@ fn split_comment(rest: &str) -> (&str, Option<&str>) {
 pub fn import(text: &str) -> Result<RouterPreset, PresetError> {
     let mut p = RouterPreset::default();
     let mut pending: Vec<String> = Vec::new();
+    let mut entries = &mut p.top;
     for (n, raw) in text.lines().enumerate() {
         let line_no = n + 1;
         let line = raw.trim_end_matches('\r');
@@ -446,12 +447,14 @@ pub fn import(text: &str) -> Result<RouterPreset, PresetError> {
                     })
                 }
             };
-            p.sections.push(Section {
+            let section = Section {
                 name,
                 before: std::mem::take(&mut pending),
                 inline,
                 entries: Vec::new(),
-            });
+            };
+            p.sections.push(section);
+            entries = &mut p.sections.last_mut().expect("just opened a section").entries;
             continue;
         }
         let eq = t.find('=').ok_or_else(|| PresetError::Parse {
@@ -473,10 +476,7 @@ pub fn import(text: &str) -> Result<RouterPreset, PresetError> {
             before: std::mem::take(&mut pending),
             inline: inline.map(|c| c.trim_end_matches([' ', '\t']).to_string()),
         };
-        match p.sections.last_mut() {
-            Some(s) => s.entries.push(entry),
-            None => p.top.push(entry),
-        }
+        entries.push(entry);
     }
     p.trailing = pending;
     Ok(p)

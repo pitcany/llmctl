@@ -78,14 +78,15 @@ fn kind_of_msg(m: &Msg) -> &'static str {
         Msg::Gpu(_) => "gpu",
         Msg::Logs { .. } => "logs",
         Msg::Planned { .. } => "plan",
-        Msg::Admitted { .. } | Msg::StaleRefused { .. } => "admit",
-        Msg::OpUpdate { .. } => "op",
+        Msg::Admitted { .. } | Msg::AdmissionUnknown { .. } | Msg::StaleRefused { .. } => "admit",
+        Msg::OpUpdate { .. } | Msg::WatchInterrupted { .. } => "op",
         Msg::WriteDone { what: "cancel", .. } => "cancel",
         Msg::WriteDone { .. } => "ack",
         Msg::Presets(_) => "presets",
         Msg::Catalog(_) => "catalog",
         Msg::PresetPlanned { .. } => "presets",
         Msg::ScanDone { .. } => "catalog",
+        Msg::PresetSynced { .. } => "presets",
         Msg::SimpleWrite { .. } => "catalog",
     }
 }

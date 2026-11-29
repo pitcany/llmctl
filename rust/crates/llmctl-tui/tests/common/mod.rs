@@ -96,9 +96,7 @@ pub fn snapshot(name: &str, status: StatusResponse, local: bool) -> HostSnapshot
     HostSnapshot {
         name: name.into(),
         local,
-        fresh: Some(status),
-        cached: None,
-        error: None,
+        observation: llmctl_tui::fleet::HostObservation::Fresh(status),
         agent_version: Some("0.1.0".into()),
         last_seen: Some(t0() - chrono::Duration::seconds(2)),
         fetched_at: t0(),
@@ -109,9 +107,10 @@ pub fn stale_snapshot(name: &str, cached: StatusResponse) -> HostSnapshot {
     HostSnapshot {
         name: name.into(),
         local: false,
-        fresh: None,
-        cached: Some(cached),
-        error: Some("no answer within 10 s: asleep or unreachable (LLMCTL_NEXT_STATUS_TIMEOUT_S sets the limit)".into()),
+        observation: llmctl_tui::fleet::HostObservation::Offline {
+            cached: Some(cached),
+            error: "no answer within 10 s: asleep or unreachable (LLMCTL_NEXT_STATUS_TIMEOUT_S sets the limit)".into(),
+        },
         agent_version: None,
         last_seen: Some(t0() - chrono::Duration::minutes(42)),
         fetched_at: t0(),
@@ -182,6 +181,10 @@ pub struct Fake {
     pub engines: Mutex<Vec<EngineReport>>,
     pub revision: AtomicU64,
     /// The next admit is refused as stale (and the revision moves).
+    pub keep_executing: AtomicBool,
+    pub poll_offline: AtomicBool,
+    pub lose_first_request: AtomicBool,
+    pub lose_next_ack: AtomicBool,
     pub stale_next_admit: AtomicBool,
     /// Every call, in order (`admit rev=42 stops=[...]`).
     pub calls: Mutex<Vec<String>>,
@@ -218,6 +221,10 @@ impl Fake {
             logs: Mutex::new(Vec::new()),
             lanes: Mutex::new(None),
             engines: Mutex::new(Vec::new()),
+            keep_executing: AtomicBool::new(false),
+            poll_offline: AtomicBool::new(false),
+            lose_first_request: AtomicBool::new(false),
+            lose_next_ack: AtomicBool::new(false),
             stale_next_admit: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
             presets: Mutex::new(Vec::new()),
@@ -278,11 +285,14 @@ impl AgentApi for Fake {
     }
     fn operation(&self, id: String) -> BoxFut<'_, OperationView> {
         fake!(self, format!("operation {id}"), {
+            if self.poll_offline.load(Ordering::SeqCst) {
+                return Err(ApiErr::transport("offline"));
+            }
             let mut ops = self.ops.lock().unwrap();
             match ops.iter_mut().find(|o| o.id == id) {
                 Some(o) => {
                     // Each look moves an executing operation to the end.
-                    if o.status == OpStatus::Executing {
+                    if o.status == OpStatus::Executing && !self.keep_executing.load(Ordering::SeqCst) {
                         o.status = OpStatus::Succeeded;
                         for p in &mut o.phases {
                             p.status = PhaseStatus::Done;
@@ -424,6 +434,9 @@ impl AgentApi for Fake {
             .map(|p| format!(" profile={}", p.env_source.rsplit('/').next().unwrap_or(&p.env_source)))
             .unwrap_or_default();
         fake!(self, format!("admit {} {} rev={:?} stops={:?}{profile}", req.kind, req.workload, req.expected_revision, req.expected_stop_targets), {
+            if self.lose_first_request.swap(false, Ordering::SeqCst) {
+                return Err(ApiErr::transport("request lost"));
+            }
             if self.stale_next_admit.swap(false, Ordering::SeqCst) {
                 let old = self.revision.fetch_add(1, Ordering::SeqCst);
                 return Err(ApiErr::api(
@@ -443,6 +456,9 @@ impl AgentApi for Fake {
             );
             let o = OperationView { idempotency_key: req.idempotency_key.clone(), ..o };
             self.ops.lock().unwrap().push(o.clone());
+            if self.lose_next_ack.swap(false, Ordering::SeqCst) {
+                return Err(ApiErr::transport("ack lost"));
+            }
             Ok(AdmitResponse { operation: o, replayed: false })
         })
     }

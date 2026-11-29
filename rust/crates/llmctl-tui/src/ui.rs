@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::{op_active, short, App, CatalogRow, Modal, RunRow, Screen};
+use crate::app::{op_active, short, App, CatalogRow, Modal, PreviewPlan, Progress, RunRow, Screen, WatchStatus};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
 const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
@@ -81,8 +81,15 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let hints = match app.screen {
-        Screen::Hosts => "↑↓ select · enter logs · r refresh · ? help · q quit",
-        Screen::Run => "↑↓ select · enter run (presets, preview) · S stop · T restart (workloads) · q quit",
+        Screen::Hosts if app.read_only => "↑↓ select · enter logs · r refresh · ? help · q quit",
+        Screen::Hosts => "s stop engine · enter logs · ↑↓ select · r refresh · ? help · q quit",
+        Screen::Run if app.read_only => "↑↓ select · r refresh · ? help · q quit",
+        Screen::Run => match app.run_rows().get(app.run_sel) {
+            Some(RunRow::Preset { preset, .. }) if preset.link.as_ref().is_some_and(|l| l.active) =>
+                "s stop serving engine · enter run preset · ↑↓ select · q quit",
+            Some(RunRow::Preset { .. }) => "enter run preset · select its workload to stop the engine · ↑↓ select · q quit",
+            _ => "s stop engine · enter run · T restart · ↑↓ select · q quit",
+        },
         Screen::Ops => "↑↓ select · C cancel · A acknowledge · r refresh · q quit",
         Screen::Logs => "↑↓ pick · enter open · f follow · PgUp/PgDn scroll · End newest · q quit",
         Screen::Gpu => "r refresh · ? help · q quit",
@@ -100,8 +107,8 @@ fn boxed(title: String) -> Block<'static> {
 
 // ---- Hosts --------------------------------------------------------------
 
-/// One workload line, shared by Hosts and Run.
-fn workload_line(app: &App, w: &WorkloadView, stale: bool) -> Line<'static> {
+/// The observed workload and, when different, its configured model.
+fn workload_item(app: &App, w: &WorkloadView, stale: bool) -> ListItem<'static> {
     let serves = match (&w.served_model, w.served_model_verified) {
         (Some(m), true) => format!("{m} ✓"),
         (Some(m), false) => format!("{m} ~"),
@@ -125,7 +132,7 @@ fn workload_line(app: &App, w: &WorkloadView, stale: bool) -> Line<'static> {
         (_, "notready" | "failed") if w.process.eq_ignore_ascii_case("running") => BAD,
         _ => Style::new(),
     };
-    Line::from(vec![
+    let observed = Line::from(vec![
         Span::raw(format!("  {:<20} ", truncate(&w.name, 20))),
         Span::styled(format!("{:<9}", w.process), if stale { STALE } else { Style::new() }),
         Span::styled(format!("{:<10}", w.readiness), ready_style),
@@ -133,13 +140,18 @@ fn workload_line(app: &App, w: &WorkloadView, stale: bool) -> Line<'static> {
         Span::raw(format!("{:<30} ", truncate(&serves, 30))),
         Span::styled(format!("{:<8} ", w.ownership), DIM),
         Span::styled(format!("{seen}{fresh_mark}"), if stale { STALE } else { DIM }),
-    ])
+    ]);
+    let mut lines = vec![observed];
+    if !w.model.is_empty() && w.model != "-" && w.served_model.as_ref() != Some(&w.model) {
+        lines.push(Line::styled(format!("    Configured model  {}", w.model), DIM));
+    }
+    ListItem::new(lines)
 }
 
 fn host_header(app: &App, h: &crate::fleet::HostSnapshot) -> Line<'static> {
     let agent = h.agent_version.clone().unwrap_or_else(|| "?".into());
-    match (&h.fresh, &h.cached) {
-        (Some(s), _) => Line::from(vec![
+    match &h.observation {
+        crate::fleet::HostObservation::Fresh(s) => Line::from(vec![
             Span::styled(format!("{:<12}", h.name), BOLD),
             Span::raw(format!(
                 " agent {agent}  {}  seen {}  revision {}  {} workload(s)",
@@ -149,7 +161,7 @@ fn host_header(app: &App, h: &crate::fleet::HostSnapshot) -> Line<'static> {
                 s.workloads.len()
             )),
         ]),
-        (None, cached) => {
+        crate::fleet::HostObservation::Offline { cached, .. } => {
             let since = match h.last_seen {
                 Some(t) => format!("last seen {}", app.ago(t)),
                 None => "never seen".into(),
@@ -177,13 +189,13 @@ fn host_items(app: &App, with_children: bool) -> (Vec<ListItem<'static>>, Vec<us
     }
     for h in &app.hosts {
         items.push(ListItem::new(host_header(app, h)));
-        if let Some(err) = &h.error {
+        if let crate::fleet::HostObservation::Offline { error: err, .. } = &h.observation {
             items.push(ListItem::new(Line::styled(format!("  ({err})"), STALE)));
         }
         if let Some(s) = h.shown() {
             for w in &s.workloads {
                 selectable.push(items.len());
-                items.push(ListItem::new(workload_line(app, w, h.is_stale())));
+                items.push(workload_item(app, w, h.is_stale()));
                 if with_children {
                     for m in app.loaded_under(&h.name, &w.name) {
                         items.push(ListItem::new(Line::styled(format!("      └ loaded {m}"), DIM)));
@@ -252,7 +264,7 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
                     last = Some((w.host, false));
                 }
                 selectable.push(items.len());
-                items.push(ListItem::new(workload_line(app, w.workload, w.stale)));
+                items.push(workload_item(app, w.workload, w.stale));
             }
         }
     }
@@ -639,7 +651,7 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
                 let t = format!("scan on {host}: {} weights, {} not cataloged", s.found.len(), fresh.len());
                 let mut out = Vec::new();
                 for fdat in fresh {
-                    selectable.push(items.len());
+                    selectable.push(items.len() + 1 + out.len());
                     out.push(Line::styled(
                         format!("  + {:<34} {:<9} {} · R records", truncate(&fdat.source, 34), fdat.engine, fdat.store),
                         GOOD,
@@ -658,7 +670,7 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
         items.push(ListItem::new(Line::styled(format!(" {title}"), BOLD)));
         items.extend(lines.into_iter().map(ListItem::new));
     }
-    let title = format!(" Catalog ({} rows){} ", rows.len(), stale_note(app));
+    let title = format!(" Catalog ({} rows){} · w for configured workloads ", rows.len(), stale_note(app));
     let mut state = ListState::default().with_selected(selectable.get(app.catalog_sel).copied());
     let list = List::new(items).block(boxed(title)).highlight_style(SEL);
     f.render_stateful_widget(list, parts[0], &mut state);
@@ -832,7 +844,8 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                 Line::styled("Everywhere", BOLD),
                 Line::raw("  r refresh now (unreachable hosts too) · ? help · q / ctrl-c quit · esc clear message"),
                 Line::styled("Writes (each previewed or confirmed first)", BOLD),
-                Line::raw("  Run: enter run (preset or workload) → plan preview → y admits · S stop · T restart (workloads)"),
+                Line::raw("  Hosts or Run: s previews stopping the selected workload · y confirms"),
+                Line::raw("  Run: enter previews a run · T previews a workload restart"),
                 Line::raw("  Run on a drifted preset: s syncs the profile env, then the preview returns"),
                 Line::raw("  Catalog: E enable · D disable · R record a scanned weight → y/n · s scans (a read)"),
                 Line::raw("  Operations: C cancel · A acknowledge → y/n"),
@@ -862,8 +875,8 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                 None => format!("{kind} {workload}"),
             };
             match plan {
-                None => l.push(Line::styled(format!("planning {what} on {host}…"), DIM)),
-                Some(Err(e)) => {
+                PreviewPlan::Loading => l.push(Line::styled(format!("planning {what} on {host}…"), DIM)),
+                PreviewPlan::Failed(e) => {
                     l.push(Line::styled(format!("no plan: {e}"), BAD));
                     if e.is(crate::api::DRIFT_CODE) && alias.is_some() {
                         l.push(Line::raw(""));
@@ -874,7 +887,7 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                         l.push(Line::styled("esc close", BOLD));
                     }
                 }
-                Some(Ok(p)) => {
+                PreviewPlan::Ready(p) => {
                     if let (Some(a), Some(pr)) = (alias, profile) {
                         let name = pr.env_source.rsplit('/').next().unwrap_or(&pr.env_source);
                         l.push(Line::styled(
@@ -897,22 +910,24 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
             }
             (format!(" {what} on {host}: preview "), l)
         }
-        Modal::Progress { host, kind, workload, op, error } => {
+        Modal::Progress { host, kind, workload, state, .. } => {
             let mut l = Vec::new();
-            match (op, error) {
-                (_, Some(e)) => l.push(Line::styled(format!("not admitted: {e}"), BAD)),
-                (None, None) => l.push(Line::styled("admitting…", DIM)),
-                (Some(o), None) => {
-                    l.extend(op_detail(app, host, o));
-                    l.push(Line::raw(""));
-                    if op_active(o) {
-                        l.push(Line::styled("following… esc closes (the operation keeps running; see o)", DIM));
+            match state {
+                Progress::Admitting => l.push(Line::styled("admitting…", DIM)),
+                Progress::Refused(e) => l.push(Line::styled(format!("not admitted: {e}"), BAD)),
+                Progress::Unknown(detail) => l.push(Line::styled(detail.clone(), STALE)),
+                Progress::Observed { op, watch } => {
+                    if op_active(op) {
+                        l.push(match watch {
+                            WatchStatus::Current => Line::styled("following… esc closes (see Operations for progress)", DIM),
+                            WatchStatus::Retrying(e) => Line::styled(format!("Last known status · retrying: {e}"), STALE),
+                            WatchStatus::Expired => Line::styled("Updates paused after 30 min offline. Esc, then o for Operations.", STALE),
+                        });
                     }
+                    l.extend(op_detail(app, host, op));
                 }
             }
-            if op.as_ref().is_some_and(|o| !op_active(o)) || error.is_some() {
-                l.push(Line::styled("esc / enter close", BOLD));
-            }
+            l.push(Line::styled("esc / enter close", BOLD));
             (format!(" {kind} {workload} on {host} "), l)
         }
     };

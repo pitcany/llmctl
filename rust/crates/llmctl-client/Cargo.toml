@@ -20,6 +20,4 @@ hyper-util = { workspace = true }
 http-body-util = { workspace = true }
 tower = { workspace = true }
 tracing = { workspace = true }
-
-[dev-dependencies]
 tempfile = { workspace = true }

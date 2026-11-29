@@ -561,9 +561,12 @@ fn directives(source: &str) -> Vec<(String, String)> {
     let mut continued = false;
     for line in source.lines() {
         let trimmed = line.trim();
+        if trimmed.starts_with(['#', ';']) {
+            continue;
+        }
         let was_continued = continued;
         continued = trimmed.ends_with('\\');
-        if was_continued || trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
+        if was_continued || trimmed.is_empty() {
             continue;
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -699,6 +702,15 @@ pub(crate) async fn daemon_reload(timeout: Duration) -> Result<(), EngineError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comment_lines_do_not_change_continuation_state() {
+        let source = "[Service]\n# comment \\\nExecStart=command \\\n; ignored\nargument=value\nRestart=always";
+        assert_eq!(directives(source), vec![
+            ("Service".into(), "ExecStart".into()), ("Service".into(), "Restart".into()),
+        ]);
+    }
+
     use serde_json::json;
 
     #[test]

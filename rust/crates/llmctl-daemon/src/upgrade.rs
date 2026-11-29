@@ -28,6 +28,7 @@ use llmctl_core::{
 
 use crate::app::AppState;
 use crate::db::UpgradeRow;
+use crate::upgrade_state::StageStatus;
 use crate::ops::{AdmitOutcome, AdmitParams, OpsError};
 
 #[derive(Debug, thiserror::Error)]
@@ -228,7 +229,7 @@ async fn refuse_restage_of_live_or_rollback_dir(
     let rollback_target = rows
         .iter()
         .rev()
-        .find(|r| r.status == "promoted")
+        .find(|r| r.status == StageStatus::Promoted.as_str())
         .and_then(|r| {
             r.detail.as_ref().and_then(|d| {
                 d.get("old_executable")
@@ -363,7 +364,7 @@ async fn stage_python_env(
                 version,
                 &env,
                 &interpreter,
-                "failed",
+                StageStatus::Failed,
                 Some(json!({"error": e})),
             )
             .await?;
@@ -399,7 +400,7 @@ async fn stage_python_env(
         version,
         &env,
         &interpreter,
-        "validated",
+        StageStatus::Validated,
         Some(validation.clone()),
     )
     .await?;
@@ -495,7 +496,7 @@ pub async fn stage_release_archive(
                 version,
                 &dir,
                 Path::new(""),
-                "failed",
+                StageStatus::Failed,
                 Some(json!({"error": format!("checksum mismatch: archive is {digest}, recipe expects {expected}")})),
             )
             .await?;
@@ -644,7 +645,7 @@ async fn finish_dir_stage(
                 version,
                 dir,
                 Path::new(""),
-                "failed",
+                StageStatus::Failed,
                 Some(json!({"error": e})),
             )
             .await?;
@@ -684,7 +685,7 @@ async fn finish_dir_stage(
         version,
         dir,
         Path::new(final_exe),
-        "validated",
+        StageStatus::Validated,
         Some(validation.clone()),
     )
     .await?;
@@ -697,7 +698,7 @@ async fn record_row(
     to_version: &str,
     env: &Path,
     interpreter: &Path,
-    status: &str,
+    status: StageStatus,
     detail: Option<serde_json::Value>,
 ) -> Result<UpgradeRow, UpgradeError> {
     let from_version = pinned_version_of(state, workload)
@@ -717,23 +718,12 @@ async fn record_row(
         to_version: to_version.to_string(),
         env_path: env.display().to_string(),
         interpreter: interpreter.display().to_string(),
-        status: status.to_string(),
+        status: status.as_str().to_owned(),
         detail,
         operation_id: None,
         created_at: now,
         updated_at: now,
     };
-    // An earlier, never-promoted stage of this env was just rebuilt over:
-    // its row no longer describes what is on disk.
-    for old in state.ops.db().list_upgrades(workload).await? {
-        if old.env_path == row.env_path && old.status == "validated" {
-            state
-                .ops
-                .db()
-                .set_upgrade_status_if(&old.id, "validated", "superseded", None)
-                .await?;
-        }
-    }
     state.ops.db().insert_upgrade(row.clone()).await?;
     Ok(row)
 }
@@ -746,51 +736,24 @@ async fn settle(state: &AppState, name: &str) -> Result<Vec<UpgradeRow>, Upgrade
     let rows = state.ops.db().list_upgrades(name).await?;
     let mut changed = false;
     for r in &rows {
-        let (op_id, done, failed) = match r.status.as_str() {
-            "promoting" => (r.operation_id.clone(), "promoted", "failed"),
-            "rolling_back" => (
-                r.detail
-                    .as_ref()
-                    .and_then(|d| d.get("rollback_operation_id")?.as_str().map(String::from)),
-                "rolled_back",
-                // A rollback operation that failed *but restored the
-                // world* leaves the promote standing: the row returns to
-                // `promoted` with its N stash intact, so the rollback is
-                // retryable instead of burning the recovery target. Only
-                // a failed restoration (world left different) fails the
-                // row — a human decides from the needs_attention op.
-                "restored-promoted-or-failed",
-            ),
+        let stage = StageStatus::from_record(&r.status);
+        let op_id = match stage {
+            Some(StageStatus::Promoting) => r.operation_id.clone(),
+            Some(StageStatus::RollingBack) => r.detail.as_ref()
+                .and_then(|d| d.get("rollback_operation_id")?.as_str().map(String::from)),
             _ => continue,
         };
         let Some(op_id) = op_id else { continue };
         let Some(op) = state.ops.db().get_op(&op_id).await? else {
             continue;
         };
-        if !op.status.is_terminal() {
-            continue;
-        }
-        let to = if op.status == llmctl_client::wire::OpStatus::Succeeded {
-            done.to_string()
-        } else if failed == "restored-promoted-or-failed" {
-            let restored = op
-                .recovery
-                .as_ref()
-                .and_then(|rec| rec.get("outcome"))
-                .and_then(|v| v.as_str())
-                .is_some_and(|o| o == "restored");
-            if restored {
-                "promoted".to_string()
-            } else {
-                "failed".to_string()
-            }
-        } else {
-            failed.to_string()
-        };
+        let restored = op.recovery.as_ref()
+            .and_then(|rec| rec.get("outcome")?.as_str()) == Some("restored");
+        let Some(to) = stage.and_then(|s| s.settle(op.status, restored)) else { continue };
         changed |= state
             .ops
             .db()
-            .set_upgrade_status_if(&r.id, &r.status, &to, None)
+            .set_upgrade_status_if(&r.id, &r.status, to.as_str(), None)
             .await?;
     }
     if changed {
@@ -899,7 +862,7 @@ pub async fn promote(
     let Some(row) = rows.iter().rev().find(|r| r.to_version == version) else {
         return Err(refuse(format!("no upgrade record for {name} at {version}")));
     };
-    if row.status != "validated" {
+    if row.status != StageStatus::Validated.as_str() {
         return Err(refuse(format!(
             "stage for {version} is {} (not validated); restage it",
             row.status
@@ -1037,7 +1000,7 @@ pub async fn promote(
                 .db()
                 .update_upgrade_status(
                     &row.id,
-                    "promoting",
+                    StageStatus::Promoting.as_str(),
                     Some(stash),
                     Some(row_op.id.to_string()),
                 )
@@ -1137,7 +1100,7 @@ pub async fn rollback(
 ) -> Result<llmctl_client::wire::OperationView, UpgradeError> {
     let (wl, current_def, recipe) = managed_parts(state, name).await?;
     let rows = settle(state, name).await?;
-    let Some(last) = rows.iter().rev().find(|r| r.status == "promoted") else {
+    let Some(last) = rows.iter().rev().find(|r| r.status == StageStatus::Promoted.as_str()) else {
         return Err(refuse(format!(
             "no promoted upgrade to roll {name} back to"
         )));
@@ -1182,7 +1145,7 @@ pub async fn rollback(
     if !state
         .ops
         .db()
-        .set_upgrade_status_if(&last.id, "promoted", "rolling_back", None)
+        .set_upgrade_status_if(&last.id, StageStatus::Promoted.as_str(), StageStatus::RollingBack.as_str(), None)
         .await?
     {
         return Err(refuse(format!(
@@ -1210,8 +1173,8 @@ pub async fn rollback(
                 .db()
                 .set_upgrade_status_if(
                     &last.id,
-                    "rolling_back",
-                    "rolling_back",
+                    StageStatus::RollingBack.as_str(),
+                    StageStatus::RollingBack.as_str(),
                     Some(detail_with(
                         &last.detail,
                         "rollback_operation_id",
@@ -1226,7 +1189,7 @@ pub async fn rollback(
             state
                 .ops
                 .db()
-                .set_upgrade_status_if(&last.id, "rolling_back", "promoted", None)
+                .set_upgrade_status_if(&last.id, StageStatus::RollingBack.as_str(), StageStatus::Promoted.as_str(), None)
                 .await?;
             Err(e)
         }
@@ -1374,10 +1337,6 @@ pub async fn vendor_plan(
     }))
 }
 
-/// Statuses whose install may still be used: promotable, live, a rollback
-/// target down the promote chain, or mid-operation.
-const ENV_IN_USE: [&str; 4] = ["validated", "promoted", "promoting", "rolling_back"];
-
 /// The install id an entry under the installs root belongs to, if it is
 /// `name`'s: `{name}-{version}-{hash8}` (plus `.staging`/`.log`/`.archive`
 /// for the markers), with the hash recomputed so `engine` never claims
@@ -1394,7 +1353,7 @@ fn owned_env_id(name: &str, file_name: &str) -> Option<String> {
 
 /// Remove `name`'s installs that nothing can use any more: rolled back,
 /// failed, superseded, or left by an interrupted stage. Kept: the live
-/// install, every install a row in [`ENV_IN_USE`] points at (its own and
+/// install, every install a row in [`StageStatus::keeps_install`] points at (its own and
 /// its rollback target), and anything that is not this workload's. Rows
 /// whose install is gone become `discarded`.
 pub async fn gc(state: &AppState, name: &str) -> Result<serde_json::Value, UpgradeError> {
@@ -1411,7 +1370,7 @@ pub async fn gc(state: &AppState, name: &str) -> Result<serde_json::Value, Upgra
     }
     for r in rows
         .iter()
-        .filter(|r| ENV_IN_USE.contains(&r.status.as_str()))
+        .filter(|r| StageStatus::keeps_install(&r.status))
     {
         in_use.push(r.interpreter.clone());
         in_use.push(r.env_path.clone());
@@ -1459,8 +1418,8 @@ pub async fn gc(state: &AppState, name: &str) -> Result<serde_json::Value, Upgra
     }
 
     // History stays; a row whose env no longer exists says so.
-    for r in rows.iter().filter(|r| r.status != "discarded") {
-        if !ENV_IN_USE.contains(&r.status.as_str())
+    for r in rows.iter().filter(|r| r.status != StageStatus::Discarded.as_str()) {
+        if !StageStatus::keeps_install(&r.status)
             && !Path::new(&r.env_path).exists()
             && owned_env_id(
                 name,
@@ -1474,7 +1433,7 @@ pub async fn gc(state: &AppState, name: &str) -> Result<serde_json::Value, Upgra
             state
                 .ops
                 .db()
-                .set_upgrade_status_if(&r.id, &r.status, "discarded", None)
+                .set_upgrade_status_if(&r.id, &r.status, StageStatus::Discarded.as_str(), None)
                 .await?;
         }
     }

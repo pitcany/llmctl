@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use llmctl_client::wire::{OpStatus, PhaseStatus};
 use llmctl_core::OpKind;
-use llmctl_tui::app::{Modal, Screen};
+use llmctl_tui::app::{Modal, PreviewPlan, Progress, Screen};
 use llmctl_tui::fleet::HostTarget;
 use llmctl_tui::{Options, Runner};
 use ratatui::backend::TestBackend;
@@ -61,6 +61,27 @@ fn ws() -> Arc<Fake> {
 }
 
 const T: Duration = Duration::from_secs(5);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosts_stop_previews_the_selected_engine_and_waits_for_confirmation() {
+    let fake = ws();
+    let mut r = runner(vec![target(fake.clone(), true)], false, T);
+    settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
+    r.step(code(KeyCode::Down)).unwrap();
+    for stop in ['s', 'S'] {
+        r.step(key(stop)).unwrap();
+        settle(&mut r, T, "stop preview", |r| matches!(&r.app.modal,
+            Some(Modal::Preview { kind: OpKind::Stop, workload, plan: PreviewPlan::Ready(_), .. }) if workload == "llama-router"
+        )).await;
+        assert!(!fake.calls().iter().any(|c| c.starts_with("admit")));
+        if stop == 's' {
+            r.step(key('n')).unwrap();
+            assert!(r.app.modal.is_none());
+        }
+    }
+    r.step(key('y')).unwrap();
+    settle(&mut r, T, "stop admitted", |_| fake.calls().iter().any(|c| c.starts_with("admit stop llama-router"))).await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_asks_first_and_no_sends_nothing() {
@@ -145,7 +166,7 @@ async fn run_previews_then_admits_exactly_that_plan_and_follows_it() {
 
     // Preview, then decline: nothing admitted.
     r.step(code(KeyCode::Enter)).unwrap();
-    settle(&mut r, T, "plan", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: Some(Ok(_)), .. }))).await;
+    settle(&mut r, T, "plan", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: PreviewPlan::Ready(_), .. }))).await;
     assert!(screen_text(&r).contains("STOP TARGETS: ollama-gpu1"));
     r.step(key('n')).unwrap();
     assert!(r.app.modal.is_none());
@@ -154,11 +175,11 @@ async fn run_previews_then_admits_exactly_that_plan_and_follows_it() {
 
     // Preview, confirm: one admit with the previewed revision and stops.
     r.step(code(KeyCode::Enter)).unwrap();
-    settle(&mut r, T, "plan", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: Some(Ok(_)), .. }))).await;
+    settle(&mut r, T, "plan", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: PreviewPlan::Ready(_), .. }))).await;
     r.step(key('y')).unwrap();
     assert!(matches!(r.app.modal, Some(Modal::Progress { .. })));
     settle(&mut r, T, "op done", |r| {
-        matches!(&r.app.modal, Some(Modal::Progress { op: Some(o), .. }) if o.status == OpStatus::Succeeded)
+        matches!(&r.app.modal, Some(Modal::Progress { state: Progress::Observed { op: o, .. }, .. }) if o.status == OpStatus::Succeeded)
     })
     .await;
     let admits: Vec<String> = fake.calls().into_iter().filter(|c| c.starts_with("admit")).collect();
@@ -180,12 +201,12 @@ async fn a_stale_plan_is_refused_and_the_fresh_one_must_be_confirmed_again() {
     settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
     r.step(key('w')).unwrap();
     r.step(code(KeyCode::Enter)).unwrap();
-    settle(&mut r, T, "plan", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: Some(Ok(_)), .. }))).await;
+    settle(&mut r, T, "plan", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: PreviewPlan::Ready(_), .. }))).await;
     r.step(key('y')).unwrap();
 
     // The agent refuses the old confirmation; the TUI shows the fresh plan
     // and asks again. Nothing ran.
-    settle(&mut r, T, "refused", |r| matches!(&r.app.modal, Some(Modal::Preview { refused: Some(_), plan: Some(Ok(_)), .. }))).await;
+    settle(&mut r, T, "refused", |r| matches!(&r.app.modal, Some(Modal::Preview { refused: Some(_), plan: PreviewPlan::Ready(_), .. }))).await;
     let text = screen_text(&r);
     assert!(text.contains("REFUSED: the plan changed since the preview"), "{text}");
     assert!(text.contains("STOP TARGETS: ollama-gpu1, llama-router"), "{text}");
@@ -201,7 +222,7 @@ async fn a_stale_plan_is_refused_and_the_fresh_one_must_be_confirmed_again() {
     // Confirming the fresh plan admits that plan, with its own revision.
     r.step(key('y')).unwrap();
     settle(&mut r, T, "op done", |r| {
-        matches!(&r.app.modal, Some(Modal::Progress { op: Some(o), .. }) if o.status == OpStatus::Succeeded)
+        matches!(&r.app.modal, Some(Modal::Progress { state: Progress::Observed { op: o, .. }, .. }) if o.status == OpStatus::Succeeded)
     })
     .await;
     let admits: Vec<String> = fake.calls().into_iter().filter(|c| c.starts_with("admit")).collect();
@@ -229,7 +250,7 @@ async fn a_sleeping_host_shows_stale_from_the_cache_within_the_timeout() {
     assert!(took < timeout + Duration::from_millis(500), "status --all bound not applied: {took:?}");
     let m5 = r.app.hosts.iter().find(|h| h.name == "m5").unwrap();
     assert!(m5.is_stale());
-    assert!(m5.cached.is_some(), "cached observations must be shown");
+    assert!(m5.shown().is_some(), "cached observations must be shown");
     let text = screen_text(&r);
     assert!(text.contains("STALE"), "{text}");
     assert!(text.contains("[stale]"), "{text}");
@@ -369,6 +390,26 @@ fn preset_fake(profile: Option<String>) -> Arc<Fake> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_preset_confirmation_keeps_the_profile() {
+    let fake = preset_fake(Some("profile.qwen38".into()));
+    fake.stale_next_admit.store(true, Ordering::SeqCst);
+    let mut r = runner(vec![target(fake.clone(), true)], false, T);
+    settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
+    r.step(key('w')).unwrap();
+    settle(&mut r, T, "presets", |r| !r.app.presets.is_empty()).await;
+    r.step(code(KeyCode::Enter)).unwrap();
+    settle(&mut r, T, "preview", |r| matches!(r.app.modal, Some(Modal::Preview { plan: PreviewPlan::Ready(_), .. }))).await;
+    r.step(key('y')).unwrap();
+    settle(&mut r, T, "fresh preview", |r| matches!(&r.app.modal,
+        Some(Modal::Preview { refused: Some(_), alias: Some(a), profile: Some(p), .. })
+            if a == "qwen38-unc" && p.env_source == "profile.qwen38"
+    )).await;
+    r.step(key('y')).unwrap();
+    settle(&mut r, T, "retry", |_| fake.calls().iter().filter(|c| c.starts_with("admit")).count() == 2).await;
+    assert!(fake.calls().iter().filter(|c| c.starts_with("admit")).all(|c| c.ends_with("profile=profile.qwen38")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_preset_previews_resolves_its_profile_and_admits_with_it() {
     let fake = preset_fake(Some("~/.config/llmctl/vllm-engine.env.qwen38-unc".into()));
     let mut r = runner(vec![target(fake.clone(), true)], false, T);
@@ -380,12 +421,12 @@ async fn a_preset_previews_resolves_its_profile_and_admits_with_it() {
 
     // Enter on the preset: resolve (read-only) + plan, then the preview.
     r.step(code(KeyCode::Enter)).unwrap();
-    settle(&mut r, T, "preset plan", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: Some(Ok(_)), alias: Some(_), .. }))).await;
+    settle(&mut r, T, "preset plan", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: PreviewPlan::Ready(_), alias: Some(_), .. }))).await;
     let text = screen_text(&r);
     assert!(text.contains("preset qwen38-unc: switch vllm-engine to vllm-engine.env.qwen38-unc"), "{text}");
     r.step(key('y')).unwrap();
     settle(&mut r, T, "op done", |r| {
-        matches!(&r.app.modal, Some(Modal::Progress { op: Some(o), .. }) if o.status == OpStatus::Succeeded)
+        matches!(&r.app.modal, Some(Modal::Progress { state: Progress::Observed { op: o, .. }, .. }) if o.status == OpStatus::Succeeded)
     })
     .await;
     // The admit carried the resolved profile; the resolve wrote nothing.
@@ -407,7 +448,7 @@ async fn a_drifted_preset_offers_the_sync_which_replans_and_then_admits() {
     r.step(key('w')).unwrap();
     settle(&mut r, T, "presets", |r| !r.app.presets.is_empty()).await;
     r.step(code(KeyCode::Enter)).unwrap();
-    settle(&mut r, T, "drift", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: Some(Err(_)), .. }))).await;
+    settle(&mut r, T, "drift", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: PreviewPlan::Failed(_), .. }))).await;
     let text = screen_text(&r);
     assert!(text.contains("preset_drift"), "{text}");
     assert!(text.contains("s syncs the profile env"), "{text}");
@@ -419,14 +460,14 @@ async fn a_drifted_preset_offers_the_sync_which_replans_and_then_admits() {
     assert!(!fake.calls().iter().any(|c| c.contains("sync=true")));
     assert!(r.app.modal.is_none());
     r.step(code(KeyCode::Enter)).unwrap();
-    settle(&mut r, T, "drift again", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: Some(Err(_)), .. }))).await;
+    settle(&mut r, T, "drift again", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: PreviewPlan::Failed(_), .. }))).await;
     // s then y: the sync writes, the plan runs again, and admits.
     r.step(key('s')).unwrap();
     r.step(key('y')).unwrap();
-    settle(&mut r, T, "replan", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: Some(Ok(_)), alias: Some(_), .. }))).await;
+    settle(&mut r, T, "replan", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: PreviewPlan::Ready(_), alias: Some(_), .. }))).await;
     r.step(key('y')).unwrap();
     settle(&mut r, T, "op done", |r| {
-        matches!(&r.app.modal, Some(Modal::Progress { op: Some(o), .. }) if o.status == OpStatus::Succeeded)
+        matches!(&r.app.modal, Some(Modal::Progress { state: Progress::Observed { op: o, .. }, .. }) if o.status == OpStatus::Succeeded)
     })
     .await;
     let calls = fake.calls();
@@ -450,7 +491,7 @@ async fn a_late_sync_answer_never_replaces_an_open_modal() {
     r.step(key('w')).unwrap();
     settle(&mut r, T, "presets", |r| !r.app.presets.is_empty()).await;
     r.step(code(KeyCode::Enter)).unwrap();
-    settle(&mut r, T, "drift", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: Some(Err(_)), .. }))).await;
+    settle(&mut r, T, "drift", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: PreviewPlan::Failed(_), .. }))).await;
     r.step(key('s')).unwrap();
     r.step(key('y')).unwrap();
     // The sync is in flight (400 ms); the user opens help meanwhile.
@@ -535,9 +576,46 @@ async fn the_catalog_screen_lists_scans_and_writes_behind_confirmations() {
     while r.app.catalog_sel < found_idx {
         r.step(code(KeyCode::Down)).unwrap();
     }
+    let text = screen_text(&r);
+    let selected_y = text.lines().position(|line| line.contains("+ Maya-M")).expect("scan row");
+    let buffer = r.terminal.backend().buffer();
+    assert!(buffer[(6, selected_y as u16)].modifier.contains(ratatui::style::Modifier::REVERSED));
     r.step(key('R')).unwrap();
     assert!(matches!(&r.app.modal, Some(Modal::Confirm { .. })));
     r.step(key('y')).unwrap();
     settle(&mut r, T, "added", |r| r.app.message.as_deref().is_some_and(|m| m.contains("recorded"))).await;
     assert!(fake.calls().iter().any(|c| c == "model-add Maya-M engine=vllm"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_retry_ack_recovers_by_key_and_only_continuous_outage_ends_the_watch() {
+    use llmctl_tui::app::{Msg, Request, WatchStatus};
+    use llmctl_tui::worker::{Worker, WATCH_EVERY, WATCH_OFFLINE_BUDGET};
+    let fake = ws();
+    fake.lose_first_request.store(true, Ordering::SeqCst);
+    fake.lose_next_ack.store(true, Ordering::SeqCst);
+    fake.keep_executing.store(true, Ordering::SeqCst);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let worker = Worker::new(vec![target(fake.clone(), true)], T, tx, tokio::runtime::Handle::current());
+    worker.submit(Request::Admit {
+        attempt: 7, host: "workstation".into(), workload: "vllm-engine".into(),
+        kind: OpKind::Run, revision: 42, stop_targets: vec!["ollama-gpu1".into()], profile: None,
+    });
+    assert!(matches!(rx.recv().await, Some(Msg::Admitted { result: Ok((_, true)), .. })));
+    assert_eq!(fake.ops.lock().unwrap().len(), 1);
+    let lookups: Vec<_> = fake.calls().into_iter().filter(|s| s.starts_with("by-key ")).collect();
+    assert_eq!(lookups.len(), 2);
+    assert_eq!(lookups[0], lookups[1]);
+    assert!(matches!(rx.recv().await, Some(Msg::OpUpdate { .. })));
+    tokio::time::advance(WATCH_OFFLINE_BUDGET + WATCH_EVERY).await;
+    assert!(matches!(rx.recv().await, Some(Msg::OpUpdate { .. })));
+    fake.poll_offline.store(true, Ordering::SeqCst);
+    tokio::time::advance(WATCH_EVERY).await;
+    assert!(matches!(rx.recv().await, Some(Msg::WatchInterrupted { status: WatchStatus::Retrying(_), .. })));
+    fake.poll_offline.store(false, Ordering::SeqCst);
+    tokio::time::advance(WATCH_EVERY).await;
+    assert!(matches!(rx.recv().await, Some(Msg::OpUpdate { .. })));
+    fake.poll_offline.store(true, Ordering::SeqCst);
+    tokio::time::advance(WATCH_OFFLINE_BUDGET).await;
+    assert!(matches!(rx.recv().await, Some(Msg::WatchInterrupted { status: WatchStatus::Expired, .. })));
 }

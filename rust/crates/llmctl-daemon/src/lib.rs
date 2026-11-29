@@ -23,6 +23,7 @@ pub mod api_m5c;
 pub mod audit;
 pub mod catalog;
 pub mod app;
+mod control_socket;
 pub mod coord;
 pub mod db;
 pub mod engine;
@@ -48,6 +49,7 @@ pub mod recover;
 pub mod records;
 pub mod supervisor;
 pub mod upgrade;
+mod upgrade_state;
 pub mod vendor_load;
 pub mod version;
 pub mod vram;
@@ -87,6 +89,7 @@ pub async fn run_daemon(
         .init();
     let data = app::DevPaths::resolve(data_dir);
     let paths = app::DevPaths::new(data, socket);
+    let socket = control_socket::ControlSocket::claim(&paths).await?;
     let state = AppState::open(paths, host_id).await?;
-    serve(state).await
+    app::serve_bound(state, socket).await
 }

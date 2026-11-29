@@ -438,44 +438,18 @@ async fn repin_legacy_versions(
 /// shutdown. A stale socket file (daemon not listening) is removed; a live
 /// one refuses to start — one active agent per host.
 pub async fn serve(state: Arc<AppState>) -> Result<(), String> {
-    let socket_path = state.paths.socket.clone();
-    if socket_path.exists() {
-        // Probe: is another daemon live on this socket?
-        match tokio::net::UnixStream::connect(&socket_path).await {
-            Ok(_) => {
-                return Err(format!(
-                    "another daemon is already listening on {}; refusing to start a second",
-                    socket_path.display()
-                ))
-            }
-            Err(_) => {
-                tokio::fs::remove_file(&socket_path)
-                    .await
-                    .map_err(|e| format!("removing stale socket: {e}"))?;
-            }
-        }
-    }
-    if let Some(parent) = socket_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("creating socket dir: {e}"))?;
-    }
-    let listener = tokio::net::UnixListener::bind(&socket_path)
-        .map_err(|e| format!("binding {}: {e}", socket_path.display()))?;
-    use std::os::unix::fs::PermissionsExt;
-    tokio::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
-        .await
-        .map_err(|e| format!("setting socket permissions: {e}"))?;
+    let socket = crate::control_socket::ControlSocket::claim(&state.paths).await?;
+    serve_bound(state, socket).await
+}
 
+pub(crate) async fn serve_bound(state: Arc<AppState>, socket: crate::control_socket::ControlSocket) -> Result<(), String> {
+    tracing::info!(socket = %state.paths.socket.display(), "llmctl-next daemon serving");
     let app = api::router(state.clone());
     crate::recover::spawn(state);
-    tracing::info!(socket = %socket_path.display(), "llmctl-next daemon serving");
-    axum::serve(listener, app)
+    axum::serve(socket.listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .map_err(|e| format!("server error: {e}"))?;
-    let _ = tokio::fs::remove_file(&socket_path).await;
-    Ok(())
+        .map_err(|e| format!("server error: {e}"))
 }
 
 async fn shutdown_signal() {

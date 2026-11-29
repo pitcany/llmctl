@@ -15,6 +15,7 @@ use llmctl_client::wire::{
 use llmctl_client::{ClientError, ControlClient};
 use llmctl_core::{OpKind, Plan};
 
+mod admission;
 mod enroll;
 mod catalog_cmds;
 mod config_cmds;
@@ -1372,13 +1373,9 @@ async fn cmd_status_all(cli: &Cli, json: bool) -> Result<u8, CliError> {
             Ok(status) => {
                 h.last_seen = Some(chrono::Utc::now());
                 dirty = true;
-                if let Some(parent) = enroll::status_cache_path(&h.name).parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                if let Err(error) = llmctl_client::write_status_cache(&enroll::status_cache_path(&h.name), &status) {
+                    eprintln!("could not cache status for {}: {error}", h.name);
                 }
-                let _ = std::fs::write(
-                    enroll::status_cache_path(&h.name),
-                    serde_json::to_string(&status).unwrap_or_default(),
-                );
                 block(&h.name, Some(&status), None, None);
             }
             Err(e) => {
@@ -1391,7 +1388,9 @@ async fn cmd_status_all(cli: &Cli, json: bool) -> Result<u8, CliError> {
         }
     }
     if dirty {
-        let _ = enroll::save_hosts(&hosts);
+        if let Err(error) = enroll::record_contacts(&hosts) {
+            eprintln!("could not record contact times: {error}");
+        }
     }
     if json {
         // JSON mode: one object per host is printed above as text; a
@@ -1531,76 +1530,17 @@ async fn cmd_mutate(
     // revision alone; the M2 pilot showed why that is wrong: the revision
     // does not move when the world does, so a `run` after a crash replayed
     // the first run's success and changed nothing.)
-    let idempotency_key = key.unwrap_or_else(|| {
-        format!(
-            "{kind}-{name}-r{}-{}",
-            plan_resp.revision,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or_default()
-        )
+    let request = admission::Admission::Lifecycle(AdmitRequest {
+        protocol: PROTOCOL_VERSION,
+        idempotency_key: key.unwrap_or_else(|| format!("{kind}-{}", uuid::Uuid::new_v4())),
+        kind,
+        workload: name.to_string(),
+        expected_revision: Some(plan_resp.revision),
+        expected_stop_targets: Some(plan_resp.stop_targets.clone()),
+        force,
+        profile,
     });
-    let admit = match client
-        .admit(AdmitRequest {
-            protocol: PROTOCOL_VERSION,
-            idempotency_key: idempotency_key.clone(),
-            kind,
-            workload: name.to_string(),
-            expected_revision: Some(plan_resp.revision),
-            expected_stop_targets: Some(plan_resp.stop_targets.clone()),
-            force,
-            profile: profile.clone(),
-        })
-        .await
-    {
-        Ok(admit) => admit,
-        // Lost-ACK rule (M3 decision 4): a transport error after the
-        // request was written is ambiguous, never "failed". Ask the agent
-        // for the key before concluding anything; if the admit landed we
-        // resume that operation; if the agent never saw it we retry once
-        // with the same key (idempotency makes that safe).
-        Err(e @ (ClientError::Disconnected(_) | ClientError::Unreachable { .. })) => {
-            eprintln!("transport error during admit ({e}); resolving by key {idempotency_key}");
-            let retry_client = connect(cli)?;
-            match retry_client.operation_by_key(&idempotency_key).await {
-                Ok(op) => {
-                    println!(
-                        "the admit landed: operation {} ({}) — no second effect",
-                        op.id, op.idempotency_key
-                    );
-                    llmctl_client::wire::AdmitResponse {
-                        operation: op,
-                        replayed: true,
-                    }
-                }
-                Err(ClientError::Api { code, .. }) if code == codes::UNKNOWN_OPERATION => {
-                    println!("the admit never reached the agent; retrying with the same key");
-                    retry_client
-                        .admit(AdmitRequest {
-                            protocol: PROTOCOL_VERSION,
-                            idempotency_key: idempotency_key.clone(),
-                            kind,
-                            workload: name.to_string(),
-                            expected_revision: Some(plan_resp.revision),
-                            expected_stop_targets: Some(plan_resp.stop_targets.clone()),
-                            force,
-                            profile: profile.clone(),
-                        })
-                        .await?
-                }
-                Err(e2) => {
-                    return Err(CliError::Client(ClientError::Disconnected(format!(
-                        "cannot resolve whether the operation landed (key \
-                         {idempotency_key}): first {e}; then {e2}. The effect is \
-                         ambiguous — re-run with `--key {idempotency_key}` once \
-                         the host is reachable."
-                    ))));
-                }
-            }
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let admit = request.deliver(cli, &client).await?;
     let op = admit.operation;
     if admit.replayed {
         println!(
@@ -2847,48 +2787,15 @@ async fn cmd_load(
 ) -> Result<u8, CliError> {
     let client = connect(cli)?;
     ensure_protocol(&client).await?;
-    let idempotency_key = key.unwrap_or_else(|| {
-        // Model tags carry ':' and '/'; keys allow [A-Za-z0-9._-] only.
-        let safe: String = model
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
-            .take(64)
-            .collect();
-        format!(
-            "load-{name}-{safe}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or_default()
-        )
-    });
     let req = llmctl_client::wire::LoadRequest {
         protocol: PROTOCOL_VERSION,
-        idempotency_key: idempotency_key.clone(),
+        idempotency_key: key.unwrap_or_else(|| format!("load-{}", uuid::Uuid::new_v4())),
         workload: name.to_string(),
         model: model.to_string(),
         keep_alive_secs: keep_alive,
         force,
     };
-    let admit = match client.load(&req).await {
-        Ok(a) => a,
-        // Lost-ACK rule, as for run/stop: resolve by key before retrying.
-        Err(e @ (ClientError::Disconnected(_) | ClientError::Unreachable { .. })) => {
-            eprintln!("transport error during admit ({e}); resolving by key {idempotency_key}");
-            let retry = connect(cli)?;
-            match retry.operation_by_key(&idempotency_key).await {
-                Ok(op) => llmctl_client::wire::AdmitResponse {
-                    operation: op,
-                    replayed: true,
-                },
-                Err(ClientError::Api { code, .. }) if code == codes::UNKNOWN_OPERATION => {
-                    retry.load(&req).await?
-                }
-                Err(e2) => return Err(CliError::Client(e2)),
-            }
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let admit = admission::Admission::Load(req).deliver(cli, &client).await?;
     let op = admit.operation;
     if admit.replayed {
         println!("replaying existing operation {} (same idempotency key)", op.id);
@@ -2911,46 +2818,13 @@ async fn cmd_unload(
 ) -> Result<u8, CliError> {
     let client = connect(cli)?;
     ensure_protocol(&client).await?;
-    let idempotency_key = key.unwrap_or_else(|| {
-        // Model tags carry ':' and '/'; keys allow [A-Za-z0-9._-] only.
-        let safe: String = model
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
-            .take(64)
-            .collect();
-        format!(
-            "unload-{name}-{safe}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or_default()
-        )
-    });
     let req = llmctl_client::wire::UnloadRequest {
         protocol: PROTOCOL_VERSION,
-        idempotency_key: idempotency_key.clone(),
+        idempotency_key: key.unwrap_or_else(|| format!("unload-{}", uuid::Uuid::new_v4())),
         workload: name.to_string(),
         model: model.to_string(),
     };
-    let admit = match client.unload(&req).await {
-        Ok(a) => a,
-        // Lost-ACK rule, as for run/stop: resolve by key before retrying.
-        Err(e @ (ClientError::Disconnected(_) | ClientError::Unreachable { .. })) => {
-            eprintln!("transport error during admit ({e}); resolving by key {idempotency_key}");
-            let retry = connect(cli)?;
-            match retry.operation_by_key(&idempotency_key).await {
-                Ok(op) => llmctl_client::wire::AdmitResponse {
-                    operation: op,
-                    replayed: true,
-                },
-                Err(ClientError::Api { code, .. }) if code == codes::UNKNOWN_OPERATION => {
-                    retry.unload(&req).await?
-                }
-                Err(e2) => return Err(CliError::Client(e2)),
-            }
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let admit = admission::Admission::Unload(req).deliver(cli, &client).await?;
     let op = admit.operation;
     if admit.replayed {
         println!("replaying existing operation {} (same idempotency key)", op.id);

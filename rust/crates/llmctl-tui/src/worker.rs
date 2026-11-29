@@ -18,13 +18,13 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::{AgentApi, ApiErr, ApiResult};
-use crate::app::{HostGpu, HostResult, LaneHost, LogPage, LogTarget, Msg, PresetResolved, Request};
+use crate::app::{HostGpu, HostResult, LaneHost, LogPage, LogTarget, Msg, PresetResolved, Request, WatchStatus};
 use crate::fleet::{fetch_one, HostTarget};
 
 /// Bound on one write (admit, cancel, acknowledge).
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long the progress view follows an admitted operation.
-pub const WATCH_BUDGET: Duration = Duration::from_secs(30 * 60);
+/// Maximum continuous loss of contact while following an operation.
+pub const WATCH_OFFLINE_BUDGET: Duration = Duration::from_secs(30 * 60);
 pub const WATCH_EVERY: Duration = Duration::from_millis(500);
 /// Lines asked for when a log is opened, and per lane-log poll.
 pub const LOG_FIRST_PAGE: u32 = 200;
@@ -135,17 +135,17 @@ impl Worker {
                 };
                 self.send(Msg::Logs { gen, target, result });
             }
-            Request::Plan { host, kind, workload, profile } => {
+            Request::Plan { generation, host, kind, workload, profile } => {
                 let result = match self.api(&host) {
                     None => Err(ApiErr::transport(format!("unknown host {host}"))),
                     Some(api) => {
                         bounded(self.timeout, api.plan(plan_req(kind, &workload, profile))).await
                     }
                 };
-                self.send(Msg::Planned { host, kind, workload, result });
+                self.send(Msg::Planned { generation, host, kind, workload, result });
             }
-            Request::Admit { host, kind, workload, revision, stop_targets, profile } => {
-                self.admit(host, kind, workload, revision, stop_targets, profile).await;
+            Request::Admit { attempt, host, kind, workload, revision, stop_targets, profile } => {
+                self.admit(attempt, host, kind, workload, revision, stop_targets, profile).await;
             }
             Request::Cancel { host, id } => {
                 let result = match self.api(&host) {
@@ -177,14 +177,14 @@ impl Worker {
                     .await;
                 self.send(Msg::Catalog(res));
             }
-            Request::PresetPlan { host, alias } => {
+            Request::PresetPlan { generation, host, alias } => {
                 let result = match self.api(&host) {
                     None => Err(ApiErr::transport(format!("unknown host {host}"))),
                     Some(api) => self.preset_plan(api, &host, &alias).await,
                 };
-                self.send(Msg::PresetPlanned { host, alias, result: result.map(Box::new) });
+                self.send(Msg::PresetPlanned { generation, host, alias, result: result.map(Box::new) });
             }
-            Request::PresetSync { host, alias } => {
+            Request::PresetSync { generation, host, alias } => {
                 let result = match self.api(&host) {
                     None => Err(ApiErr::transport(format!("unknown host {host}"))),
                     Some(api) => {
@@ -192,7 +192,7 @@ impl Worker {
                             WRITE_TIMEOUT,
                             api.preset_run(PresetRunRequest {
                                 protocol: PROTOCOL_VERSION,
-                                alias,
+                                alias: alias.clone(),
                                 workload: None,
                                 sync: true,
                                 dry_run: false,
@@ -212,7 +212,7 @@ impl Worker {
                         })
                     }
                 };
-                self.send(Msg::SimpleWrite { host, what: "sync", result });
+                self.send(Msg::PresetSynced { generation, host, alias, result });
             }
             Request::ModelEnable { host, model, enabled } => {
                 let result = match self.api(&host) {
@@ -354,6 +354,7 @@ impl Worker {
     /// then follow the operation.
     async fn admit(
         &self,
+        attempt: u64,
         host: String,
         kind: OpKind,
         workload: String,
@@ -362,7 +363,7 @@ impl Worker {
         profile: Option<llmctl_client::wire::ProfileRequest>,
     ) {
         let Some(api) = self.api(&host) else {
-            self.send(Msg::Admitted { host: host.clone(), result: Err(ApiErr::transport(format!("unknown host {host}"))) });
+            self.send(Msg::Admitted { attempt, host: host.clone(), result: Err(ApiErr::transport(format!("unknown host {host}"))) });
             return;
         };
         match bounded(self.timeout, api.health()).await {
@@ -375,22 +376,16 @@ impl Worker {
                         h.daemon_version, h.protocol, h.supported_protocols
                     ),
                 );
-                self.send(Msg::Admitted { host, result: Err(e) });
+                self.send(Msg::Admitted { attempt, host, result: Err(e) });
                 return;
             }
             Ok(_) => {}
             Err(e) => {
-                self.send(Msg::Admitted { host, result: Err(e) });
+                self.send(Msg::Admitted { attempt, host, result: Err(e) });
                 return;
             }
         }
-        let key = format!(
-            "{kind}-{workload}-r{revision}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or_default()
-        );
+        let key = format!("{kind}-{}", uuid::Uuid::new_v4());
         let req = AdmitRequest {
             protocol: PROTOCOL_VERSION,
             idempotency_key: key.clone(),
@@ -408,46 +403,56 @@ impl Worker {
                 Err(e) if e.is(codes::STALE_PLAN) => {
                     let fresh =
                         bounded(self.timeout, api.plan(plan_req(kind, &workload, profile))).await;
-                    self.send(Msg::StaleRefused { host, kind, workload, reason: e.message, fresh });
+                    self.send(Msg::StaleRefused { attempt, host, kind, workload, reason: e.message, fresh });
                     return;
                 }
-                Err(e) if e.transport && !retried => {
+                Err(e) if e.transport || e.code.is_none() => {
                     // Lost-ACK rule (M3 decision 4): ask by key before
                     // concluding anything.
                     match bounded(self.timeout, api.operation_by_key(key.clone())).await {
                         Ok(op) => break Ok((op, true)),
-                        Err(e2) if e2.is(codes::UNKNOWN_OPERATION) => {
+                        Err(e2) if e2.is(codes::UNKNOWN_OPERATION) && !retried => {
                             retried = true;
                             continue;
                         }
                         Err(e2) => {
-                            break Err(ApiErr::transport(format!(
-                                "cannot tell whether the operation landed (key {key}): first {e}; then {e2}. \
-                                 Check `llmctl-next ops` once the host answers."
-                            )))
+                            self.send(Msg::AdmissionUnknown {
+                                attempt,
+                                host,
+                                detail: format!("Admission unconfirmed (key {key}): {e}; lookup: {e2}. Check Operations before retrying."),
+                            });
+                            return;
                         }
                     }
                 }
                 Err(e) => break Err(e),
             }
         };
-        let op_id = landed.as_ref().ok().map(|(op, _)| op.id.clone());
-        self.send(Msg::Admitted { host: host.clone(), result: landed });
+        let op_id = landed.as_ref().ok().filter(|(op, _)| !op.status.is_terminal()).map(|(op, _)| op.id.clone());
+        self.send(Msg::Admitted { attempt, host: host.clone(), result: landed });
         if let Some(id) = op_id {
             self.watch(api, host, id).await;
         }
     }
 
-    /// Follow an operation until it is terminal (or the budget runs out).
+    /// Healthy operations stay visible for their entire lifetime. Bound only an outage.
     async fn watch(&self, api: Arc<dyn AgentApi>, host: String, id: String) {
-        let deadline = tokio::time::Instant::now() + WATCH_BUDGET;
-        while tokio::time::Instant::now() < deadline {
-            if let Ok(op) = bounded(self.timeout, api.operation(id.clone())).await {
-                let done = op.status.is_terminal();
-                self.send(Msg::OpUpdate { host: host.clone(), op });
-                if done {
+        let mut last_contact = tokio::time::Instant::now();
+        while !self.tx.is_closed() {
+            match bounded(self.timeout, api.operation(id.clone())).await {
+                Ok(op) => {
+                    last_contact = tokio::time::Instant::now();
+                    let done = op.status.is_terminal();
+                    self.send(Msg::OpUpdate { host: host.clone(), op });
+                    if done { return; }
+                }
+                Err(_) if last_contact.elapsed() >= WATCH_OFFLINE_BUDGET => {
+                    self.send(Msg::WatchInterrupted { host, id, status: WatchStatus::Expired });
                     return;
                 }
+                Err(e) => self.send(Msg::WatchInterrupted {
+                    host: host.clone(), id: id.clone(), status: WatchStatus::Retrying(e.to_string()),
+                }),
             }
             tokio::time::sleep(WATCH_EVERY).await;
         }
