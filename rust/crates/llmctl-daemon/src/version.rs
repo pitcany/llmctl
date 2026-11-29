@@ -482,9 +482,7 @@ pub async fn exec_digests_of(def: &WorkloadDefinition) -> Vec<(String, String)> 
 }
 
 fn is_system_path(path: &str) -> bool {
-    ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt"]
-        .iter()
-        .any(|p| path == *p || path.starts_with(&format!("{p}/")))
+    crate::lane_version::is_system_path(path)
 }
 
 /// Offline validation of a staged install (plan D.4, M4a-generalized):

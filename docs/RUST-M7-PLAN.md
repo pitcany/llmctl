@@ -7,8 +7,10 @@ Reviewed the same day by an independent read-only review (Claude Fable
 should-fix). Built and tested by 2026-11-22 (see
 [progress](RUST-M7-PROGRESS.md)); not merged or deployed.
 Parent: [RUST-SUCCESSOR-PLAN.md](RUST-SUCCESSOR-PLAN.md) (milestone table,
-M7 row). Runs while the M5 pilot counts its seven days
-([progress](RUST-M5-PROGRESS.md)); M6 (cutover) is not started.
+M7 row). Written while the M5 pilot counted its seven days; M6 (cutover)
+completed 2026-11-28 through M6f — `llmctl-next` is the only engine writer
+([progress](RUST-M6-PROGRESS.md)) — and the M6g acceptance window is
+counting.
 
 M7 deliverable (parent): *portable installation/releases/docs, clean-host
 CI, dependency/license checks, SGLang/FreeToken expansion.* Exit

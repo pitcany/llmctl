@@ -146,7 +146,7 @@ fn resolve(target: &str, store: &ModelStore) -> Result<Target, OpsError> {
                 _ => {
                     return Err(invalid(format!(
                         "hf:{repo} does not name anything in the {} store {}",
-                        kind_name(store.kind),
+                        store.kind.name(),
                         store.name
                     )))
                 }
@@ -162,15 +162,6 @@ fn resolve(target: &str, store: &ModelStore) -> Result<Target, OpsError> {
         Source::Lms { model, .. } => Err(invalid(format!(
             "LM Studio does not keep {model} under that name; name its folder: path:<publisher>/<folder>"
         ))),
-    }
-}
-
-fn kind_name(kind: StoreKind) -> &'static str {
-    match kind {
-        StoreKind::HfCache => "hf_cache",
-        StoreKind::Directory => "directory",
-        StoreKind::Ollama => "ollama",
-        StoreKind::Lmstudio => "lmstudio",
     }
 }
 

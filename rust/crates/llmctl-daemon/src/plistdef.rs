@@ -59,8 +59,6 @@ pub struct PrintState {
     pub program: Option<String>,
     /// `arguments =` when print lists them (scratch-job proof).
     pub arguments: Option<Vec<String>>,
-    /// `last exit code =` / `last exit status =` / `last terminating signal =`.
-    pub last_exit_status: Option<String>,
     /// The disabled override applies to this label.
     pub disabled: bool,
 }
@@ -93,9 +91,6 @@ pub fn parse_print(text: &str) -> PrintState {
             "pid" => out.pid = value.parse().ok(),
             "runs" => out.runs = value.parse().ok(),
             "program" => out.program = Some(value.to_string()),
-            "last exit code" | "last exit status" | "last terminating signal" => {
-                out.last_exit_status = Some(format!("{key} = {value}"))
-            }
             "disabled" => out.disabled = value == "true",
             _ => {}
         }
@@ -489,14 +484,6 @@ mod runtime {
         })
     }
 
-    /// `plutil -convert xml1` canonical bytes (equivalence checks).
-    pub async fn plist_canonical_xml(
-        path: &Path,
-        timeout: Duration,
-    ) -> Result<String, EngineError> {
-        run(&["-convert", "xml1", "-o", "-", "--"], Some(path), timeout).await
-    }
-
     async fn run(
         args: &[&str],
         path: Option<&Path>,
@@ -661,23 +648,6 @@ mod runtime {
             }
             _ => Vec::new(),
         }
-    }
-
-    /// Canonical-XML bytes of a plist *file* (adopt equivalence check),
-    /// synchronous for the same reason as `uncovered_keys`.
-    pub fn canonical_xml_sync(source_path: &Path) -> Result<String, String> {
-        let out = std::process::Command::new("plutil")
-            .args(["-convert", "xml1", "-o", "-", "--"])
-            .arg(source_path)
-            .output()
-            .map_err(|e| format!("spawning plutil: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "plutil: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 }
 

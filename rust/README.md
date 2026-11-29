@@ -22,13 +22,16 @@ data directory with a fake engine and does not touch installed engines.
 | `crates/llmctl-client` | Wire DTOs (`wire`) shared by CLI and daemon, and the Unix-socket HTTP client. |
 | `crates/llmctl-daemon` | Host agent: SQLite operation journal (bounded worker thread), versioned local API over the Unix socket, operation admission/execution/reconciliation, the `Engine` port and the file-backed fake engine. |
 | `crates/llmctl-cli` | The `llmctl-next` binary. Thin composition root over client + daemon. |
+| `crates/llmctl-tui` | The terminal UI: hosts, ops, GPU, catalog and preset screens over the client. |
 
 Deviation from the plan's 3-crate table: the CLI binary lives in a fourth,
 tiny crate (`llmctl-cli`) because the plan puts wire DTOs in
 `llmctl-client` and the daemon needs those DTOs — a binary in
 `llmctl-client` that also embeds the daemon would create a dependency
-cycle. Same responsibilities, one extra crate boundary; revisit if the
-layout hurts.
+cycle. The terminal UI is a fifth crate (`llmctl-tui`) for the same
+reason: it shares the DTOs and the client without embedding the daemon.
+Same responsibilities, two extra crate boundaries; revisit if the layout
+hurts.
 
 ## Try it
 
@@ -280,11 +283,13 @@ window 2 with the owner.
 - Fast-fail path (no daemon → exit 3) p95 5 ms.
 - Release binary: 8.3 MB.
 
-## Not yet here (per the plan's milestones)
+## Where it stands
 
-E — the real-model pilot on `vllm-engine2` (two windows with the owner
-present; see [docs/RUST-M2-PLAN.md](../docs/RUST-M2-PLAN.md)), SSH
-transport and Mac agents (M3), installers and version pinning (M4), TUI
-and config/preset parity (M5), migration of Python data (M5/M6). The YAML
-reader choice is deliberately still open — pick a maintained crate against
-current docs before config parity lands.
+M2 through M6 are done: the real-model pilot, SSH transport and Mac
+agents (M3), installers and version pinning (M4), TUI and config/preset
+parity (M5), and the cutover — `llmctl-next` has been the only engine
+writer on all three hosts since M6f (2026-11-28; see
+[docs/RUST-M6-PROGRESS.md](../docs/RUST-M6-PROGRESS.md)). The M6g
+acceptance window and the M7 distribution work (releases, clean-host
+tests, install docs) are running; SGLang/FreeToken expansion comes
+after. The YAML reader is `serde_yaml`.
