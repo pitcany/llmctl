@@ -326,9 +326,11 @@ pub async fn transfer(state: &AppState, req: AdoptRequest) -> Result<AdoptRespon
     next.workloads.push(WorkloadDefinition {
         name: parsed.workload,
         engine: state.supervisor.engine_name().into(),
-        // Named at adoption (M4b) or unknown: the startup migration fills
-        // a legacy kind from the recipe once the owner adds one.
-        engine_kind: requested_kind(&req),
+        engine_kind: if req.engine_kind.is_none() && definition.starts_strata_server() {
+            llmctl_core::EngineKind::Strata
+        } else {
+            requested_kind(&req)
+        },
         model: req.model.clone(),
         gpus: req
             .gpus

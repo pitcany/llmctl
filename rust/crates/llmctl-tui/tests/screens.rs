@@ -142,6 +142,39 @@ fn run_screen() {
 }
 
 #[test]
+fn run_groups_strata_and_previews_each_selected_workload() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::Instant;
+
+    let mut app = base_app();
+    app.screen = Screen::Run;
+    app.presets.clear();
+    let mut status = workstation_status();
+    status.workloads.clear();
+    for (name, kind) in [("glm53", "strata"), ("other", "vllm"), ("dsv41", "strata"), ("flash", "strata")] {
+        let mut w = workload(name, "Stopped", "NotReady", "unmanaged", None);
+        w.engine_kind = Some(kind.into());
+        status.workloads.push(w);
+    }
+    app.hosts = vec![snapshot("workstation", status, true)];
+    let text = render(&app, 80, 25);
+    let mut lines = text.lines();
+    for label in ["workloads on workstation", "other", "  Strata", "glm53", "dsv41", "flash"] {
+        assert!(lines.any(|line| line.contains(label)), "missing or misplaced {label}: {text}");
+    }
+    assert_eq!(text.matches("  Strata").count(), 1);
+    let now = Instant::now();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    for name in ["glm53", "dsv41", "flash"] {
+        app.on_key(key(KeyCode::Down), now);
+        let requests = app.on_key(key(KeyCode::Enter), now);
+        assert!(matches!(requests.as_slice(), [Request::Plan { kind: OpKind::Run, host, workload, .. }]
+            if host == "workstation" && workload == name));
+        app.on_key(key(KeyCode::Esc), now);
+    }
+}
+
+#[test]
 fn stopped_workload_shows_its_configured_model_at_80_columns() {
     let mut app = base_app();
     let mut flash = workload("flash", "Stopped", "NotReady", "stopped (manual)", None);

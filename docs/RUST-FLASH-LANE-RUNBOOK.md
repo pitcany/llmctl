@@ -88,7 +88,7 @@ vLLM takes them later, thus the old build can fail less often on the real host.
 4. Preview the adoption. The `readiness_timeout` check must pass with 1800 s.
 
    ```bash
-   llmctl-next adopt qwen3.8-flash-next-strata.service --name flash --model qwen3.8-flash-next-strata --port 8007 --gpus 0,1 --readiness-timeout 1800
+   llmctl-next adopt qwen3.8-flash-next-strata.service --name flash --engine-kind strata --model qwen3.8-flash-next-strata --port 8007 --gpus 0,1 --readiness-timeout 1800
    ```
 
 5. Run the printed command. It keeps `--readiness-timeout 1800`.

@@ -368,6 +368,12 @@ pub struct WorkloadRow<'a> {
     pub stale: bool,
 }
 
+impl WorkloadRow<'_> {
+    pub fn is_strata(&self) -> bool {
+        self.workload.engine_kind.as_deref().unwrap_or(&self.workload.engine) == "strata"
+    }
+}
+
 /// One selectable line of the Run screen (M5e: presets above workloads).
 #[derive(Debug, Clone)]
 pub enum RunRow<'a> {
@@ -482,9 +488,12 @@ impl App {
                 }
             }
         }
-        for r in self.workload_rows() {
-            rows.push(RunRow::Workload(r));
+        let mut workloads = self.workload_rows();
+        for host in workloads.chunk_by_mut(|a, b| a.host == b.host) {
+            // Keep agent order within each group; put Strata beneath its own heading.
+            host.sort_by_key(WorkloadRow::is_strata);
         }
+        rows.extend(workloads.into_iter().map(RunRow::Workload));
         rows
     }
 

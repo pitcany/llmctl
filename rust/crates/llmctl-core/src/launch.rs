@@ -171,6 +171,15 @@ impl KeepAliveValue {
 }
 
 impl LaunchDefinition {
+    /// Identify the Strata Python server from the arguments pinned at adoption.
+    pub fn starts_strata_server(&self) -> bool {
+        let [cmd] = self.exec_start.as_slice() else { return false };
+        let [_, script, args @ ..] = cmd.argv.as_slice() else { return false };
+        std::path::Path::new(script).ends_with("serve/server.py")
+            && (args.windows(2).any(|pair| pair == ["--engine", "strata"])
+                || args.iter().any(|arg| arg == "--engine=strata"))
+    }
+
     /// `sha256:<hex>` over the canonical JSON form. Field order is fixed by
     /// the struct, so equal definitions always digest equally.
     pub fn digest(&self) -> String {

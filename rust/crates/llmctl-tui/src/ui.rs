@@ -108,7 +108,7 @@ fn boxed(title: String) -> Block<'static> {
 // ---- Hosts --------------------------------------------------------------
 
 /// The observed workload and, when different, its configured model.
-fn workload_item(app: &App, w: &WorkloadView, stale: bool) -> ListItem<'static> {
+fn workload_item(app: &App, w: &WorkloadView, stale: bool, indent: &str) -> ListItem<'static> {
     let serves = match (&w.served_model, w.served_model_verified) {
         (Some(m), true) => format!("{m} ✓"),
         (Some(m), false) => format!("{m} ~"),
@@ -133,7 +133,7 @@ fn workload_item(app: &App, w: &WorkloadView, stale: bool) -> ListItem<'static> 
         _ => Style::new(),
     };
     let observed = Line::from(vec![
-        Span::raw(format!("  {:<20} ", truncate(&w.name, 20))),
+        Span::raw(format!("{indent}{:<20} ", truncate(&w.name, 20))),
         Span::styled(format!("{:<9}", w.process), if stale { STALE } else { Style::new() }),
         Span::styled(format!("{:<10}", w.readiness), ready_style),
         Span::raw(format!("intent {:<16} ", truncate(&fmt_intent(&w.intent), 16))),
@@ -143,7 +143,7 @@ fn workload_item(app: &App, w: &WorkloadView, stale: bool) -> ListItem<'static> 
     ]);
     let mut lines = vec![observed];
     if !w.model.is_empty() && w.model != "-" && w.served_model.as_ref() != Some(&w.model) {
-        lines.push(Line::styled(format!("    Configured model  {}", w.model), DIM));
+        lines.push(Line::styled(format!("{indent}  Configured model  {}", w.model), DIM));
     }
     ListItem::new(lines)
 }
@@ -195,7 +195,7 @@ fn host_items(app: &App, with_children: bool) -> (Vec<ListItem<'static>>, Vec<us
         if let Some(s) = h.shown() {
             for w in &s.workloads {
                 selectable.push(items.len());
-                items.push(workload_item(app, w, h.is_stale()));
+                items.push(workload_item(app, w, h.is_stale(), "  "));
                 if with_children {
                     for m in app.loaded_under(&h.name, &w.name) {
                         items.push(ListItem::new(Line::styled(format!("      └ loaded {m}"), DIM)));
@@ -235,6 +235,7 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
     // Presets first (per host that answered), then workloads — a header
     // for each section on each host.
     let mut last: Option<(&str, bool)> = None; // (host, is_preset)
+    let mut in_strata = false;
     for row in &rows {
         match row {
             RunRow::Preset { host, preset, stale } => {
@@ -262,9 +263,14 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
                 if last != Some((w.host, false)) {
                     items.push(ListItem::new(Line::styled(format!(" workloads on {}", w.host), BOLD)));
                     last = Some((w.host, false));
+                    in_strata = false;
+                }
+                if w.is_strata() && !in_strata {
+                    items.push(ListItem::new(Line::styled("  Strata", BOLD)));
+                    in_strata = true;
                 }
                 selectable.push(items.len());
-                items.push(workload_item(app, w.workload, w.stale));
+                items.push(workload_item(app, w.workload, w.stale, if in_strata { "    " } else { "  " }));
             }
         }
     }

@@ -399,7 +399,8 @@ impl HostInventory {
 
     /// M4a normalization of a loaded inventory: fill each workload's
     /// `engine_kind` when it still carries the pre-M4 placeholder, inferred
-    /// from the recipe (preferred) or the adapter engine name. Purely
+    /// from the recipe (preferred) or the adapter engine name. Also repair
+    /// Strata server records previously labeled with their systemd supervisor. Purely
     /// structural — the revision does not move (an idempotent
     /// normalization, like the daemon's version re-pin, not a semantic
     /// change). Returns `None` when nothing needed filling.
@@ -407,6 +408,15 @@ impl HostInventory {
         let mut changed = false;
         let mut next = self.clone();
         for w in &mut next.workloads {
+            if w.engine == "systemd" && w.recipe.is_none()
+                && (w.engine_kind.is_legacy() || matches!(&w.engine_kind, EngineKind::Other(k) if k == "systemd"))
+                && matches!(&w.ownership, crate::launch::Ownership::Managed { definition, .. }
+                    if definition.starts_strata_server())
+            {
+                w.engine_kind = EngineKind::Strata;
+                changed = true;
+                continue;
+            }
             if !w.engine_kind.is_legacy() {
                 continue;
             }
@@ -748,6 +758,26 @@ mod tests {
         ],
         "revision": 4
     }"#;
+
+    #[test]
+    fn migration_identifies_the_pinned_strata_server_without_overriding_an_explicit_kind() {
+        let mut inv: HostInventory = serde_json::from_str(LEGACY_INVENTORY_JSON).unwrap();
+        let w = &mut inv.workloads[0];
+        w.engine = "systemd".into();
+        w.engine_kind = EngineKind::Other("systemd".into());
+        w.recipe = None;
+        assert!(inv.migrated().is_none());
+        let crate::launch::Ownership::Managed { definition, .. } = &mut inv.workloads[0].ownership else {
+            panic!("fixture has no pinned launch");
+        };
+        definition.exec_start[0].argv = ["python", "/opt/strata/serve/server.py", "--engine", "strata"]
+            .map(String::from).into();
+        let fixed = inv.migrated().unwrap();
+        assert_eq!(fixed.workloads[0].engine_kind, EngineKind::Strata);
+        assert!(fixed.migrated().is_none());
+        inv.workloads[0].engine_kind = EngineKind::Vllm;
+        assert!(inv.migrated().is_none());
+    }
 
     /// The M4a schema bump: a pre-M4 file loads (flat recipe →
     /// `PythonEnv`, no `engine_kind` → placeholder, pins without `fact`
