@@ -573,36 +573,55 @@ pub async fn host_upgrade(
 
 /// `host remove <name>`: boot out the agent, remove its plist and binary.
 /// The data dir (journal, inventory) is kept unless `purge`.
-pub fn host_remove(name: &str, purge: bool) -> Result<(), String> {
+/// Fails if SSH cleanup fails unless `offline` is true.
+pub fn host_remove(name: &str, purge: bool, offline: bool) -> Result<(), String> {
     let mut hosts = load_hosts();
-    let Some(record) = hosts.hosts.iter().find(|h| &h.name == name).cloned() else {
+    let Some(record) = hosts.hosts.iter().find(|h| h.name == name).cloned() else {
         return Err(format!("no enrolled host named {name}"));
     };
     let alias = &record.ssh_alias;
-    let _ = ssh(
+    let mut remote_errors: Vec<String> = Vec::new();
+    if let Err(e) = ssh(
         alias,
-        &format!(
-            "launchctl bootout gui/$(id -u)/{AGENT_LABEL} 2>/dev/null || true"
-        ),
-    );
-    let _ = ssh(
+        &format!("launchctl bootout gui/$(id -u)/{AGENT_LABEL} 2>/dev/null || true"),
+    ) {
+        remote_errors.push(format!("bootout: {e}"));
+    }
+    if let Err(e) = ssh(
         alias,
         &format!("rm -f ~/Library/LaunchAgents/{AGENT_LABEL}.plist ~/.local/bin/llmctl-next"),
-    );
-    if purge {
-        let _ = ssh(alias, "rm -rf ~/.local/state/llmctl-next");
+    ) {
+        remote_errors.push(format!("remove plist/binary: {e}"));
     }
-    hosts.hosts.retain(|h| &h.name != name);
+    if purge {
+        if let Err(e) = ssh(alias, "rm -rf ~/.local/state/llmctl-next") {
+            remote_errors.push(format!("purge data dir: {e}"));
+        }
+    }
+    if !remote_errors.is_empty() && !offline {
+        return Err(format!(
+            "remote cleanup on {name} failed ({}); enrollment kept so the remote agent is not orphaned — re-run when reachable or pass --offline to drop only the local record",
+            remote_errors.join("; ")
+        ));
+    }
+    hosts.hosts.retain(|h| h.name != name);
     save_hosts(&hosts)?;
     let _ = std::fs::remove_file(status_cache_path(name));
-    println!(
-        "removed agent from {name} (data dir kept{})",
-        if purge {
-            " and purged"
-        } else {
-            "; pass --purge to delete it"
-        }
-    );
+    if !remote_errors.is_empty() {
+        eprintln!(
+            "warning: remote cleanup on {name} failed ({}); removed local enrollment only (--offline)",
+            remote_errors.join("; ")
+        );
+    } else {
+        println!(
+            "removed agent from {name} (data dir kept{})",
+            if purge {
+                " and purged"
+            } else {
+                "; pass --purge to delete it"
+            }
+        );
+    }
     Ok(())
 }
 

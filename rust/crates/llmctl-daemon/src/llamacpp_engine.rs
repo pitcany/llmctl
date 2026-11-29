@@ -75,12 +75,18 @@ pub async fn install(state: &AppState, req: LaneEngineInstallRequest) -> Result<
         .validate()
         .map_err(|e| refuse(e.to_string()))?;
     let current = store.records.macro_value(&req.macro_name).map(str::to_owned);
+    let mut protected_paths: Vec<String> = current.iter().cloned().collect();
+    if let Some(prev) = store.previous_macros.get(&req.macro_name) {
+        if !protected_paths.contains(prev) {
+            protected_paths.push(prev.clone());
+        }
+    }
     let resolved = resolve_pattern(&recipe, &req.version);
     let name = format!("{}.{}", req.workload, req.macro_name);
     let outcome = stage_release_archive(
         state,
         &name,
-        &RestageGuard::LivePaths(current.iter().cloned().collect()),
+        &RestageGuard::LivePaths(protected_paths),
         &InstallRecipe::ReleaseArchive(resolved.clone()),
         &resolved,
         &req.version,
