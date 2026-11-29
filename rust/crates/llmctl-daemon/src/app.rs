@@ -430,13 +430,14 @@ async fn repin_legacy_versions(
         }
     }
     if changed {
-        let text = serde_json::to_string_pretty(&InventoryFile {
-            inventory: next.clone(),
-        })
-        .map_err(|e| e.to_string())?;
-        tokio::fs::write(inventory_path, text)
-            .await
-            .map_err(|e| format!("writing {}: {e}", inventory_path.display()))?;
+        crate::engine::write_json_atomic(
+            inventory_path,
+            &InventoryFile {
+                inventory: next.clone(),
+            },
+        )
+        .await
+        .map_err(|e| format!("writing {}: {e}", inventory_path.display()))?;
         ops.update_inventory(Arc::new(next)).await;
     }
     Ok(())

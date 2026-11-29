@@ -158,19 +158,7 @@ impl SwapConfig {
     /// A lane's `cmd` with the config's macros expanded (`${PORT}` and
     /// `${MODEL_ID}` are llama-swap's own and stay as written).
     pub fn expanded_cmd(&self, lane: &Lane) -> Option<String> {
-        let mut text = lane.cmd()?.to_string();
-        // A macro may name another macro; llama-swap expands until stable.
-        for _ in 0..8 {
-            let mut next = text.clone();
-            for (k, v) in &self.macros {
-                next = next.replace(&format!("${{{k}}}"), v);
-            }
-            if next == text {
-                break;
-            }
-            text = next;
-        }
-        Some(text)
+        Some(expand_macros(lane.cmd()?, &self.macros))
     }
 
     pub fn set_macro(&mut self, name: &str, value: &str) {
@@ -357,15 +345,28 @@ fn import_matrix(v: &Value) -> Result<Matrix, SwapError> {
     Ok(out)
 }
 
+/// Expand `${macro}` references to fixpoint (up to 8 passes), matching llama-swap.
+fn expand_macros(cmd: &str, macros: &[(String, String)]) -> String {
+    let mut text = cmd.to_string();
+    for _ in 0..8 {
+        let mut next = text.clone();
+        for (k, v) in macros {
+            next = next.replace(&format!("${{{k}}}"), v);
+        }
+        if next == text {
+            break;
+        }
+        text = next;
+    }
+    text
+}
+
 /// What a lane runs, from its `cmd` with macros expanded.
 pub fn infer_lane_kind(lane: &Lane, macros: &[(String, String)]) -> EngineKind {
     let Some(cmd) = lane.cmd() else {
         return EngineKind::Other("unknown".into());
     };
-    let mut text = cmd.to_string();
-    for (k, v) in macros {
-        text = text.replace(&format!("${{{k}}}"), v);
-    }
+    let text = expand_macros(cmd, macros);
     let t = text.to_ascii_lowercase();
     if t.contains("m1-worker.sh forward") || t.contains(" forward --port") {
         EngineKind::Other("forwarder".into())
@@ -1432,4 +1433,23 @@ pub fn resolved_costs(m: &Matrix) -> BTreeMap<String, i64> {
             Some((vars.get(k.as_str()).copied().unwrap_or(k).to_string(), v.as_i64()?))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod chained_macro_tests {
+    use super::*;
+
+    #[test]
+    fn infer_lane_kind_expands_chained_macros_regardless_of_order() {
+        let yaml = r#"
+macros:
+  serve: "${bin} -m /models/a.gguf"
+  bin: "/usr/local/bin/llama-server"
+models:
+  fast:
+    cmd: "${serve}"
+"#;
+        let cfg = import(yaml).expect("import swap config");
+        assert_eq!(cfg.lanes[0].engine_kind, EngineKind::LlamaCpp);
+    }
 }

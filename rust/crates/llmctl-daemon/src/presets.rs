@@ -190,12 +190,11 @@ pub fn load_file(path: &Path) -> Result<Record, String> {
 
 fn find(alias: &str) -> Result<Record, PresetsError> {
     let (records, _) = load_all();
+    let known: Vec<String> = records.iter().map(|r| r.preset.alias.clone()).collect();
     records
         .into_iter()
         .find(|r| r.preset.alias == alias)
         .ok_or_else(|| {
-            let (records, _) = load_all();
-            let known: Vec<String> = records.iter().map(|r| r.preset.alias.clone()).collect();
             PresetsError::UnknownPreset(format!(
                 "unknown preset {alias:?}; known: {}",
                 if known.is_empty() { "(none)".into() } else { known.join(", ") }

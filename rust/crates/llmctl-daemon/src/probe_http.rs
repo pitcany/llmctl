@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use http_body_util::{BodyExt, Empty, Limited};
+use http_body_util::{BodyExt, Limited};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 
@@ -38,35 +38,12 @@ pub enum HealthProbe {
 /// `None` for any transport failure, non-2xx, missing field or non-string
 /// value: an app that cannot be observed reports nothing (M4a).
 pub async fn fetch_json_field(port: u16, path: &str, field: &str, timeout: Duration) -> Option<String> {
-    let out = tokio::time::timeout(timeout, fetch_json_body(port, path)).await;
-    match out {
-        Ok(Some(v)) => v.get(field)?.as_str().map(str::to_owned),
-        _ => None,
-    }
-}
-
-async fn fetch_json_body(port: u16, path: &str) -> Option<serde_json::Value> {
-    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.ok()?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .ok()?;
-    let conn = tokio::spawn(conn);
-    let req = hyper::Request::get(path)
-        .header(hyper::header::HOST, format!("127.0.0.1:{port}"))
-        .body(Empty::<Bytes>::new())
-        .expect("static request");
-    let resp = sender.send_request(req).await.ok()?;
-    if !(200..300).contains(&resp.status().as_u16()) {
-        conn.abort();
+    let (status, bytes) = request(port, hyper::Method::GET, path, None, timeout).await.ok()?;
+    if !(200..300).contains(&status) {
         return None;
     }
-    let bytes = Limited::new(resp.into_body(), MAX_MODELS_BODY)
-        .collect()
-        .await
-        .ok()?
-        .to_bytes();
-    conn.abort();
-    serde_json::from_slice(&bytes).ok()
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    v.get(field)?.as_str().map(str::to_owned)
 }
 
 /// One HTTP/1.1 request to `127.0.0.1:<port>` with an optional JSON body:
@@ -114,72 +91,21 @@ pub async fn request(
 }
 
 pub async fn probe_models(port: u16, timeout: Duration) -> HttpProbe {
-    match tokio::time::timeout(timeout, fetch_models(port)).await {
-        Ok(p) => p,
-        Err(_) => HttpProbe::Unreachable,
-    }
-}
-
-pub async fn probe_health(port: u16, timeout: Duration) -> HealthProbe {
-    let got = tokio::time::timeout(timeout, fetch_path(port, "/health")).await;
-    match got {
-        Ok(Ok(status)) if (200..300).contains(&status) => HealthProbe::Healthy,
-        _ => HealthProbe::NotHealthy,
-    }
-}
-
-async fn fetch_models(port: u16) -> HttpProbe {
-    match fetch_path(port, "/v1/models").await {
+    match request(port, hyper::Method::GET, "/v1/models", None, timeout).await {
         Err(()) => HttpProbe::Unreachable,
-        Ok(status) if !(200..300).contains(&status) => HttpProbe::Status(status),
-        Ok(_) => match fetch_models_body(port).await {
+        Ok((status, _)) if !(200..300).contains(&status) => HttpProbe::Status(status),
+        Ok((_, bytes)) => match parse_models(&bytes) {
             Some(ids) => HttpProbe::Models(ids),
             None => HttpProbe::Garbled,
         },
     }
 }
 
-/// Issue `GET <path>` and return the response status, or `Err(())` for any
-/// transport-level failure (connect refused, timeout, closed).
-async fn fetch_path(port: u16, path: &str) -> Result<u16, ()> {
-    let Ok(stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
-        return Err(());
-    };
-    let Ok((mut sender, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
-    else {
-        return Err(());
-    };
-    let conn = tokio::spawn(conn);
-    let req = hyper::Request::get(path)
-        .header(hyper::header::HOST, format!("127.0.0.1:{port}"))
-        .body(Empty::<Bytes>::new())
-        .expect("static request");
-    let result = match sender.send_request(req).await {
-        Err(_) => Err(()),
-        Ok(resp) => Ok(resp.status().as_u16()),
-    };
-    conn.abort();
-    result
-}
-
-/// Second request that also reads the body (hyper needs the body drained;
-/// a fresh connection keeps this simple and the probe is rare).
-async fn fetch_models_body(port: u16) -> Option<Vec<String>> {
-    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.ok()?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.ok()?;
-    let conn = tokio::spawn(conn);
-    let req = hyper::Request::get("/v1/models")
-        .header(hyper::header::HOST, format!("127.0.0.1:{port}"))
-        .body(Empty::<Bytes>::new())
-        .expect("static request");
-    let resp = sender.send_request(req).await.ok()?;
-    let bytes = Limited::new(resp.into_body(), MAX_MODELS_BODY)
-        .collect()
-        .await
-        .ok()?
-        .to_bytes();
-    conn.abort();
-    parse_models(&bytes)
+pub async fn probe_health(port: u16, timeout: Duration) -> HealthProbe {
+    match request(port, hyper::Method::GET, "/health", None, timeout).await {
+        Ok((status, _)) if (200..300).contains(&status) => HealthProbe::Healthy,
+        _ => HealthProbe::NotHealthy,
+    }
 }
 
 /// Model ids from an OpenAI-style `{"data":[{"id":...}]}` body.

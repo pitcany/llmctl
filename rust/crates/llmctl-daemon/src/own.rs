@@ -283,9 +283,7 @@ pub async fn apply_definition_ctx(
     tokio::fs::create_dir_all(backup.parent().expect("parent"))
         .await
         .map_err(|e| OwnError::Io(format!("creating backup dir: {e}")))?;
-    tokio::fs::write(&backup, &current_bytes)
-        .await
-        .map_err(|e| OwnError::Io(format!("writing backup: {e}")))?;
+    write_file_atomic(&backup, &current_bytes).await?;
     let undo = PreviousUnitFile::File {
         content_digest: sha256_hex(&current_bytes),
         backup_path: backup.display().to_string(),
@@ -387,9 +385,7 @@ async fn record_previous(
     tokio::fs::create_dir_all(backup.parent().expect("parent"))
         .await
         .map_err(|e| OwnError::Io(format!("creating backup dir: {e}")))?;
-    tokio::fs::write(&backup, &bytes)
-        .await
-        .map_err(|e| OwnError::Io(format!("writing backup: {e}")))?;
+    write_file_atomic(&backup, &bytes).await?;
     Ok(PreviousUnitFile::File {
         content_digest: sha256_hex(&bytes),
         backup_path: backup.display().to_string(),
@@ -414,6 +410,13 @@ async fn restore_previous(previous: &PreviousUnitFile, path: &Path) -> Result<()
                     backup_path, content_digest
                 ))
             })?;
+            let actual = sha256_hex(&bytes);
+            if actual != *content_digest {
+                return Err(OwnError::Io(format!(
+                    "backup {} digest mismatch (expected {}, got {}); refusing to restore corrupt bytes",
+                    backup_path, content_digest, actual
+                )));
+            }
             write_file_atomic(path, &bytes).await?;
         }
     }
@@ -490,45 +493,57 @@ async fn write_and_prove(
     }
 
     // Replace the link/file itself, never write through a symlink.
-    remove_path(path).await?;
-    write_file_atomic(path, rendered.as_bytes()).await?;
+    // On any error after touching the live path (atomic write failure,
+    // manager reload failure, re-import failure, or non-equivalent render),
+    // put the previous file/symlink back and reload the manager.
     let digest = sha256_hex(rendered.as_bytes());
-
-    let equivalent = if ctx.supervisor.deferred_apply() {
-        // launchd: prove in a scratch job; the live job is not touched.
-        match ctx.supervisor.roundtrip(expected, &rendered).await {
-            Ok(diffs) if diffs.is_empty() => true,
-            Ok(_) => false,
-            Err(_) => false,
+    let attempt: Result<bool, OwnError> = async {
+        remove_path(path).await?;
+        write_file_atomic(path, rendered.as_bytes()).await?;
+        if ctx.supervisor.deferred_apply() {
+            // launchd: prove in a scratch job; the live job is not touched.
+            Ok(matches!(
+                ctx.supervisor.roundtrip(expected, &rendered).await,
+                Ok(diffs) if diffs.is_empty()
+            ))
+        } else {
+            ctx.supervisor.reload_manager().await?;
+            let imported = ctx.supervisor.import(unit).await?;
+            Ok(matches!(
+                &imported.definition,
+                Some(live) if live.diff(expected).is_empty()
+            ))
         }
-    } else {
-        ctx.supervisor.reload_manager().await?;
-        let imported = ctx.supervisor.import(unit).await?;
-        matches!(&imported.definition, Some(live) if live.diff(expected).is_empty())
-    };
-    if !equivalent {
-        restore_previous(&undo, path).await?;
-        ctx.supervisor.reload_manager().await?;
-        return Err(refuse(format!(
-            "the rendered unit for {unit} did not load to the identical effective definition; original restored"
-        )));
     }
-    Ok(ServiceFileRecord {
-        path: path.display().to_string(),
-        digest,
-        previous: release_target,
-    })
+    .await;
+    match attempt {
+        Ok(true) => Ok(ServiceFileRecord {
+            path: path.display().to_string(),
+            digest,
+            previous: release_target,
+        }),
+        Ok(false) => {
+            restore_previous(&undo, path).await?;
+            let _ = ctx.supervisor.reload_manager().await;
+            Err(refuse(format!(
+                "the rendered unit for {unit} did not load to the identical effective definition; original restored"
+            )))
+        }
+        Err(e) => {
+            if let Err(re) = restore_previous(&undo, path).await {
+                tracing::error!(unit = %unit, error = %re, "failed to restore previous unit file after own/apply error");
+            } else {
+                let _ = ctx.supervisor.reload_manager().await;
+            }
+            Err(e)
+        }
+    }
 }
 
 async fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), OwnError> {
-    let tmp = path.with_extension("llmctl-next.tmp");
-    tokio::fs::write(&tmp, bytes)
+    crate::lanes::write_atomic(path, bytes)
         .await
-        .map_err(|e| OwnError::Io(format!("writing {}: {e}", tmp.display())))?;
-    tokio::fs::rename(&tmp, path)
-        .await
-        .map_err(|e| OwnError::Io(format!("renaming to {}: {e}", path.display())))?;
-    Ok(())
+        .map_err(OwnError::Io)
 }
 
 /// Persist the new inventory (file first, then swap) exactly like adoption.

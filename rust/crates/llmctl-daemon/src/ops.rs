@@ -1220,19 +1220,8 @@ impl OpManager {
         if row.status == OpStatus::CancelRequested {
             return Ok(row);
         }
+        self.db.request_cancel(id).await?;
         row.status = OpStatus::CancelRequested;
-        self.db
-            .mutate_op(
-                id,
-                OpMutation {
-                    status: row.status,
-                    phases: row.phases.clone(),
-                    result: row.result.clone(),
-                    recovery: row.recovery.clone(),
-                    acknowledged: row.acknowledged,
-                },
-            )
-            .await?;
         // The executor observes the persisted status between phases and
         // records the cancellation outcome; success is claimed only then.
         Ok(row)
@@ -2051,16 +2040,15 @@ impl OpManager {
                         .map(|o| Some(o.identity))
                         .map_err(|e| e.to_string())
                 }
-                PlanStep::PersistIntent { workload, intent } => {
-                    let _ = self
-                        .db
-                        .set_intent(
-                            workload.as_str(),
-                            &serde_json::to_string(intent).expect("intent"),
-                        )
-                        .await;
-                    Ok(None)
-                }
+                PlanStep::PersistIntent { workload, intent } => self
+                    .db
+                    .set_intent(
+                        workload.as_str(),
+                        &serde_json::to_string(intent).expect("intent"),
+                    )
+                    .await
+                    .map(|_| None)
+                    .map_err(|e| format!("persisting rollback intent: {e}")),
                 PlanStep::ApplyDefinition {
                     workload,
                     definition,
@@ -2458,8 +2446,14 @@ fn is_destructive(step: &PlanStep) -> bool {
         step,
         PlanStep::StopUnit { .. }
             | PlanStep::StartUnit { .. }
+            | PlanStep::ApplyDefinition { .. }
+            | PlanStep::UnloadModel { .. }
+            | PlanStep::LoadModel { .. }
             | PlanStep::ApplyEnvFile { .. }
+            | PlanStep::LoadLane { .. }
+            | PlanStep::UnloadLane { .. }
             | PlanStep::RunHook { .. }
+            | PlanStep::Acquire { .. }
             | PlanStep::WriteSwapConfig { .. }
             | PlanStep::LoadRouterModel { .. }
             | PlanStep::UnloadRouterModel { .. }
@@ -2744,6 +2738,48 @@ mod reconcile_tests {
             EffectPending,
         ]);
         assert!(matches!(classify_interrupted(&plan(), &p), Reconciled::NeedsAttention(_)));
+    }
+
+    #[test]
+    fn interrupted_mid_load_lane_or_apply_definition_needs_attention() {
+        let steps = vec![
+            PlanStep::LoadLane {
+                workload: w("swap"),
+                lane: "fast".into(),
+                port: 8001,
+                timeout_secs: 60,
+                evicts: vec![],
+            },
+            PlanStep::UnloadModel {
+                workload: w("swap"),
+                unit: u("swap"),
+                model: "m".into(),
+            },
+            PlanStep::LoadModel {
+                workload: w("swap"),
+                unit: u("swap"),
+                model: "m".into(),
+                keep_alive_secs: -1,
+                timeout_secs: 60,
+            },
+        ];
+        for step in steps {
+            let plan = Plan {
+                id: OperationId::generate(),
+                kind: OpKind::LaneSwap,
+                target: w("swap"),
+                revision: 1,
+                expected_model: "m".into(),
+                affected_gpus: vec![],
+                steps: vec![step],
+                rollback: Vec::new(),
+            };
+            let p = phases(&[EffectPending]);
+            assert!(
+                matches!(classify_interrupted(&plan, &p), Reconciled::NeedsAttention(_)),
+                "interrupted mid-effect must not auto-resolve as ObservationOnly"
+            );
+        }
     }
 }
 

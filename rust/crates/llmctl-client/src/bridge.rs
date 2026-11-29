@@ -42,7 +42,17 @@ impl BridgeProcess {
 
     /// Same, with an explicit remote command line (drills).
     pub fn spawn_ssh_cmd(alias: &str, remote: &str) -> std::io::Result<Self> {
+        if alias.is_empty()
+            || alias.starts_with('-')
+            || alias.chars().any(char::is_whitespace)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid ssh alias {alias:?}"),
+            ));
+        }
         let mut child = Command::new("ssh")
+            .arg("--")
             .arg(alias)
             .arg(remote)
             .stdin(Stdio::piped())
@@ -161,5 +171,13 @@ mod tests {
         assert_eq!(&buf, b"ping");
         drop(io);
         let _ = child.wait().await;
+    }
+
+    #[test]
+    fn spawn_ssh_rejects_option_injection_and_whitespace() {
+        for bad in ["", "-oProxyCommand=id", "--help", "host extra", "host\tfoo"] {
+            let err = BridgeProcess::spawn_ssh_cmd(bad, "true").err().expect("must reject");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "bad alias {bad:?}");
+        }
     }
 }

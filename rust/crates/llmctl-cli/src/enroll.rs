@@ -102,19 +102,37 @@ fn legacy_store_for(store_dir: &std::path::Path, legacy_dir: &std::path::Path) -
 fn load_hosts_at(path: &std::path::Path, legacy: Option<&std::path::Path>) -> Hosts {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(_) => match legacy.map(|l| (l, std::fs::read_to_string(l))) {
-            Some((legacy, Ok(text))) if legacy != path => {
-                eprintln!(
-                    "note: no {}; reading the enrollments at {} (copy hosts.json and hosts/ into the data dir)",
-                    path.display(),
-                    legacy.display()
-                );
-                text
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match legacy.map(|l| (l, std::fs::read_to_string(l))) {
+                Some((legacy, Ok(text))) if legacy != path => {
+                    eprintln!(
+                        "note: no {}; reading the enrollments at {} (copy hosts.json and hosts/ into the data dir)",
+                        path.display(),
+                        legacy.display()
+                    );
+                    text
+                }
+                _ => return Hosts::default(),
             }
-            _ => return Hosts::default(),
-        },
+        }
+        Err(e) => {
+            eprintln!("warning: reading {}: {e}; enrollments unavailable", path.display());
+            return Hosts::default();
+        }
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    match serde_json::from_str(&text) {
+        Ok(hosts) => hosts,
+        Err(e) => {
+            let backup = path.with_extension("json.corrupt");
+            let _ = std::fs::write(&backup, &text);
+            eprintln!(
+                "warning: {} is corrupt ({e}); preserved copy at {} — refusing to overwrite silently",
+                path.display(),
+                backup.display()
+            );
+            Hosts::default()
+        }
+    }
 }
 
 pub fn save_hosts(hosts: &Hosts) -> Result<(), String> {
@@ -122,8 +140,22 @@ pub fn save_hosts(hosts: &Hosts) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
     }
+    // Never silently clobber an existing unparseable hosts.json with an empty
+    // list after a corrupt load.
+    if hosts.hosts.is_empty() && path.exists() {
+        if let Ok(existing) = std::fs::read_to_string(&path) {
+            if serde_json::from_str::<Hosts>(&existing).is_err() {
+                return Err(format!(
+                    "{} is corrupt; fix or remove it before saving enrollments",
+                    path.display()
+                ));
+            }
+        }
+    }
     let text = serde_json::to_string_pretty(hosts).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("writing {}: {e}", path.display()))
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("renaming {}: {e}", path.display()))
 }
 
 pub fn find_host<'a>(hosts: &'a Hosts, name: &str) -> Option<&'a HostRecord> {
@@ -138,7 +170,11 @@ pub fn find_host<'a>(hosts: &'a Hosts, name: &str) -> Option<&'a HostRecord> {
 /// Run `ssh <alias> <cmd>`, return stdout. ssh's own errors surface as
 /// Err with its stderr so callers can show why.
 pub fn ssh(alias: &str, cmd: &str) -> Result<String, String> {
+    if alias.is_empty() || alias.starts_with('-') || alias.chars().any(char::is_whitespace) {
+        return Err(format!("invalid ssh alias {alias:?}"));
+    }
     let out = std::process::Command::new("ssh")
+        .arg("--")
         .arg(alias)
         .arg(cmd)
         .output()

@@ -3926,14 +3926,6 @@ async fn agent_restart_keeps_findings_without_duplicating() {
     };
     let mut child = spawn_on();
     wait_socket(&socket).await;
-    let probe = |f: fn(&std::path::Path)| {} ;
-    let _ = probe;
-
-    async fn with_client<T>(socket: &Path, f: impl std::future::Future<Output = T>) -> T {
-        let client = ControlClient::connect(socket).expect("connect");
-        f.await
-    }
-    let _ = &child;
 
     // Baseline, an explained run, then a foreign stop.
     let client = ControlClient::connect(&socket).unwrap();
