@@ -1140,10 +1140,14 @@ async fn cmd_bridge(cli: &Cli) -> Result<u8, CliError> {
     let (mut socket_rd, mut socket_wr) = socket.split();
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
-    // EOF on stdin (client gone) half-closes the socket; the daemon then
-    // finishes its answer and closes, which ends the reader. Only a
-    // *reader* error fails the relay — an EOF on either side is the
-    // normal end.
+    // EOF on stdin (client gone) half-closes the socket. The daemon answers
+    // such a connection only if it had already read the request before the
+    // FIN landed — hyper's HTTP/1 server drops a connection whose FIN is
+    // pending at its first read. The real client (hyper over the ssh stdio
+    // pipe) closes its side only after reading the answer, so its FIN
+    // always lands on an already-read connection and the daemon closes,
+    // which ends this reader. Only a *reader* error fails the relay — an
+    // EOF on either side is the normal end.
     let to_socket = async {
         let copied = tokio::io::copy(&mut stdin, &mut socket_wr).await;
         let _ = socket_wr.shutdown().await;
