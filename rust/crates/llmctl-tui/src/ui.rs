@@ -249,7 +249,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
     let title = match (&app.open_engine, selected) {
         (Some((host, kind)), _) => format!(" Hosts · {host} / {} · Models ", engine_label(kind)),
 
-        (_, Some(HostRow::Engine { host, kind, .. })) => format!(" Hosts · {host} / {} ", engine_label(kind)),
+        (_, Some(HostRow::Engine { host, kind, .. })) => format!(" Hosts · {host} / {} · Selected engine ", engine_label(kind)),
         _ => " Hosts ".into(),
     };
     let mut items = Vec::new();
@@ -269,7 +269,8 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                 HostRow::Engine { kind, services, running, .. } => {
                     let state = if host.is_stale() { "last seen running" } else { "running" };
                     let noun = if *services == 1 { "service" } else { "services" };
-                    items.push(ListItem::new(format!("  ▸ {}   {services} {noun} · {running} {state}", engine_label(kind))));
+                    let marker = if n == app.hosts_sel { "→ ▸" } else { "  ▸" };
+                    items.push(ListItem::new(format!("{marker} {}   {services} {noun} · {running} {state}", engine_label(kind))));
                 }
                 HostRow::Model { id, state, owner, .. } => {
                     let suffix = owner.as_ref().map(|r| format!(" · service {}", r.workload.name)).unwrap_or_default();
@@ -351,24 +352,31 @@ fn preset_state(p: &llmctl_client::catalog::PresetSummary) -> (&'static str, Sty
 }
 
 fn draw_run(f: &mut Frame, app: &App, area: Rect) {
-    use crate::search::Browse;
+    use crate::search::{variant_label, Browse};
     if app.browse != Browse::Workloads {
-        let (title, items) = match &app.browse {
+        let (title, items): (String, Vec<String>) = match &app.browse {
             Browse::Models => (
                 format!(" Run · Choose a model variant · / Search [{}] ", app.query),
-                app.variants(),
+                app.variants()
+                    .into_iter()
+                    .map(|id| match variant_label(&id) {
+                        Some(label) => format!("{id} · {label}"),
+                        None => id,
+                    })
+                    .collect(),
             ),
             Browse::Hosts(model) => (
                 format!(" Run · Choose a host for {model} "),
                 app.variant_hosts(model)
                     .into_iter()
-                    .map(|t| {
-                        format!(
-                            "{}   {}   {}",
-                            t.host,
-                            t.name,
-                            if t.stale { "STALE" } else { &t.state }
-                        )
+                    .filter_map(|t| {
+                        let service = t.workload?;
+                        let state = if t.stale { "STALE" } else { &t.state };
+                        let mut row = format!("{} · service {service} · {state}", t.host);
+                        if t.preset {
+                            row.push_str(&format!(" · preset {}", t.name));
+                        }
+                        Some(row)
                     })
                     .collect(),
             ),
@@ -379,11 +387,10 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
             Browse::Hosts(model) if Line::raw(&title[..]).width() > area.width.saturating_sub(2) as usize => {
                 Some(model.as_str())
             }
-            Browse::Models => items
+            _ => items
                 .get(selected)
                 .filter(|m| Line::raw(m.as_str()).width() > area.width.saturating_sub(2) as usize)
                 .map(String::as_str),
-            _ => None,
         };
         let area = if let Some(id) = detail {
             let detail = Paragraph::new(id).wrap(Wrap { trim: false });

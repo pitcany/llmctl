@@ -54,6 +54,25 @@ fn all_host_arrival_orders_preserve_the_first_target_and_removal_disarms_it() {
 }
 
 #[test]
+fn quality_is_searchable_and_the_host_picker_names_the_launch_service() {
+    let mut app = App::new(vec!["workstation".into()], false);
+    let id = "qwen3.8-flash-next-strata";
+    reply(&mut app, "workstation", &[("flash", id), ("fast", "qwen3.8-flash-next-fast-strata")]);
+    press(&mut app, KeyCode::Char('w'));
+    for c in "/QuALity".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.variants(), [id]);
+    assert!(render(&app, 80, 25).contains(&format!("{id} · Quality")));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.browse, Browse::Hosts(id.into()));
+    assert!(render(&app, 80, 25).contains("workstation · service flash · NotReady"));
+    assert!(matches!(press(&mut app, KeyCode::Enter).as_slice(),
+        [Request::Plan { host, workload, .. }] if host == "workstation" && workload == "flash"));
+}
+
+#[test]
 fn duplicate_variants_lead_to_distinct_hosts_and_logs_keep_the_launch_selection() {
     let mut app = App::new(vec!["alpha".into(), "beta".into()], false);
     reply(

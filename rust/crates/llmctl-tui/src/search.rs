@@ -20,6 +20,14 @@ pub struct Target {
     pub state: String,
 }
 
+/// Display and search label for the named Qwen Flash quality variant.
+pub(crate) fn variant_label(model: &str) -> Option<&'static str> {
+    match model {
+        "qwen3.8-flash-next-strata" => Some("Quality"),
+        _ => None,
+    }
+}
+
 impl App {
     pub fn targets(&self) -> Vec<Target> {
         let mut targets = Vec::new();
@@ -59,6 +67,7 @@ impl App {
             if matches!(self.browse, Browse::Hosts(_))
                 || [
                     t.model.as_str(),
+                    variant_label(&t.model).unwrap_or(""),
                     t.name.as_str(),
                     aliases.as_str(),
                     t.workload.as_deref().unwrap_or(""),
