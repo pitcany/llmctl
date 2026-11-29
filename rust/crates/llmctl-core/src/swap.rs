@@ -161,6 +161,20 @@ impl SwapConfig {
         Some(expand_macros(lane.cmd()?, &self.macros))
     }
 
+    /// A macro value with the config's own macros expanded to fixpoint —
+    /// macro values may themselves be macro expressions
+    /// (`${root}/v1/bin/llama-server`). Callers that compare a macro's
+    /// value against concrete paths must use this, not [`macro_value`].
+    pub fn expanded_macro_value(&self, name: &str) -> Option<String> {
+        Some(expand_macros(self.macro_value(name)?, &self.macros))
+    }
+
+    /// Expansion of a macro value already taken out of the config (the
+    /// rollback target recorded in the lane store): same fixpoint rules.
+    pub fn expand_macro_value(value: &str, macros: &[(String, String)]) -> String {
+        expand_macros(value, macros)
+    }
+
     pub fn set_macro(&mut self, name: &str, value: &str) {
         match self.macros.iter_mut().find(|(k, _)| k == name) {
             Some((_, v)) => *v = value.to_string(),

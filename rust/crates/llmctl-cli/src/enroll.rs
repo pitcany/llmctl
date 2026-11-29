@@ -153,7 +153,11 @@ pub fn save_hosts(hosts: &Hosts) -> Result<(), String> {
         }
     }
     let text = serde_json::to_string_pretty(hosts).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
+    // A unique staging name per process: two concurrent CLI saves (a
+    // `status --all` beside a `host add`) would otherwise rename each
+    // other's staging file. Each process now owns its tmp file; the
+    // last rename wins, as any last-writer-wins save does.
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     std::fs::write(&tmp, text).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("renaming {}: {e}", path.display()))
 }

@@ -70,13 +70,25 @@ fn engine_packages(kind: &EngineKind) -> &'static [&'static str] {
 }
 
 /// System path prefixes (Linux and macOS): a path under one of these is
-/// the OS's or distribution's own, not a project's. Shared by lane pins
-/// (shell lines also name `/dev/null`, `/System` binaries) and engine
-/// version checks (a workload's exec path).
+/// the OS's or distribution's own, not a project's. Engine version
+/// checks use this directly (a workload's exec path — note an `exec`
+/// recipe may legitimately stage a binary under `/dev/shm`, so version
+/// checks must not treat `/dev` as system).
 pub(crate) fn is_system_path(path: &str) -> bool {
-    ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/System", "/dev", "/proc"]
+    ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt"]
         .iter()
         .any(|p| path == *p || path.starts_with(&format!("{p}/")))
+}
+
+/// [`is_system_path`] plus the OS's virtual trees. Lane pins parse whole
+/// shell lines, which also name `/dev/null`, `/proc/self/...` and
+/// `/System` binaries — paths that are neither a project's nor a real
+/// file to pin.
+pub(crate) fn is_system_or_virtual_path(path: &str) -> bool {
+    is_system_path(path)
+        || ["/System", "/dev", "/proc"]
+            .iter()
+            .any(|p| path == *p || path.starts_with(&format!("{p}/")))
 }
 
 /// Absolute paths a shell line names, in order, without repeats.
@@ -110,7 +122,7 @@ async fn program_digest(path: &str, cache: &mut ProbeCache) -> Option<String> {
         return hit.clone();
     }
     let found = async {
-        if is_system_path(path) {
+        if is_system_or_virtual_path(path) {
             return None;
         }
         let meta = tokio::fs::metadata(path).await.ok()?;

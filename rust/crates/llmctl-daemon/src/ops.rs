@@ -1225,7 +1225,19 @@ impl OpManager {
         if row.status == OpStatus::CancelRequested {
             return Ok(row);
         }
-        self.db.request_cancel(id).await?;
+        if !self.db.request_cancel(id).await? {
+            // Zero rows changed: the operation went terminal between the
+            // read above and this write. Report what it actually is now.
+            let fresh = self
+                .db
+                .get_op(id)
+                .await?
+                .ok_or_else(|| OpsError::UnknownOperation(id.to_string()))?;
+            return Err(OpsError::InvalidState(format!(
+                "operation already terminal: {:?}",
+                fresh.status
+            )));
+        }
         row.status = OpStatus::CancelRequested;
         // The executor observes the persisted status between phases and
         // records the cancellation outcome; success is claimed only then.
@@ -1254,7 +1266,8 @@ impl OpManager {
             return Ok(row);
         }
         row.acknowledged = true;
-        self.db
+        let _: Option<OpStatus> = self
+            .db
             .mutate_op(
                 id,
                 OpMutation {
@@ -1299,7 +1312,20 @@ impl OpManager {
             }
 
             set_phase(&mut row.phases, i, |p| p.status = PhaseStatus::Running);
-            self.persist(&mut row).await?;
+            let stored = self.persist_status(&mut row).await?;
+            if stored == Some(OpStatus::CancelRequested) {
+                // The cancellation committed between the boundary check
+                // and this write (the journal's CASE guard kept it): stop
+                // before starting the effect.
+                self.finish_canceled(
+                    &mut row,
+                    i,
+                    "cancel observed at the phase write",
+                    &applied_identities,
+                )
+                .await?;
+                return Ok(());
+            }
 
             let outcome = self
                 .run_step(&mut row, step, i, &mut applied_identities)
@@ -2300,6 +2326,15 @@ impl OpManager {
     /// Transient `DbError::Busy` (bounded queue spike) is retried with short
     /// backoff so a burst of status polls cannot abandon a running operation.
     async fn persist(&self, row: &mut OpRow) -> Result<(), OpsError> {
+        self.persist_status(row).await.map(|_| ())
+    }
+
+    /// [`persist`] that also reports the status the journal holds after
+    /// the write. The executor checks it at the `Running` phase boundary:
+    /// a cancellation that committed between the boundary check and the
+    /// write (the journal's CASE guard kept `cancel_requested`) must stop
+    /// the operation before the effect starts.
+    async fn persist_status(&self, row: &mut OpRow) -> Result<Option<OpStatus>, OpsError> {
         let mutation = OpMutation {
             status: row.status,
             phases: row.phases.clone(),
@@ -2310,7 +2345,7 @@ impl OpManager {
         let mut delay_ms = 25u64;
         for attempt in 0..8 {
             match self.db.mutate_op(row.id.as_str(), mutation.clone()).await {
-                Ok(()) => return Ok(()),
+                Ok(stored) => return Ok(stored),
                 Err(crate::db::DbError::Busy) if attempt < 7 => {
                     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                     delay_ms = (delay_ms * 2).min(500);

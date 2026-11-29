@@ -297,7 +297,9 @@ pub async fn cmd_model_catalog(cli: &Cli, cmd: ModelCatalogCmd) -> Result<u8, Cl
             let resp = client.model_delete(&ModelDeleteRequest { protocol: PROTOCOL_VERSION, model, confirm }).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-                return Ok(0);
+                // Same exit code as the text form: a refused delete is a
+                // conflict when applied; a preview is a query and exits 0.
+                return Ok(if !resp.deleted && applying && !resp.references.is_empty() { 4 } else { 0 });
             }
             println!("{}", row(&resp.model));
             for w in &resp.warnings {
@@ -307,7 +309,9 @@ pub async fn cmd_model_catalog(cli: &Cli, cmd: ModelCatalogCmd) -> Result<u8, Cl
                 println!("  deleted (catalog revision {}); its weights are not touched", resp.revision);
             } else if !resp.references.is_empty() {
                 println!("  still named by: {}; a delete is refused", resp.references.join(", "));
-                return Ok(4);
+                if applying {
+                    return Ok(4);
+                }
             } else if !applying {
                 println!("  dry run. Delete exactly this with --confirm {}", resp.confirm);
             }

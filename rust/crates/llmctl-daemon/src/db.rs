@@ -81,7 +81,7 @@ enum DbMsg {
     GetOp(String, oneshot::Sender<Result<Option<OpRow>, DbError>>),
     FindByKey(String, oneshot::Sender<Result<Option<OpRow>, DbError>>),
     ListOps(usize, oneshot::Sender<Result<Vec<OpRow>, DbError>>),
-    MutateOp(String, OpMutation, oneshot::Sender<Result<(), DbError>>),
+    MutateOp(String, OpMutation, oneshot::Sender<Result<Option<OpStatus>, DbError>>),
     SetIntent(String, String, oneshot::Sender<Result<(), DbError>>),
     GetIntents(oneshot::Sender<Result<Vec<(String, String)>, DbError>>),
     RecordRecovery(String, String, oneshot::Sender<Result<(), DbError>>),
@@ -129,7 +129,9 @@ enum DbMsg {
     PruneSeen(Vec<String>, oneshot::Sender<Result<(), DbError>>),
     /// Mark a nonterminal operation as `cancel_requested` without touching its
     /// phases/result/recovery columns (avoids clobbering concurrent executor writes).
-    RequestCancel(String, oneshot::Sender<Result<(), DbError>>),
+    /// False when zero rows changed: the operation went terminal between the
+    /// caller's read and this write.
+    RequestCancel(String, oneshot::Sender<Result<bool, DbError>>),
     /// All rows that can block admission or need startup reconciliation:
     /// nonterminal rows, plus unacknowledged `needs_attention`/`interrupted` rows.
     /// Avoids scanning/deserializing bounded recent-op windows that can miss old stuck ops.
@@ -274,13 +276,16 @@ impl Db {
         rx.await.map_err(|_| DbError::Closed)?
     }
 
-    pub async fn mutate_op(&self, id: &str, mutation: OpMutation) -> Result<(), DbError> {
+    /// Full overwrite of the mutable fields, returning the status the
+    /// journal holds after the write — the CASE guard can keep
+    /// `cancel_requested` over the executor's `executing`.
+    pub async fn mutate_op(&self, id: &str, mutation: OpMutation) -> Result<Option<OpStatus>, DbError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::MutateOp(id.into(), mutation, tx))?;
         rx.await.map_err(|_| DbError::Closed)?
     }
 
-    pub async fn request_cancel(&self, id: &str) -> Result<(), DbError> {
+    pub async fn request_cancel(&self, id: &str) -> Result<bool, DbError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::RequestCancel(id.into(), tx))?;
         rx.await.map_err(|_| DbError::Closed)?
@@ -685,8 +690,27 @@ fn handle(conn: &mut Connection, msg: DbMsg) -> Result<(), Box<dyn std::error::E
                         Utc::now().to_rfc3339(),
                     ],
                 )
-                .map(|_| ())
-                .map_err(DbError::from);
+                .map_err(DbError::from)
+                // The status the journal holds after the write: the CASE
+                // guard can keep `cancel_requested` over the executor's
+                // `executing`, and the executor must learn about that.
+                .and_then(|_| {
+                    let stored = conn
+                        .query_row(
+                            "SELECT status FROM operations WHERE id = ?1",
+                            params![id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                        .map_err(DbError::from);
+                    match stored {
+                        Ok(Some(text)) => serde_json::from_str::<OpStatus>(&text)
+                            .map(Some)
+                            .map_err(|e| DbError::Corrupt(format!("op status {text:?}: {e}"))),
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                });
             let _ = tx.send(out);
         }
         DbMsg::RequestCancel(id, tx) => {
@@ -701,7 +725,9 @@ fn handle(conn: &mut Connection, msg: DbMsg) -> Result<(), Box<dyn std::error::E
                         Utc::now().to_rfc3339(),
                     ],
                 )
-                .map(|_| ())
+                // True when the request landed; false when the operation
+                // went terminal between the caller's read and this write.
+                .map(|n| n == 1)
                 .map_err(DbError::from);
             let _ = tx.send(out);
         }
@@ -1160,18 +1186,22 @@ mod migration_tests {
         .await
         .unwrap();
         // The executor prepared this write before the cancellation committed.
-        db.mutate_op(
-            id.as_str(),
-            OpMutation {
-                status: OpStatus::Executing,
-                phases: vec![],
-                result: None,
-                recovery: None,
-                acknowledged: false,
-            },
-        )
-        .await
-        .unwrap();
+        let stored = db
+            .mutate_op(
+                id.as_str(),
+                OpMutation {
+                    status: OpStatus::Executing,
+                    phases: vec![],
+                    result: None,
+                    recovery: None,
+                    acknowledged: false,
+                },
+            )
+            .await
+            .unwrap();
+        // The CASE guard kept the cancellation — and the write says so, so
+        // the executor can stop before starting the effect.
+        assert_eq!(stored, Some(OpStatus::CancelRequested));
         assert_eq!(
             db.get_op(id.as_str()).await.unwrap().unwrap().status,
             OpStatus::CancelRequested

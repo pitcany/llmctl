@@ -74,11 +74,16 @@ pub async fn install(state: &AppState, req: LaneEngineInstallRequest) -> Result<
     InstallRecipe::ReleaseArchive(recipe.clone())
         .validate()
         .map_err(|e| refuse(e.to_string()))?;
-    let current = store.records.macro_value(&req.macro_name).map(str::to_owned);
+    // The guard needs concrete paths: a macro value may itself be a macro
+    // expression (`${root}/v1/bin/llama-server`), so both the live value
+    // and the previous (rollback) value are expanded to fixpoint before
+    // they protect anything.
+    let current = store.records.expanded_macro_value(&req.macro_name);
     let mut protected_paths: Vec<String> = current.iter().cloned().collect();
     if let Some(prev) = store.previous_macros.get(&req.macro_name) {
-        if !protected_paths.contains(prev) {
-            protected_paths.push(prev.clone());
+        let prev = llmctl_core::swap::SwapConfig::expand_macro_value(prev, &store.records.macros);
+        if !protected_paths.contains(&prev) {
+            protected_paths.push(prev);
         }
     }
     let resolved = resolve_pattern(&recipe, &req.version);
