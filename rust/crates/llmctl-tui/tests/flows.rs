@@ -148,6 +148,7 @@ async fn read_only_never_offers_a_write() {
     r.step(key('C')).unwrap();
     assert!(r.app.modal.is_none());
     r.step(key('w')).unwrap();
+    r.step(key('b')).unwrap();
     r.step(code(KeyCode::Enter)).unwrap();
     assert!(r.app.modal.is_none());
     assert!(r.app.message.as_deref().unwrap().contains("read-only"));
@@ -162,6 +163,7 @@ async fn run_previews_then_admits_exactly_that_plan_and_follows_it() {
     let mut r = runner(vec![target(fake.clone(), true)], false, T);
     settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
     r.step(key('w')).unwrap();
+    r.step(key('b')).unwrap();
     assert_eq!(r.app.screen, Screen::Run);
 
     // Preview, then decline: nothing admitted.
@@ -200,6 +202,7 @@ async fn a_stale_plan_is_refused_and_the_fresh_one_must_be_confirmed_again() {
     let mut r = runner(vec![target(fake.clone(), true)], false, T);
     settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
     r.step(key('w')).unwrap();
+    r.step(key('b')).unwrap();
     r.step(code(KeyCode::Enter)).unwrap();
     settle(&mut r, T, "plan", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: PreviewPlan::Ready(_), .. }))).await;
     r.step(key('y')).unwrap();
@@ -396,7 +399,10 @@ async fn stale_preset_confirmation_keeps_the_profile() {
     let mut r = runner(vec![target(fake.clone(), true)], false, T);
     settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
     r.step(key('w')).unwrap();
+    r.step(key('b')).unwrap();
     settle(&mut r, T, "presets", |r| !r.app.presets.is_empty()).await;
+    r.step(key('p')).unwrap();
+    r.step(code(KeyCode::Home)).unwrap();
     r.step(code(KeyCode::Enter)).unwrap();
     settle(&mut r, T, "preview", |r| matches!(r.app.modal, Some(Modal::Preview { plan: PreviewPlan::Ready(_), .. }))).await;
     r.step(key('y')).unwrap();
@@ -415,7 +421,10 @@ async fn a_preset_previews_resolves_its_profile_and_admits_with_it() {
     let mut r = runner(vec![target(fake.clone(), true)], false, T);
     settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
     r.step(key('w')).unwrap();
+    r.step(key('b')).unwrap();
     settle(&mut r, T, "presets", |r| !r.app.presets.is_empty()).await;
+    r.step(key('p')).unwrap();
+    r.step(code(KeyCode::Home)).unwrap();
     // The preset is the first row; its state shows.
     assert!(screen_text(&r).contains("qwen38-unc"), "{}", screen_text(&r));
 
@@ -446,7 +455,10 @@ async fn a_drifted_preset_offers_the_sync_which_replans_and_then_admits() {
     let mut r = runner(vec![target(fake.clone(), true)], false, T);
     settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
     r.step(key('w')).unwrap();
+    r.step(key('b')).unwrap();
     settle(&mut r, T, "presets", |r| !r.app.presets.is_empty()).await;
+    r.step(key('p')).unwrap();
+    r.step(code(KeyCode::Home)).unwrap();
     r.step(code(KeyCode::Enter)).unwrap();
     settle(&mut r, T, "drift", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: PreviewPlan::Failed(_), .. }))).await;
     let text = screen_text(&r);
@@ -489,7 +501,10 @@ async fn a_late_sync_answer_never_replaces_an_open_modal() {
     let mut r = runner(vec![target(fake.clone(), true)], false, T);
     settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
     r.step(key('w')).unwrap();
+    r.step(key('b')).unwrap();
     settle(&mut r, T, "presets", |r| !r.app.presets.is_empty()).await;
+    r.step(key('p')).unwrap();
+    r.step(code(KeyCode::Home)).unwrap();
     r.step(code(KeyCode::Enter)).unwrap();
     settle(&mut r, T, "drift", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: PreviewPlan::Failed(_), .. }))).await;
     r.step(key('s')).unwrap();
@@ -598,8 +613,15 @@ async fn a_lost_retry_ack_recovers_by_key_and_only_continuous_outage_ends_the_wa
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let worker = Worker::new(vec![target(fake.clone(), true)], T, tx, tokio::runtime::Handle::current());
     worker.submit(Request::Admit {
-        attempt: 7, host: "workstation".into(), workload: "vllm-engine".into(),
-        kind: OpKind::Run, revision: 42, stop_targets: vec!["ollama-gpu1".into()], profile: None,
+        switch: None,
+        force: false,
+        attempt: 7,
+        host: "workstation".into(),
+        workload: "vllm-engine".into(),
+        kind: OpKind::Run,
+        revision: 42,
+        stop_targets: vec!["ollama-gpu1".into()],
+        profile: None,
     });
     assert!(matches!(rx.recv().await, Some(Msg::Admitted { result: Ok((_, true)), .. })));
     assert_eq!(fake.ops.lock().unwrap().len(), 1);

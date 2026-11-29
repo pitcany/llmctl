@@ -144,8 +144,40 @@ impl Worker {
                 };
                 self.send(Msg::Planned { generation, host, kind, workload, result });
             }
-            Request::Admit { attempt, host, kind, workload, revision, stop_targets, profile } => {
-                self.admit(attempt, host, kind, workload, revision, stop_targets, profile).await;
+            Request::Admit {
+                attempt,
+                host,
+                kind,
+                workload,
+                revision,
+                stop_targets,
+                profile,
+                switch,
+                force,
+            } => {
+                self.admit(
+                    attempt,
+                    host,
+                    kind,
+                    workload,
+                    revision,
+                    stop_targets,
+                    profile,
+                    switch,
+                    force,
+                )
+                .await;
+            }
+            Request::InterruptSwitch { host, id } => {
+                let result = match self.api(&host) {
+                    Some(api) => bounded(WRITE_TIMEOUT, api.interrupt_switch(id)).await,
+                    None => Err(ApiErr::transport(format!("unknown host {host}"))),
+                };
+                self.send(Msg::WriteDone {
+                    host,
+                    what: "interrupt switch",
+                    result,
+                });
             }
             Request::Cancel { host, id } => {
                 let result = match self.api(&host) {
@@ -361,6 +393,8 @@ impl Worker {
         revision: u64,
         stop_targets: Vec<String>,
         profile: Option<llmctl_client::wire::ProfileRequest>,
+        switch: Option<(String, std::collections::BTreeMap<String, Vec<String>>)>,
+        force: bool,
     ) {
         let Some(api) = self.api(&host) else {
             self.send(Msg::Admitted { attempt, host: host.clone(), result: Err(ApiErr::transport(format!("unknown host {host}"))) });
@@ -393,12 +427,20 @@ impl Worker {
             workload: workload.clone(),
             expected_revision: Some(revision),
             expected_stop_targets: Some(stop_targets),
-            force: false,
+            force,
             profile: profile.clone(),
         };
         let mut retried = false;
         let landed: Result<(OperationView, bool), ApiErr> = loop {
-            match bounded(WRITE_TIMEOUT, api.admit(req.clone())).await {
+            let call = match &switch {
+                Some((expected_model, outgoing)) => api.switch(llmctl_client::wire::SwitchRequest {
+                    admission: req.clone(),
+                    expected_model: expected_model.clone(),
+                    outgoing: outgoing.clone(),
+                }),
+                None => api.admit(req.clone()),
+            };
+            match bounded(WRITE_TIMEOUT, call).await {
                 Ok(resp) => break Ok((resp.operation, resp.replayed)),
                 Err(e) if e.is(codes::STALE_PLAN) => {
                     let fresh =

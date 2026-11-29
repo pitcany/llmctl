@@ -70,9 +70,13 @@ fn local_port(upstream: &str) -> Option<u16> {
 
 /// Ask the router. `None` = it cannot say (down, not a router, no counts).
 pub async fn in_flight(router_port: u16, timeout: Duration) -> Option<BTreeMap<u16, u64>> {
+    parse_in_flight(&snapshot(router_port, "/running", timeout).await?)
+}
+
+pub(crate) async fn snapshot(router_port: u16, path: &str, timeout: Duration) -> Option<Value> {
     let (status, body) = tokio::time::timeout(
         timeout,
-        crate::probe_http::request(router_port, hyper::Method::GET, "/running", None, timeout),
+        crate::probe_http::request(router_port, hyper::Method::GET, path, None, timeout),
     )
     .await
     .ok()?
@@ -80,7 +84,7 @@ pub async fn in_flight(router_port: u16, timeout: Duration) -> Option<BTreeMap<u
     if !(200..300).contains(&status) {
         return None;
     }
-    parse_in_flight(&serde_json::from_slice(&body).ok()?)
+    serde_json::from_slice(&body).ok()
 }
 
 /// The workloads among `stopping` (name, port) that have requests in

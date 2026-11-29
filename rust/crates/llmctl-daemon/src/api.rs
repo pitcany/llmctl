@@ -47,6 +47,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/operations", get(list_operations))
         .route("/v1/operations/{id}", get(get_operation))
         .route("/v1/operations/by-key/{key}", get(get_operation_by_key))
+        .route("/v1/switches", post(admit_switch))
+        .route("/v1/operations/{id}/interrupt-switch", post(interrupt_switch))
         .route("/v1/operations/{id}/cancel", post(cancel_operation))
         .route("/v1/operations/{id}/acknowledge", post(ack_operation))
         .route("/v1/adoptions/preview", post(adoption_preview))
@@ -504,7 +506,7 @@ async fn create_plan(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PlanRequest>,
 ) -> Result<Json<PlanResponse>, ApiError> {
-    let (plan, _obs, notes) = state
+    let (plan, obs, notes) = state
         .ops
         .build_plan(req.kind, &req.workload, req.profile.as_ref())
         .await?;
@@ -517,7 +519,13 @@ async fn create_plan(
         })
         .collect();
     let revision = plan.revision;
+    let switch = if req.kind == llmctl_core::OpKind::Run {
+        Some(state.ops.switch_preview(&plan, &obs).await?)
+    } else {
+        None
+    };
     Ok(Json(PlanResponse {
+        switch,
         revision,
         stop_targets,
         plan,
@@ -567,6 +575,35 @@ async fn admit_operation(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AdmitRequest>,
 ) -> Result<Response, ApiError> {
+    admit(state, req, None).await
+}
+
+async fn admit_switch(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<llmctl_client::wire::SwitchRequest>,
+) -> Result<Response, ApiError> {
+    if req.admission.kind != llmctl_core::OpKind::Run
+        || req.admission.expected_revision.is_none()
+        || req.admission.expected_stop_targets.is_none()
+    {
+        return Err(OpsError::Invalid("a switch requires a confirmed run plan".into()).into());
+    }
+    let payload = json!({"switch_model":req.expected_model,"outgoing":req.outgoing});
+    admit(state, req.admission, Some(payload)).await
+}
+
+async fn interrupt_switch(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<OperationView>, ApiError> {
+    Ok(Json(operation_view(&state.ops.interrupt_switch(&id).await?)))
+}
+
+async fn admit(
+    state: Arc<AppState>,
+    req: AdmitRequest,
+    payload: Option<serde_json::Value>,
+) -> Result<Response, ApiError> {
     let outcome = state
         .ops
         .admit(crate::ops::AdmitParams {
@@ -579,7 +616,7 @@ async fn admit_operation(
             force: req.force,
             profile: req.profile,
             plan_override: None,
-            request_payload: None,
+            request_payload: payload,
         })
         .await?;
     let (row, replayed, status) = match outcome {

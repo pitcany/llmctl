@@ -1,16 +1,20 @@
- llmctl-next  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit
-┌ Run: presets and workloads ──────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ presets on workstation                                                                                                           │
-│  qwen27b                qwen-qwen27b           tp 2  ctx 262144 serving                                                          │
-│  qwen38-unc             qwen-qwen38-unc        tp 2  ctx 262144 drift                                                            │
-│ workloads on wor┌ run vllm-engine on workstation: preview ─────────────────────────────────────────────────────┐                 │
-│  vllm-engine    │REFUSED: the plan changed since the preview — nothing ran.                                    │                 │
-│  llama-router   │  agent: inventory revision moved 42 -> 43: the stop targets changed                          │                 │
-│  ollama-gpu1    │Review the fresh plan below and confirm again.                                                │                 │
-│ workloads on m5 │                                                                                              │                 │
-│  llama-swap     │plan: run vllm-engine on workstation @ inventory revision 43                                  │                 │
-│ workloads on mbp│expected model: qwen3.8-27b  gpus: workstation/gpu/0                                          │                 │
-│  llama-swap     │STOP TARGETS: ollama-gpu1, llama-router                                                       │ [stale]         │
+ llmctl-next  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
+┌ Run by host · b models · p launch configurations · l logs ───────────────────────────────────────────────────────────────────────┐
+│ Launch configura┌ run vllm-engine on workstation: preview ─────────────────────────────────────────────────────┐                 │
+│  qwen27b        │REFUSED: the plan changed since the preview — nothing ran.                                    │                 │
+│  qwen38-unc     │  agent: inventory revision moved 42 -> 43: the stop targets changed                          │                 │
+│ workloads on wor│Review the fresh plan below and confirm again.                                                │                 │
+│  vllm-engine    │                                                                                              │                 │
+│  llama-router   │Going offline on workstation: llama-router (model unknown), ollama-gpu1 (model unknown)       │                 │
+│  ollama-gpu1    │Starting on workstation: qwen3.8-27b                                                          │                 │
+│ workloads on m5 │Active requests: unknown routed · direct traffic unknown                                      │                 │
+│  llama-swap     │Until verified ready: No estimate yet + drain time                                            │                 │
+│ workloads on mbp│Wait lets active requests finish. New routed requests retry.                                  │                 │
+│  llama-swap     │Interrupt can disconnect active requests.                                                     │ [stale]         │
+│                 │y Wait and switch · I Interrupt and switch now · Esc cancel                                   │                 │
+│                 │plan: run vllm-engine on workstation @ inventory revision 43                                  │                 │
+│                 │expected model: qwen3.8-27b  gpus: workstation/gpu/0                                          │                 │
+│                 │STOP TARGETS: ollama-gpu1, llama-router                                                       │                 │
 │                 │steps:                                                                                        │                 │
 │                 │   1. stop ollama-gpu1                                                                        │                 │
 │                 │   2. stop llama-router                                                                       │                 │
@@ -20,11 +24,7 @@
 │                 │   1. stop vllm-engine                                                                        │                 │
 │                 │note: fits: 2 cards free                                                                      │                 │
 │                 │                                                                                              │                 │
-│                 │y admit this plan · n / esc cancel                                                            │                 │
 │                 └──────────────────────────────────────────────────────────────────────────────────────────────┘                 │
-│                                                                                                                                  │
-│                                                                                                                                  │
-│                                                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
 s stop serving engine · enter run preset · ↑↓ select · q quit

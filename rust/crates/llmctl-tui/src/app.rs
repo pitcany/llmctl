@@ -20,6 +20,10 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::api::ApiErr;
 use crate::fleet::HostSnapshot;
+use crate::search::{catalog_key, run_key, Browse};
+
+#[path = "navigation.rs"]
+mod navigation;
 
 /// How often each screen asks again while it is shown.
 pub const HOSTS_EVERY: Duration = Duration::from_secs(5);
@@ -131,10 +135,22 @@ pub enum Request {
         workload: String,
         revision: u64,
         stop_targets: Vec<String>,
+        switch: Option<(String, BTreeMap<String, Vec<String>>)>,
+        force: bool,
         profile: Option<ProfileRequest>,
     },
-    Cancel { host: String, id: String },
-    Ack { host: String, id: String },
+    InterruptSwitch {
+        host: String,
+        id: String,
+    },
+    Cancel {
+        host: String,
+        id: String,
+    },
+    Ack {
+        host: String,
+        id: String,
+    },
     /// The Run screen's preset list (read-only).
     RefreshPresets { hosts: Vec<String> },
     /// The Catalog screen's records (read-only).
@@ -409,6 +425,15 @@ pub struct App {
     pub hosts: Vec<HostSnapshot>,
     pub hosts_sel: usize,
     pub run_sel: usize,
+    pub browse: Browse,
+    pub query: String,
+    pub catalog_query: String,
+    pub editing: bool,
+    pub model_sel: usize,
+    pub show_configs: bool,
+    pub gpu_max: std::cell::Cell<u16>,
+    pub gpu_scroll: u16,
+    selected_model: Option<String>,
     pub ops: Vec<(String, OperationView)>,
     pub ops_errors: Vec<(String, String)>,
     pub ops_sel: usize,
@@ -450,6 +475,15 @@ impl App {
             hosts: Vec::new(),
             hosts_sel: 0,
             run_sel: 0,
+            browse: Browse::Models,
+            query: String::new(),
+            catalog_query: String::new(),
+            editing: false,
+            model_sel: 0,
+            show_configs: false,
+            gpu_max: Default::default(),
+            gpu_scroll: 0,
+            selected_model: None,
             ops: Vec::new(),
             ops_errors: Vec::new(),
             ops_sel: 0,
@@ -480,6 +514,13 @@ impl App {
     /// One selectable row of the Run screen: a preset (first, per host) or
     /// a workload.
     pub fn run_rows(&self) -> Vec<RunRow<'_>> {
+        self.all_run_rows()
+            .into_iter()
+            .filter(|r| self.show_configs || matches!(r, RunRow::Workload(_)))
+            .collect()
+    }
+
+    pub(crate) fn all_run_rows(&self) -> Vec<RunRow<'_>> {
         let mut rows = Vec::new();
         for h in &self.presets {
             if let Ok(p) = &h.result {
@@ -515,6 +556,15 @@ impl App {
                 }
             }
         }
+        rows.retain(|r| match r {
+            CatalogRow::Model { model, .. } => [&model.name, model.source.as_ref().unwrap_or(&model.name)]
+                .iter()
+                .any(|v| v.to_lowercase().contains(&self.catalog_query.to_lowercase())),
+            CatalogRow::Found { found, .. } => found
+                .source
+                .to_lowercase()
+                .contains(&self.catalog_query.to_lowercase()),
+        });
         rows
     }
 
@@ -763,6 +813,9 @@ impl App {
         if self.modal.is_some() {
             return self.modal_key(key);
         }
+        if let Some(requests) = self.navigation_key(key.code, now) {
+            return requests;
+        }
         match key.code {
             KeyCode::Char('q') => {
                 self.quit = true;
@@ -833,6 +886,9 @@ impl App {
             }
             Screen::Run => {
                 let n = self.run_rows().len();
+                if key.code == KeyCode::Home {
+                    self.run_sel = 0;
+                }
                 step(&mut self.run_sel, n, up, down);
                 let kind = match key.code {
                     KeyCode::Enter => OpKind::Run,
@@ -866,6 +922,19 @@ impl App {
             Screen::Ops => {
                 step(&mut self.ops_sel, self.ops.len(), up, down);
                 match key.code {
+                    KeyCode::Char('I') if !self.read_only => {
+                        if let Some((host, op)) = self.ops.get(self.ops_sel) {
+                            if op.result.as_ref().and_then(|r| r["draining"].as_bool()) == Some(true)
+                                && !self.host_stale(host)
+                            {
+                                return vec![Request::InterruptSwitch {
+                                    host: host.clone(),
+                                    id: op.id.clone(),
+                                }];
+                            }
+                        }
+                        Vec::new()
+                    }
                     KeyCode::Char('C') => self.confirm_op_write(true),
                     KeyCode::Char('A') => self.confirm_op_write(false),
                     _ => Vec::new(),
@@ -911,7 +980,19 @@ impl App {
                     _ => Vec::new(),
                 }
             }
-            Screen::Gpu => Vec::new(),
+            Screen::Gpu => {
+                self.gpu_scroll = self.gpu_scroll.min(self.gpu_max.get());
+                match key.code {
+                    KeyCode::Down => self.gpu_scroll = self.gpu_scroll.saturating_add(1),
+                    KeyCode::PageDown => self.gpu_scroll = self.gpu_scroll.saturating_add(10),
+                    KeyCode::Up => self.gpu_scroll = self.gpu_scroll.saturating_sub(1),
+                    KeyCode::PageUp => self.gpu_scroll = self.gpu_scroll.saturating_sub(10),
+                    KeyCode::Home => self.gpu_scroll = 0,
+                    KeyCode::End => self.gpu_scroll = u16::MAX,
+                    _ => {}
+                }
+                Vec::new()
+            }
             Screen::Catalog => {
                 let n = self.catalog_rows().len();
                 step(&mut self.catalog_sel, n, up, down);
@@ -978,6 +1059,10 @@ impl App {
             self.message = Some(format!("{} is STALE (no answer): logs need the agent", target.host));
             return Vec::new();
         }
+        self.screen = Screen::Logs;
+        if let Some(i) = self.log_targets().iter().position(|t| t == &target) {
+            self.logs.picker_sel = i;
+        }
         self.logs.gen += 1;
         self.logs.target = Some(target.clone());
         self.logs.lines.clear();
@@ -1000,6 +1085,11 @@ impl App {
             ));
             return Vec::new();
         }
+        self.selected_model = self
+            .workload_rows()
+            .into_iter()
+            .find(|w| w.host == host && w.workload.name == workload)
+            .map(|w| w.workload.model.clone());
         self.preview_generation += 1;
         self.modal = Some(Modal::Preview {
             host: host.clone(),
@@ -1026,6 +1116,12 @@ impl App {
             return Vec::new();
         }
         let (host, alias) = (host.to_string(), alias.to_string());
+        self.selected_model = self.all_run_rows().iter().find_map(|r| match r {
+            RunRow::Preset { host: h, preset, .. } if *h == host && preset.alias == alias => {
+                Some(preset.served_name.clone())
+            }
+            _ => None,
+        });
         self.preview_generation += 1;
         self.modal = Some(Modal::Preview {
             host: host.clone(),
@@ -1103,6 +1199,10 @@ impl App {
             self.message = Some("read-only (--read-only): writes are off".into());
             return Vec::new();
         }
+        if self.host_stale(&host) {
+            self.message = Some(format!("{host} is STALE. Refresh before changing an operation."));
+            return Vec::new();
+        }
         if cancel && op.status.is_terminal() {
             self.message = Some(format!("{} is {}: nothing to cancel", short(&op.id), op.status));
             return Vec::new();
@@ -1177,8 +1277,19 @@ impl App {
                     });
                     return Vec::new();
                 }
-                match (&plan, yes, no) {
+                let interrupt = kind == OpKind::Run && key.code == KeyCode::Char('I');
+                match (&plan, yes || interrupt, no) {
                     (PreviewPlan::Ready(p), true, _) => {
+                        if kind == OpKind::Run
+                            && (p.switch.is_none()
+                                || self
+                                    .selected_model
+                                    .as_ref()
+                                    .is_some_and(|m| m != &p.plan.expected_model))
+                        {
+                            self.message=Some("Switch unavailable: agent lacks switch support or the selected model changed. Refresh Run.".into());
+                            return Vec::new();
+                        }
                         self.last_admit_attempt += 1;
                         let attempt = self.last_admit_attempt;
                         let req = Request::Admit {
@@ -1188,6 +1299,12 @@ impl App {
                             workload: workload.clone(),
                             revision: p.revision,
                             stop_targets: p.stop_targets.clone(),
+                            switch: p
+                                .switch
+                                .as_ref()
+                                .filter(|_| kind == OpKind::Run)
+                                .map(|v| (p.plan.expected_model.clone(), v.outgoing.clone())),
+                            force: interrupt,
                             profile: profile.clone(),
                         };
                         self.modal =
@@ -1216,6 +1333,29 @@ impl App {
                 }
             }
             Some(m @ Modal::Progress { .. }) => {
+                if key.code == KeyCode::Char('I') {
+                    if let Modal::Progress {
+                        host,
+                        state: Progress::Observed { op, .. },
+                        ..
+                    } = &m
+                    {
+                        if op
+                            .result
+                            .as_ref()
+                            .and_then(|v| v.get("draining"))
+                            .and_then(|v| v.as_bool())
+                            == Some(true)
+                        {
+                            let req = Request::InterruptSwitch {
+                                host: host.clone(),
+                                id: op.id.clone(),
+                            };
+                            self.modal = Some(m);
+                            return vec![req];
+                        }
+                    }
+                }
                 if !(no || key.code == KeyCode::Enter) {
                     self.modal = Some(m);
                 }
@@ -1227,6 +1367,64 @@ impl App {
     // ---- answers ------------------------------------------------------------
 
     pub fn on_msg(&mut self, msg: Msg, now: Instant) -> Vec<Request> {
+        if matches!(msg, Msg::Hosts(_) | Msg::Gpu(_)) {
+            let log_targets = self.log_targets();
+            let index = self.logs.picker_sel;
+            let requests = self.refresh_selection(msg, now);
+            self.logs.picker_sel = restore(&log_targets, index, &self.log_targets());
+            return requests;
+        }
+        self.refresh_selection(msg, now)
+    }
+
+    fn refresh_selection(&mut self, msg: Msg, now: Instant) -> Vec<Request> {
+        if !matches!(
+            msg,
+            Msg::Hosts(_) | Msg::Presets(_) | Msg::Catalog(_) | Msg::ScanDone { .. }
+        ) {
+            return self.apply_msg(msg, now);
+        }
+        let hosts = |app: &Self| {
+            app.workload_rows()
+                .iter()
+                .map(|w| (w.host.to_string(), w.workload.name.clone()))
+                .collect::<Vec<_>>()
+        };
+        let runs = |app: &Self| app.run_rows().iter().map(run_key).collect::<Vec<_>>();
+        let cats = |app: &Self| app.catalog_rows().iter().map(catalog_key).collect::<Vec<_>>();
+        let models = |app: &Self| match &app.browse {
+            Browse::Hosts(m) => app
+                .variant_hosts(m)
+                .into_iter()
+                .map(|t| (t.host, t.preset, t.name))
+                .collect::<Vec<_>>(),
+            _ => app
+                .variants()
+                .into_iter()
+                .map(|m| (String::new(), false, m))
+                .collect(),
+        };
+        let old = (hosts(self), runs(self), cats(self), models(self));
+        let sels = (self.hosts_sel, self.run_sel, self.catalog_sel, self.model_sel);
+        let requests = self.apply_msg(msg, now);
+        self.hosts_sel = restore(&old.0, sels.0, &hosts(self));
+        self.run_sel = restore(&old.1, sels.1, &runs(self));
+        self.catalog_sel = restore(&old.2, sels.2, &cats(self));
+        self.model_sel = restore(&old.3, sels.3, &models(self));
+        let lost = match self.screen {
+            Screen::Hosts => self.hosts_sel == usize::MAX,
+            Screen::Run if self.browse == Browse::Workloads => self.run_sel == usize::MAX,
+            Screen::Run => self.model_sel == usize::MAX,
+            Screen::Catalog => self.catalog_sel == usize::MAX,
+            _ => false,
+        };
+        if lost {
+            self.message = Some("Selected target disappeared. Use ↑ or ↓ to select another.".into());
+        }
+        requests
+    }
+
+    fn apply_msg(&mut self, msg: Msg, now: Instant) -> Vec<Request> {
         match msg {
             Msg::HostsDone => {
                 self.hosts_pace.finish();
@@ -1412,6 +1610,7 @@ impl App {
                                 short(&op.id),
                                 op.status
                             ),
+                            "interrupt switch" => format!("Continuing switch {} on {host}",short(&op.id)),
                             _ => format!("acknowledged {} on {host} ({})", short(&op.id), op.status),
                         });
                         self.upsert_op(&host, &op);
@@ -1569,8 +1768,20 @@ pub fn short(id: &str) -> &str {
     &id[..id.len().min(8)]
 }
 
+fn restore<T: PartialEq>(old: &[T], index: usize, new: &[T]) -> usize {
+    if old.is_empty() && index != usize::MAX {
+        return 0;
+    }
+    old.get(index)
+        .and_then(|k| new.iter().position(|v| v == k))
+        .unwrap_or(usize::MAX)
+}
+
 fn step(sel: &mut usize, n: usize, up: bool, down: bool) {
     if n == 0 {
+        return;
+    }
+    if *sel >= n && (up || down) {
         *sel = 0;
         return;
     }

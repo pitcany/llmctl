@@ -14,6 +14,7 @@
 pub mod api;
 pub mod app;
 pub mod fleet;
+pub mod search;
 pub mod ui;
 pub mod worker;
 
@@ -56,6 +57,7 @@ fn kind_of_req(r: &Request) -> &'static str {
         Request::RefreshGpu { .. } => "gpu",
         Request::Logs { .. } => "logs",
         Request::Plan { .. } => "plan",
+        Request::InterruptSwitch { .. } => "interrupt switch",
         Request::Admit { .. } => "admit",
         Request::Cancel { .. } => "cancel",
         Request::Ack { .. } => "ack",

@@ -240,7 +240,11 @@ impl AdmitParams {
     }
 }
 
+#[path = "switching.rs"]
+mod switching;
+
 pub struct OpManager {
+    pending_switch: tokio::sync::Mutex<Option<(String, bool)>>,
     db: Db,
     engine: Arc<dyn Engine>,
     inventory: RwLock<Arc<HostInventory>>,
@@ -266,6 +270,7 @@ impl OpManager {
             engine,
             inventory: RwLock::new(inventory),
             faults_path,
+            pending_switch: Default::default(),
             admit_lock: tokio::sync::Mutex::new(()),
             own_ctx: None,
         }
@@ -1016,7 +1021,7 @@ impl OpManager {
         let hold = self.coordinate(&inv, def, params.kind).await?;
         let observations = self.observe_for(&inv, params.kind, def).await?;
         let mut keep_units = std::collections::BTreeSet::new();
-        let plan = match (&params.kind, params.plan_override) {
+        let mut plan = match (&params.kind, params.plan_override) {
             (
                 OpKind::Upgrade
                 | OpKind::LaneWrite
@@ -1143,7 +1148,40 @@ impl OpManager {
 
         // An explicit `unload` names one model on purpose; the wait covers
         // stops and the unloads a run or restart plans on its own.
-        if !params.force && params.kind != OpKind::Unload {
+        let switch_model = params
+            .request_payload
+            .as_ref()
+            .and_then(|v| v.get("switch_model"))
+            .and_then(|v| v.as_str());
+        let drain = if let Some(model) = switch_model {
+            let observations = observations
+                .into_iter()
+                .map(ObservationLite::from)
+                .collect::<Vec<_>>();
+            let outgoing = switching::outgoing(&plan, &observations);
+            if model != plan.expected_model
+                || params.request_payload.as_ref().and_then(|v| v.get("outgoing")) != Some(&json!(outgoing))
+            {
+                return Err(OpsError::StalePlan {
+                    reason: "model identity or outgoing endpoints changed".into(),
+                    revised: Box::new(plan),
+                });
+            }
+            // Even a no-op run must prove the endpoint serves this selection.
+            if !matches!(plan.steps.last(), Some(PlanStep::VerifyServedModel { unit, model: expected, .. })
+                if unit == &def.unit && expected == model)
+            {
+                plan.steps.push(PlanStep::VerifyServedModel {
+                    workload: name.clone(),
+                    unit: def.unit.clone(),
+                    model: model.into(),
+                });
+            }
+            Some(switching::Drain::new(&inv, def, &plan, params.force, outgoing)?)
+        } else {
+            None
+        };
+        if drain.is_none() && !params.force && params.kind != OpKind::Unload {
             self.wait_for_requests(&inv, def, &plan).await?;
         }
 
@@ -1167,7 +1205,7 @@ impl OpManager {
                     detail: None,
                 })
                 .collect(),
-            result: None,
+            result: drain.as_ref().filter(|d| d.waiting()).map(|d| d.progress(None)),
             recovery: None,
             acknowledged: false,
             created_at: now,
@@ -1180,11 +1218,32 @@ impl OpManager {
         // the durable operation id (client disconnect is not cancellation).
         let manager = Arc::clone(self);
         let op_id = row.id.clone();
+        if drain.as_ref().is_some_and(|d| d.waiting()) {
+            *self.pending_switch.lock().await = Some((op_id.to_string(), false));
+        }
         tokio::spawn(async move {
             // The host lock is held until the operation is terminal
             // (rollback included), then released by the drop.
             let _hold = hold;
-            if let Err(e) = manager.execute(op_id).await {
+            let result = async {
+                if let Some(d) = &drain {
+                    if d.waiting() {
+                        let ready = manager.wait_switch(&op_id, d, params.profile.as_ref()).await;
+                        let mut pending = manager.pending_switch.lock().await;
+                        if pending.as_ref().is_some_and(|(key, _)| key == op_id.as_str()) {
+                            *pending = None;
+                        }
+                        drop(pending);
+                        if !ready? {
+                            return Ok(());
+                        }
+                    }
+                }
+                manager.execute(op_id).await
+            }
+            .await;
+            drop(drain);
+            if let Err(e) = result {
                 tracing::error!(error = %e, "operation execution failed");
             }
         });
@@ -1202,6 +1261,7 @@ impl OpManager {
     }
 
     pub async fn cancel(&self, id: &str) -> Result<OpRow, OpsError> {
+        let _guard = self.admit_lock.lock().await;
         let mut row = self
             .db
             .get_op(id)
@@ -1279,6 +1339,13 @@ impl OpManager {
             .get_op(id.as_str())
             .await?
             .ok_or_else(|| OpsError::UnknownOperation(id.to_string()))?;
+        if row.status == OpStatus::CancelRequested {
+            self.finish_canceled(&mut row, 0, "canceled before execution", &[])
+                .await?;
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        row.result = None;
         row.status = OpStatus::Executing;
         self.persist(&mut row).await?;
 
@@ -1331,6 +1398,7 @@ impl OpManager {
             }
         }
 
+        let ready_seconds = started.elapsed().as_secs();
         // The target serves: what it holds on its cards now is what a later
         // start needs (M4c VRAM fit). Best effort; never fails the operation.
         if matches!(row.kind, OpKind::Run | OpKind::Restart) {
@@ -1341,11 +1409,20 @@ impl OpManager {
         }
 
         row.status = OpStatus::Succeeded;
-        row.result = Some(json!({
+        let mut result = json!({
             "outcome": "succeeded",
             "effects": applied_identities,
             "completed_at": Utc::now().to_rfc3339(),
-        }));
+        });
+        let verified = row.plan.steps.iter().any(|step| {
+            matches!(step, PlanStep::VerifyServedModel { workload, model, .. }
+                if workload == &row.workload && model == &row.plan.expected_model)
+        });
+        if row.kind == OpKind::Run && verified {
+            result["verified_model"] = json!(row.plan.expected_model);
+            result["ready_seconds"] = json!(ready_seconds);
+        }
+        row.result = Some(result);
         crate::audit::record_effects(self, &mut row).await;
         self.persist(&mut row).await?;
         Ok(())
@@ -1813,7 +1890,16 @@ impl OpManager {
     async fn verify_served_model(&self, unit: &UnitName, model: &str) -> StepOutcome {
         match self.engine.probe(unit).await {
             Ok(probe) => match &probe.served_model {
-                ServedModel::Verified { model: m } if m == model => StepOutcome::Done,
+                ServedModel::Verified { model: m } if m == model => {
+                    if probe.process == ProcessState::Running && probe.readiness == Readiness::Ready {
+                        StepOutcome::Done
+                    } else {
+                        StepOutcome::Failed(format!(
+                            "endpoint reports {model} but is not ready ({:?})",
+                            probe.readiness
+                        ))
+                    }
+                }
                 ServedModel::Verified { model: m } => {
                     StepOutcome::Failed(format!("endpoint serves {m}, expected {model}"))
                 }
@@ -1945,6 +2031,7 @@ impl OpManager {
             let mut result = self.recovery_result(row, cause, applied);
             result["rollback"] = json!("none");
             row.result = Some(result);
+            self.record_usable(row).await;
             crate::audit::record_effects(self, row).await;
             self.persist(row).await?;
             return Ok(());
@@ -2222,6 +2309,7 @@ impl OpManager {
             }));
         }
         row.result = Some(self.recovery_result(row, cause, applied));
+        self.record_usable(row).await;
         crate::audit::record_effects(self, row).await;
         self.persist(row).await?;
         Ok(())

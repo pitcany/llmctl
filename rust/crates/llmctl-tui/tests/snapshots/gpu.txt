@@ -1,5 +1,8 @@
- llmctl-next  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit
+ llmctl-next  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
 ┌ GPUs / memory ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│workstation  2 GPUs · running vllm-engine, llama-router                                                                           │
+│m5  0 GPUs · running llama-swap                                                                                                   │
+│mbp2  STALE                                                                                                                       │
 │workstation                                                                                                                       │
 │  gpu 0   free 3.0 GiB   enrolled vllm-engine              foreign -                                                              │
 │  gpu 1   free 10.0 GiB  enrolled vllm-engine              foreign pid 4242 (comfyui.service, 2.0 GiB)                            │
@@ -22,9 +25,6 @@
 │                                                                                                                                  │
 │                                                                                                                                  │
 │                                                                                                                                  │
-│                                                                                                                                  │
-│                                                                                                                                  │
-│                                                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-r refresh · ? help · q quit
+↑↓ / PgUp/PgDn scroll · Home/End · r refresh

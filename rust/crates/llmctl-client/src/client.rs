@@ -313,6 +313,15 @@ impl ControlClient {
         self.post_json("/v1/operations", &req).await
     }
 
+    pub async fn switch(&self, req: crate::wire::SwitchRequest) -> Result<AdmitResponse, ClientError> {
+        self.post_json("/v1/switches", &req).await
+    }
+
+    pub async fn interrupt_switch(&self, id: &str) -> Result<OperationView, ClientError> {
+        self.post_json(&format!("/v1/operations/{id}/interrupt-switch"), &())
+            .await
+    }
+
     pub async fn unload(
         &self,
         req: &crate::wire::UnloadRequest,

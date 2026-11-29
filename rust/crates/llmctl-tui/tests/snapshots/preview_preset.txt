@@ -1,16 +1,20 @@
- llmctl-next  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit
-┌ Run: presets and workloads ──────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ presets on workstation                                                                                                           │
+ llmctl-next  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
+┌ Run by host · b models · p launch configurations · l logs ───────────────────────────────────────────────────────────────────────┐
+│ Launch configurations · presets on workstation                                                                                   │
 │  qwen27b                qwen-qwen27b           tp 2  ctx 262144 serving                                                          │
-│  qwen38-unc             qwen-qwen38-unc        tp 2  ctx 262144 drift                                                            │
-│ workloads on workstation                                                                                                         │
-│  vllm-engine          Running  Ready     intent running          qwen3.8-27b ✓                  managed  4 s ago                 │
-│  llama-router   ┌ preset qwen27b on workstation: preview ──────────────────────────────────────────────────────┐                 │
-│  ollama-gpu1    │preset qwen27b: switch vllm-engine to vllm-engine.env.qwen27b (serves qwen3.8-27b)            │                 │
-│ workloads on m5 │plan: run vllm-engine on workstation @ inventory revision 42                                  │                 │
-│  llama-swap     │expected model: qwen3.8-27b  gpus: workstation/gpu/0                                          │                 │
-│ workloads on mbp│STOP TARGETS: ollama-gpu1                                                                     │                 │
-│  llama-swap     │steps:                                                                                        │ [stale]         │
+│  qwen38-unc     ┌ preset qwen27b on workstation: preview ──────────────────────────────────────────────────────┐                 │
+│ workloads on wor│Going offline on workstation: ollama-gpu1 (model unknown)                                     │                 │
+│  vllm-engine    │Starting on workstation: qwen3.8-27b                                                          │                 │
+│  llama-router   │Active requests: unknown routed · direct traffic unknown                                      │                 │
+│  ollama-gpu1    │Until verified ready: No estimate yet + drain time                                            │                 │
+│ workloads on m5 │Wait lets active requests finish. New routed requests retry.                                  │                 │
+│  llama-swap     │Interrupt can disconnect active requests.                                                     │                 │
+│ workloads on mbp│y Wait and switch · I Interrupt and switch now · Esc cancel                                   │                 │
+│  llama-swap     │preset qwen27b: switch vllm-engine to vllm-engine.env.qwen27b (serves qwen3.8-27b)            │ [stale]         │
+│                 │plan: run vllm-engine on workstation @ inventory revision 42                                  │                 │
+│                 │expected model: qwen3.8-27b  gpus: workstation/gpu/0                                          │                 │
+│                 │STOP TARGETS: ollama-gpu1                                                                     │                 │
+│                 │steps:                                                                                        │                 │
 │                 │   1. stop ollama-gpu1                                                                        │                 │
 │                 │   2. start vllm-engine                                                                       │                 │
 │                 │   3. wait for vllm-engine readiness                                                          │                 │
@@ -18,11 +22,7 @@
 │                 │   1. stop vllm-engine                                                                        │                 │
 │                 │note: fits: 2 cards free                                                                      │                 │
 │                 │                                                                                              │                 │
-│                 │y admit this plan · n / esc cancel                                                            │                 │
 │                 └──────────────────────────────────────────────────────────────────────────────────────────────┘                 │
-│                                                                                                                                  │
-│                                                                                                                                  │
-│                                                                                                                                  │
 │                                                                                                                                  │
 │                                                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

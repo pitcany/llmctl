@@ -102,6 +102,8 @@ pub trait AgentApi: Send + Sync {
     fn engine_report(&self, workload: String) -> BoxFut<'_, EngineReport>;
     fn plan(&self, req: PlanRequest) -> BoxFut<'_, PlanResponse>;
     fn admit(&self, req: AdmitRequest) -> BoxFut<'_, AdmitResponse>;
+    fn switch(&self, req: llmctl_client::wire::SwitchRequest) -> BoxFut<'_, AdmitResponse>;
+    fn interrupt_switch(&self, id: String) -> BoxFut<'_, OperationView>;
     fn cancel(&self, id: String) -> BoxFut<'_, OperationView>;
     fn acknowledge(&self, id: String) -> BoxFut<'_, OperationView>;
     // ---- presets and the catalog (M5c, wired into the screens in M5e) ----
@@ -196,6 +198,12 @@ impl AgentApi for ClientApi {
     fn admit(&self, req: AdmitRequest) -> BoxFut<'_, AdmitResponse> {
         call!(self.0.admit(req))
     }
+    fn switch(&self, req: llmctl_client::wire::SwitchRequest) -> BoxFut<'_, AdmitResponse> {
+        call!(self.0.switch(req))
+    }
+    fn interrupt_switch(&self, id: String) -> BoxFut<'_, OperationView> {
+        Box::pin(async move { self.0.interrupt_switch(&id).await.map_err(ApiErr::from) })
+    }
     fn cancel(&self, id: String) -> BoxFut<'_, OperationView> {
         Box::pin(async move { self.0.cancel(&id, None).await.map_err(ApiErr::from) })
     }
@@ -253,6 +261,8 @@ impl AgentApi for Unreachable {
         engine_report(workload: String) -> EngineReport;
         plan(req: PlanRequest) -> PlanResponse;
         admit(req: AdmitRequest) -> AdmitResponse;
+        switch(req: llmctl_client::wire::SwitchRequest) -> AdmitResponse;
+        interrupt_switch(id:String) -> OperationView;
         cancel(id: String) -> OperationView;
         acknowledge(id: String) -> OperationView;
         presets() -> PresetListResponse;

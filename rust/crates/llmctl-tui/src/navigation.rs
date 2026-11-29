@@ -1,0 +1,186 @@
+//! Keyboard transitions between model search, host selection, logs and Catalog.
+use super::*;
+
+impl App {
+    pub(super) fn navigation_key(&mut self, key: KeyCode, now: Instant) -> Option<Vec<Request>> {
+        if self.editing {
+            let (query, selection) = if self.screen == Screen::Catalog {
+                (&mut self.catalog_query, &mut self.catalog_sel)
+            } else {
+                (&mut self.query, &mut self.model_sel)
+            };
+            match key {
+                KeyCode::Esc | KeyCode::Enter => self.editing = false,
+                KeyCode::Backspace => {
+                    query.pop();
+                    *selection = 0;
+                }
+                KeyCode::Char(c) => {
+                    query.push(c);
+                    *selection = 0;
+                }
+                _ => {}
+            }
+            return Some(Vec::new());
+        }
+        match key {
+            KeyCode::Char('/') if matches!(self.screen, Screen::Run | Screen::Catalog) => {
+                if self.screen == Screen::Run {
+                    self.show_variants();
+                }
+                self.editing = true;
+                Some(Vec::new())
+            }
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
+                let i = Screen::ALL.iter().position(|s| *s == self.screen)?;
+                let len = Screen::ALL.len();
+                let reverse = matches!(key, KeyCode::BackTab | KeyCode::Left);
+                self.screen = Screen::ALL[(i + if reverse { len - 1 } else { 1 }) % len];
+                Some(self.on_enter(now))
+            }
+            KeyCode::Enter if self.screen == Screen::Catalog => Some(self.catalog_target(now)),
+            _ if self.screen == Screen::Run => self.run_navigation(key, now),
+            _ => None,
+        }
+    }
+
+    fn show_variants(&mut self) {
+        let prev = std::mem::replace(&mut self.browse, Browse::Models);
+        if let Browse::Hosts(model) = prev {
+            self.model_sel = self
+                .variants()
+                .iter()
+                .position(|m| *m == model)
+                .unwrap_or(usize::MAX);
+        }
+    }
+
+    fn run_navigation(&mut self, key: KeyCode, now: Instant) -> Option<Vec<Request>> {
+        if key == KeyCode::Char('b') {
+            self.browse = if self.browse == Browse::Workloads {
+                Browse::Models
+            } else {
+                Browse::Workloads
+            };
+            return Some(Vec::new());
+        }
+        if self.browse == Browse::Workloads {
+            return match key {
+                KeyCode::Char('p') => {
+                    let keep = self.run_rows().get(self.run_sel).map(run_key);
+                    self.show_configs = !self.show_configs;
+                    self.run_sel = keep
+                        .and_then(|k| self.run_rows().iter().position(|r| run_key(r) == k))
+                        .unwrap_or(usize::MAX);
+                    Some(Vec::new())
+                }
+                KeyCode::Char('l') => {
+                    let target = self.run_rows().get(self.run_sel).and_then(|row| match row {
+                        RunRow::Workload(w) => Some((w.host.to_owned(), w.workload.name.clone())),
+                        RunRow::Preset { host, preset, .. } => preset
+                            .link
+                            .as_ref()
+                            .map(|l| (host.to_string(), l.workload.clone())),
+                    });
+                    Some(self.logs_for_selection(target, now))
+                }
+                _ => None,
+            };
+        }
+        match key {
+            KeyCode::Esc if matches!(self.browse, Browse::Hosts(_)) => {
+                self.show_variants();
+                Some(Vec::new())
+            }
+            KeyCode::Enter if self.browse == Browse::Models => {
+                if let Some(m) = self.variants().get(self.model_sel) {
+                    self.browse = Browse::Hosts(m.clone());
+                    self.model_sel = 0;
+                }
+                Some(Vec::new())
+            }
+            KeyCode::Enter | KeyCode::Char('l') if matches!(self.browse, Browse::Hosts(_)) => {
+                let Browse::Hosts(model) = &self.browse else {
+                    unreachable!()
+                };
+                let rows = self.variant_hosts(model);
+                let requests = match rows.get(self.model_sel) {
+                    None => Vec::new(),
+                    Some(t) if key == KeyCode::Char('l') => {
+                        self.logs_for_selection(t.workload.clone().map(|w| (t.host.clone(), w)), now)
+                    }
+                    Some(t) if t.workload.is_none() => {
+                        self.message = Some(format!("{} has no configured workload on {}", t.name, t.host));
+                        Vec::new()
+                    }
+                    Some(t) if t.preset => self.start_preset_preview(&t.host, &t.name, t.stale),
+                    Some(t) => self.start_preview(OpKind::Run, t.host.clone(), t.name.clone(), t.stale),
+                };
+                Some(requests)
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') => {
+                let count = match &self.browse {
+                    Browse::Hosts(m) => self.variant_hosts(m).len(),
+                    _ => self.variants().len(),
+                };
+                let up = matches!(key, KeyCode::Up | KeyCode::Char('k'));
+                step(&mut self.model_sel, count, up, !up);
+                Some(Vec::new())
+            }
+            KeyCode::Char('s' | 'S' | 'T') => Some(Vec::new()),
+            _ => None,
+        }
+    }
+
+    fn logs_for_selection(&mut self, target: Option<(String, String)>, now: Instant) -> Vec<Request> {
+        match target {
+            Some((host, workload)) => self.open_logs(
+                LogTarget {
+                    host,
+                    workload,
+                    lane: None,
+                },
+                now,
+            ),
+            None => {
+                self.message = Some("Select a configured workload to open its logs".into());
+                Vec::new()
+            }
+        }
+    }
+
+    fn catalog_target(&mut self, now: Instant) -> Vec<Request> {
+        let selected = self.catalog_rows().get(self.catalog_sel).and_then(|row| {
+            let CatalogRow::Model { host, model, .. } = row else {
+                return None;
+            };
+            let exact = |id: &str| model.name == id || model.source.as_deref() == Some(id);
+            self.all_run_rows().iter().find_map(|row| match row {
+                RunRow::Workload(w) if w.host == *host && exact(&w.workload.model) => {
+                    Some((run_key(row), w.workload.model.clone()))
+                }
+                RunRow::Preset { host: h, preset, .. }
+                    if h == host
+                        && preset.link.is_some()
+                        && (exact(&preset.model_id) || exact(&preset.served_name)) =>
+                {
+                    Some((run_key(row), preset.served_name.clone()))
+                }
+                _ => None,
+            })
+        });
+        let Some(((host, preset, name), model)) = selected else {
+            self.message = Some("No configured workload for this catalog record on this host".into());
+            return Vec::new();
+        };
+        self.query.clear();
+        self.browse = Browse::Hosts(model.clone());
+        self.model_sel = self
+            .variant_hosts(&model)
+            .iter()
+            .position(|t| t.host == host && t.preset == preset && t.name == name)
+            .unwrap_or(usize::MAX);
+        self.screen = Screen::Run;
+        self.on_enter(now)
+    }
+}

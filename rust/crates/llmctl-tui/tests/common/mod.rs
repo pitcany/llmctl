@@ -149,6 +149,10 @@ pub fn plan_response(kind: OpKind, workload: &str, revision: u64, stops: &[&str]
     steps.push(PlanStep::StartUnit { workload: w.clone(), unit: unit.clone() });
     steps.push(PlanStep::AwaitReadiness { workload: w.clone(), unit: unit.clone(), timeout_secs: 600 });
     PlanResponse {
+        switch: (kind == OpKind::Run).then(|| llmctl_client::wire::SwitchPreview {
+            outgoing: stops.iter().map(|w| (w.to_string(), vec![])).collect(),
+            ..Default::default()
+        }),
         revision,
         stop_targets: stops.iter().map(|s| s.to_string()).collect(),
         plan: Plan {
@@ -427,6 +431,12 @@ impl AgentApi for Fake {
             Ok(plan_response(req.kind, &req.workload, rev, stops))
         })
     }
+    fn switch(&self, req: llmctl_client::wire::SwitchRequest) -> BoxFut<'_, AdmitResponse> {
+        self.admit(req.admission)
+    }
+    fn interrupt_switch(&self, id: String) -> BoxFut<'_, OperationView> {
+        self.operation(id)
+    }
     fn admit(&self, req: AdmitRequest) -> BoxFut<'_, AdmitResponse> {
         let profile = req
             .profile
@@ -623,7 +633,11 @@ pub fn preset(alias: &str, state: &str) -> PresetSummary {
     };
     PresetSummary {
         alias: alias.into(),
-        served_name: format!("qwen-{alias}"),
+        served_name: if alias == "qwen38-unc" {
+            "qwen3.8-27b".into()
+        } else {
+            format!("qwen-{alias}")
+        },
         model_id: format!("Qwen/Qwen-{alias}"),
         quantization: "fp8".into(),
         tensor_parallel_size: 2,

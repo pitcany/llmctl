@@ -64,6 +64,17 @@ pub fn clean(s: &str) -> String {
 }
 
 fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
+    if area.width < 112 {
+        let mode = if app.read_only { "READ-ONLY" } else { "WRITABLE" };
+        f.render_widget(
+            Paragraph::new(format!(
+                " {}  ·  {mode}     Tab/←/→ screens   ? help",
+                app.screen.title()
+            )),
+            area,
+        );
+        return;
+    }
     let mut spans = vec![Span::styled(" llmctl-next ", BOLD)];
     for s in Screen::ALL {
         let label = format!(" {} {} ", s.key(), s.title());
@@ -75,27 +86,70 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
     }
     if app.read_only {
         spans.push(Span::styled(" READ-ONLY ", STALE));
+    } else {
+        spans.push(Span::styled(" WRITABLE ", DIM));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
-    let hints = match app.screen {
+fn action_hints(app: &App) -> &'static str {
+    use crate::search::Browse;
+    match app.screen {
+        _ if app.editing => "Type to filter · Backspace erase · Enter finish",
+        Screen::Run if app.browse == Browse::Models => {
+            "/ search · ↑↓ variant · Enter choose host · b browse by host"
+        }
+        Screen::Run if matches!(app.browse, Browse::Hosts(_)) && app.read_only => {
+            "↑↓ host · l workload logs · Esc variants · / search"
+        }
+        Screen::Run if matches!(&app.browse,Browse::Hosts(m) if app.variant_hosts(m).get(app.model_sel).is_none_or(|t|t.stale || t.workload.is_none())) => {
+            "↑↓ host · Esc variants · / search"
+        }
+        Screen::Run if matches!(app.browse, Browse::Hosts(_)) => {
+            "↑↓ host · Enter preview · l workload logs · Esc variants · / search"
+        }
+        Screen::Catalog if app.read_only => "/ search · Enter related workload · s scan · ↑↓ select",
+        Screen::Ops if app.read_only => "↑↓ select · r refresh · ? help",
+        Screen::Hosts if app.workload_rows().get(app.hosts_sel).is_none_or(|w| w.stale) => {
+            "↑↓ select · r refresh · ? help"
+        }
         Screen::Hosts if app.read_only => "↑↓ select · enter logs · r refresh · ? help · q quit",
         Screen::Hosts => "s stop engine · enter logs · ↑↓ select · r refresh · ? help · q quit",
-        Screen::Run if app.read_only => "↑↓ select · r refresh · ? help · q quit",
+        Screen::Run if app.read_only => "↑↓ select · l logs · b models · p launch configurations",
         Screen::Run => match app.run_rows().get(app.run_sel) {
-            Some(RunRow::Preset { preset, .. }) if preset.link.as_ref().is_some_and(|l| l.active) =>
-                "s stop serving engine · enter run preset · ↑↓ select · q quit",
-            Some(RunRow::Preset { .. }) => "enter run preset · select its workload to stop the engine · ↑↓ select · q quit",
+            Some(RunRow::Workload(w)) if w.stale => "↑↓ select · b models · r refresh",
+            Some(RunRow::Preset { stale: true, .. }) | None => "↑↓ select · b models · r refresh",
+            Some(RunRow::Preset { preset, .. }) if preset.link.as_ref().is_some_and(|l| l.active) => {
+                "s stop serving engine · enter run preset · ↑↓ select · q quit"
+            }
+            Some(RunRow::Preset { .. }) => {
+                "enter run preset · select its workload to stop the engine · ↑↓ select · q quit"
+            }
             _ => "s stop engine · enter run · T restart · ↑↓ select · q quit",
         },
-        Screen::Ops => "↑↓ select · C cancel · A acknowledge · r refresh · q quit",
+        Screen::Ops => match app.ops.get(app.ops_sel) {
+            Some((h, o)) if !app.host_stale(h) && !o.status.is_terminal() => {
+                "↑↓ select · C cancel · r refresh"
+            }
+            Some((h, o)) if !app.host_stale(h) && !o.acknowledged => "↑↓ select · A acknowledge · r refresh",
+            _ => "↑↓ select · r refresh",
+        },
         Screen::Logs => "↑↓ pick · enter open · f follow · PgUp/PgDn scroll · End newest · q quit",
-        Screen::Gpu => "r refresh · ? help · q quit",
+        Screen::Gpu => "↑↓ / PgUp/PgDn scroll · Home/End · r refresh",
         Screen::Audit => "r refresh · ? help · q quit",
-        Screen::Catalog => "↑↓ select · E enable · D disable · s scan · R record a scanned weight · q quit",
-    };
+        Screen::Catalog => match app.catalog_rows().get(app.catalog_sel) {
+            Some(CatalogRow::Model {
+                model, stale: false, ..
+            }) if model.enabled => "/ search · Enter workload · D disable · s scan",
+            Some(CatalogRow::Model { stale: false, .. }) => "/ search · Enter workload · E enable · s scan",
+            Some(CatalogRow::Found { stale: false, .. }) => "/ search · R record weight · s scan",
+            _ => "/ search · s scan · r refresh",
+        },
+    }
+}
+
+fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
+    let hints = action_hints(app);
     let msg = app.message.clone().unwrap_or_default();
     let lines = vec![Line::from(Span::styled(msg, BOLD)), Line::from(Span::styled(hints, DIM))];
     f.render_widget(Paragraph::new(lines), area);
@@ -210,7 +264,12 @@ fn host_items(app: &App, with_children: bool) -> (Vec<ListItem<'static>>, Vec<us
 fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
     let (items, selectable) = host_items(app, true);
     let mut state = ListState::default().with_selected(selectable.get(app.hosts_sel).copied());
-    let list = List::new(items).block(boxed(" Hosts ".into())).highlight_style(SEL);
+    let title = app
+        .workload_rows()
+        .get(app.hosts_sel)
+        .map(|r| format!(" Hosts · {} / {} ", r.host, r.workload.name))
+        .unwrap_or_else(|| " Hosts ".into());
+    let list = List::new(items).block(boxed(title)).highlight_style(SEL);
     f.render_stateful_widget(list, area, &mut state);
 }
 
@@ -229,6 +288,62 @@ fn preset_state(p: &llmctl_client::catalog::PresetSummary) -> (&'static str, Sty
 }
 
 fn draw_run(f: &mut Frame, app: &App, area: Rect) {
+    use crate::search::Browse;
+    if app.browse != Browse::Workloads {
+        let (title, items) = match &app.browse {
+            Browse::Models => (
+                format!(" Run · Choose a model variant · / Search [{}] ", app.query),
+                app.variants(),
+            ),
+            Browse::Hosts(model) => (
+                format!(" Run · Choose a host for {model} "),
+                app.variant_hosts(model)
+                    .into_iter()
+                    .map(|t| {
+                        format!(
+                            "{}   {}   {}",
+                            t.host,
+                            t.name,
+                            if t.stale { "STALE" } else { &t.state }
+                        )
+                    })
+                    .collect(),
+            ),
+            Browse::Workloads => unreachable!(),
+        };
+        let selected = app.model_sel;
+        let detail = match &app.browse {
+            Browse::Hosts(model) if Line::raw(&title[..]).width() > area.width.saturating_sub(2) as usize => {
+                Some(model.as_str())
+            }
+            Browse::Models => items
+                .get(selected)
+                .filter(|m| Line::raw(m.as_str()).width() > area.width.saturating_sub(2) as usize)
+                .map(String::as_str),
+            _ => None,
+        };
+        let area = if let Some(id) = detail {
+            let detail = Paragraph::new(id).wrap(Wrap { trim: false });
+            let height = detail.line_count(area.width).min(usize::from(area.height / 2)) as u16;
+            let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).split(area);
+            f.render_widget(detail, parts[1]);
+            parts[0]
+        } else {
+            area
+        };
+        let items = if items.is_empty() {
+            vec![match app.browse { Browse::Hosts(_) => "No configured hosts for this variant", _ => "No matching model variants" }.into()]
+        } else {
+            items
+        };
+        let mut state = ListState::default().with_selected((selected < items.len()).then_some(selected));
+        f.render_stateful_widget(
+            List::new(items).block(boxed(title)).highlight_style(SEL),
+            area,
+            &mut state,
+        );
+        return;
+    }
     let rows = app.run_rows();
     let mut items: Vec<ListItem<'static>> = Vec::new();
     let mut selectable: Vec<usize> = Vec::new();
@@ -246,7 +361,10 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
                         (p, _) if p.is_empty() => " asking…",
                         _ => "",
                     };
-                    items.push(ListItem::new(Line::styled(format!(" presets on {host}{note}"), BOLD)));
+                    items.push(ListItem::new(Line::styled(
+                        format!(" Launch configurations · presets on {host}{note}"),
+                        BOLD,
+                    )));
                     last = Some((host, true));
                 }
                 let (state, style) = preset_state(preset);
@@ -289,7 +407,11 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
         }
     }
     let mut state = ListState::default().with_selected(selectable.get(app.run_sel).copied());
-    let list = List::new(items).block(boxed(" Run: presets and workloads ".into())).highlight_style(SEL);
+    let list = List::new(items)
+        .block(boxed(
+            " Run by host · b models · p launch configurations · l logs ".into(),
+        ))
+        .highlight_style(SEL);
     f.render_stateful_widget(list, area, &mut state);
 }
 
@@ -346,6 +468,85 @@ fn op_detail(app: &App, host: &str, op: &OperationView) -> Vec<Line<'static>> {
             app.ago(op.updated_at)
         )),
     ];
+    if let Some(r) = &op.result {
+        let mut summary = Vec::new();
+        if r.get("draining").and_then(|v| v.as_bool()) == Some(true) {
+            summary.push(Line::styled(
+                format!(
+                    "Draining on {host} · active routed requests: {}",
+                    r["requests"]
+                        .as_u64()
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "unknown".into())
+                ),
+                BOLD,
+            ));
+            if let Some(outgoing) = r["outgoing"].as_object() {
+                let names = outgoing
+                    .iter()
+                    .flat_map(|(w, ids)| {
+                        let mut models = ids
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>();
+                        if models.is_empty() {
+                            models.push(w);
+                        }
+                        models
+                    })
+                    .collect::<Vec<_>>();
+                summary.push(Line::raw(format!("Going offline: {}", names.join(", "))));
+            }
+            if !app.read_only {
+                summary.push(Line::raw("I Interrupt and switch now"));
+            }
+        }
+        if let Some(model) = r["verified_model"].as_str() {
+            summary.push(Line::styled(
+                format!("Verified at endpoint on {host}: {model}"),
+                GOOD,
+            ));
+        }
+        if let Some(usable) = r["usable"].as_array() {
+            let names = usable.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>();
+            summary.push(Line::styled(
+                format!(
+                    "Still usable on {host}: {}",
+                    if names.is_empty() {
+                        "none verified".into()
+                    } else {
+                        names.join(", ")
+                    }
+                ),
+                BOLD,
+            ));
+            let step = r["failed_phase"]
+                .as_u64()
+                .and_then(|i| op.phases.get(i as usize))
+                .map(|p| p.label.as_str())
+                .unwrap_or("switch");
+            summary.push(Line::styled(
+                format!(
+                    "Why the switch failed: {step} · {}",
+                    r["error"].as_str().unwrap_or("see phases")
+                ),
+                BAD,
+            ));
+            for e in r["probe_errors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+            {
+                summary.push(Line::raw(format!("Endpoint check: {e}")));
+            }
+        }
+        summary.append(&mut lines);
+        lines = summary;
+    }
+
     for p in &op.phases {
         lines.push(Line::raw(format!(
             "  {} {:>2}. {}{}",
@@ -428,7 +629,8 @@ fn draw_logs(f: &mut Frame, app: &App, area: Rect) {
     if items.is_empty() {
         items.push(ListItem::new(Line::styled("no workloads yet", DIM)));
     }
-    let mut state = ListState::default().with_selected((!targets.is_empty()).then_some(app.logs.picker_sel));
+    let mut state = ListState::default()
+        .with_selected((app.logs.picker_sel < targets.len()).then_some(app.logs.picker_sel));
     f.render_stateful_widget(
         List::new(items).block(boxed(" Pick ".into())).highlight_style(SEL),
         parts[0],
@@ -471,6 +673,30 @@ fn gib(mib: u64) -> String {
 
 fn draw_gpu(f: &mut Frame, app: &App, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
+    for h in &app.hosts {
+        let summary = if h.is_stale() {
+            "STALE".into()
+        } else if let Some(s) = h.shown() {
+            let running = s
+                .workloads
+                .iter()
+                .filter(|w| w.process.eq_ignore_ascii_case("running"))
+                .map(|w| w.name.as_str())
+                .collect::<Vec<_>>();
+            format!(
+                "{} GPUs · running {}",
+                s.gpus.len(),
+                if running.is_empty() {
+                    "none".into()
+                } else {
+                    running.join(", ")
+                }
+            )
+        } else {
+            "awaiting status".into()
+        };
+        lines.push(Line::raw(format!("{}  {summary}", h.name)));
+    }
     if app.gpu.is_empty() {
         lines.push(Line::styled("asking the agents…", DIM));
     }
@@ -591,10 +817,15 @@ fn draw_gpu(f: &mut Frame, app: &App, area: Rect) {
             )));
         }
     }
-    f.render_widget(
-        Paragraph::new(lines).block(boxed(" GPUs / memory ".into())).wrap(Wrap { trim: false }),
-        area,
-    );
+    let paragraph = Paragraph::new(lines)
+        .block(boxed(" GPUs / memory ".into()))
+        .wrap(Wrap { trim: false });
+    let max = paragraph
+        .line_count(area.width)
+        .saturating_sub(area.height.saturating_sub(2) as usize)
+        .min(u16::MAX as usize) as u16;
+    app.gpu_max.set(max);
+    f.render_widget(paragraph.scroll((app.gpu_scroll.min(max), 0)), area);
 }
 
 // ---- Catalog ------------------------------------------------------------
@@ -628,6 +859,11 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
                 ])));
                 let mut last_store: Option<String> = None;
                 for m in &c.models {
+                    if !rows.iter().any(
+                        |r| matches!(r,CatalogRow::Model{host,model,..} if *host==h.host && model.id==m.id),
+                    ) {
+                        continue;
+                    }
                     let store = m.store.clone().unwrap_or_else(|| "(no store)".into());
                     if last_store.as_deref() != Some(store.as_str()) {
                         items.push(ListItem::new(Line::styled(format!("  [{store}]"), DIM)));
@@ -657,9 +893,16 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
                 let t = format!("scan on {host}: {} weights, {} not cataloged", s.found.len(), fresh.len());
                 let mut out = Vec::new();
                 for fdat in fresh {
+                    if !rows.iter().any(|r|matches!(r,CatalogRow::Found{host:h,found,..} if h==host && found.path==fdat.path)) {continue;}
                     selectable.push(items.len() + 1 + out.len());
                     out.push(Line::styled(
-                        format!("  + {:<34} {:<9} {} · R records", truncate(&fdat.source, 34), fdat.engine, fdat.store),
+                        format!(
+                            "  + {:<34} {:<9} {}{}",
+                            truncate(&fdat.source, 34),
+                            fdat.engine,
+                            fdat.store,
+                            if app.read_only { "" } else { " · R records" }
+                        ),
                         GOOD,
                     ));
                 }
@@ -676,7 +919,12 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
         items.push(ListItem::new(Line::styled(format!(" {title}"), BOLD)));
         items.extend(lines.into_iter().map(ListItem::new));
     }
-    let title = format!(" Catalog ({} rows){} · w for configured workloads ", rows.len(), stale_note(app));
+    let title = format!(
+        " Catalog ({} rows){} · / Search [{}] ",
+        rows.len(),
+        stale_note(app),
+        app.catalog_query
+    );
     let mut state = ListState::default().with_selected(selectable.get(app.catalog_sel).copied());
     let list = List::new(items).block(boxed(title)).highlight_style(SEL);
     f.render_stateful_widget(list, parts[0], &mut state);
@@ -695,7 +943,13 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
             if let Some(p) = &model.path {
                 out.push(Line::raw(format!("path {p}")));
             }
-            out.push(Line::raw(if model.enabled {
+            out.push(Line::raw(if app.read_only || app.host_stale(host) {
+                if model.enabled {
+                    "enabled".into()
+                } else {
+                    "disabled".into()
+                }
+            } else if model.enabled {
                 "enabled (D disables)".to_string()
             } else {
                 "disabled · hidden from `model list`, exported inactive (E enables)".to_string()
@@ -709,7 +963,14 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
             Line::styled(format!("{host} · scanned weight"), BOLD),
             Line::raw(format!("{} · engine {}", found.source, found.engine)),
             Line::raw(format!("store {} · {}", found.store, found.path)),
-            Line::styled("R records it in the catalog", GOOD),
+            Line::styled(
+                if app.read_only || app.host_stale(host) {
+                    "Uncataloged weight"
+                } else {
+                    "R records it in the catalog"
+                },
+                GOOD,
+            ),
         ],
         None if app.catalog.is_empty() => vec![Line::styled("asking the agents…", DIM)],
         None => vec![Line::styled("nothing selected", DIM)],
@@ -843,23 +1104,13 @@ pub fn plan_lines(p: &PlanResponse, host: &str) -> Vec<Line<'static>> {
 fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
     let (title, lines): (String, Vec<Line>) = match m {
         Modal::Help => (
-            " Help ".into(),
+            format!(" Help · {} ", app.screen.title()),
             vec![
-                Line::styled("Screens", BOLD),
-                Line::raw("  d Hosts · w Run · o Operations · l Logs · g GPUs/memory · m Catalog · a Audit"),
-                Line::styled("Everywhere", BOLD),
-                Line::raw("  r refresh now (unreachable hosts too) · ? help · q / ctrl-c quit · esc clear message"),
-                Line::styled("Writes (each previewed or confirmed first)", BOLD),
-                Line::raw("  Hosts or Run: s previews stopping the selected workload · y confirms"),
-                Line::raw("  Run: enter previews a run · T previews a workload restart"),
-                Line::raw("  Run on a drifted preset: s syncs the profile env, then the preview returns"),
-                Line::raw("  Catalog: E enable · D disable · R record a scanned weight → y/n · s scans (a read)"),
-                Line::raw("  Operations: C cancel · A acknowledge → y/n"),
-                Line::raw(""),
-                Line::raw("A host that does not answer within LLMCTL_NEXT_STATUS_TIMEOUT_S (default 10 s)"),
-                Line::raw("shows its last observations as STALE and is retried every 60 s (r: now)."),
-                Line::raw(""),
-                Line::styled("any key closes", DIM),
+                Line::raw("Tab / arrows change screens · d Hosts · w Run · o Operations"),
+                Line::raw("l Logs · g GPUs/memory · m Catalog · a Audit"),
+                Line::styled("Available here", BOLD),
+                Line::raw(action_hints(app)),
+                Line::raw("r refresh · q quit · any key closes help"),
             ],
         ),
         Modal::Confirm { title, lines, .. } => {
@@ -894,6 +1145,61 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                     }
                 }
                 PreviewPlan::Ready(p) => {
+                    if let Some(impact) = &p.switch {
+                        let outgoing = impact
+                            .outgoing
+                            .iter()
+                            .map(|(w, models)| {
+                                if models.is_empty() {
+                                    format!("{w} (model unknown)")
+                                } else {
+                                    models.join(", ")
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        l.push(Line::raw(format!(
+                            "Going offline on {host}: {}",
+                            if outgoing.is_empty() {
+                                "None".into()
+                            } else {
+                                outgoing.join(", ")
+                            }
+                        )));
+                        l.push(Line::raw(format!(
+                            "Starting on {host}: {}",
+                            p.plan.expected_model
+                        )));
+                        l.push(Line::raw(format!(
+                            "Active requests: {} routed · direct traffic unknown",
+                            impact
+                                .routed_requests
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| "unknown".into())
+                        )));
+                        let eta = match (
+                            impact.recent_seconds.iter().min(),
+                            impact.recent_seconds.iter().max(),
+                        ) {
+                            (Some(a), Some(_)) if impact.recent_seconds.len() == 1 => {
+                                format!("last switch {a}s (1 sample)")
+                            }
+                            (Some(a), Some(b)) => {
+                                format!("{a}–{b}s ({} samples)", impact.recent_seconds.len())
+                            }
+                            _ => "No estimate yet".into(),
+                        };
+                        l.push(Line::raw(format!("Until verified ready: {eta} + drain time")));
+                        if !impact.outgoing.is_empty() {
+                            l.push(Line::raw(
+                                "Wait lets active requests finish. New routed requests retry.",
+                            ));
+                            l.push(Line::raw("Interrupt can disconnect active requests."));
+                        }
+                        l.push(Line::styled(
+                            "y Wait and switch · I Interrupt and switch now · Esc cancel",
+                            BOLD,
+                        ));
+                    }
                     if let (Some(a), Some(pr)) = (alias, profile) {
                         let name = pr.env_source.rsplit('/').next().unwrap_or(&pr.env_source);
                         l.push(Line::styled(
@@ -911,7 +1217,13 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                     }
                     l.extend(plan_lines(p, host));
                     l.push(Line::raw(""));
-                    l.push(Line::styled("y admit this plan · n / esc cancel", BOLD));
+                    if p.switch.is_none() {
+                        l.push(if *kind == llmctl_core::OpKind::Run {
+                            Line::styled("Agent upgrade needed for model switching · Esc close", STALE)
+                        } else {
+                            Line::styled("y admit this plan · n / esc cancel", BOLD)
+                        });
+                    }
                 }
             }
             (format!(" {what} on {host}: preview "), l)
@@ -920,7 +1232,14 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
             let mut l = Vec::new();
             match state {
                 Progress::Admitting => l.push(Line::styled("admitting…", DIM)),
-                Progress::Refused(e) => l.push(Line::styled(format!("not admitted: {e}"), BAD)),
+                Progress::Refused(e) => {
+                    if *kind == llmctl_core::OpKind::Run {
+                        l.push(Line::raw(format!(
+                            "Still usable on {host}: endpoint state unverified"
+                        )));
+                    }
+                    l.push(Line::styled(format!("not admitted: {e}"), BAD));
+                }
                 Progress::Unknown(detail) => l.push(Line::styled(detail.clone(), STALE)),
                 Progress::Observed { op, watch } => {
                     if op_active(op) {
@@ -937,7 +1256,12 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
             (format!(" {kind} {workload} on {host} "), l)
         }
     };
-    let h = (lines.len() as u16 + 2).max(5);
+    let h = (Paragraph::new(lines.clone())
+        .wrap(Wrap { trim: false })
+        .line_count(area.width.min(96).saturating_sub(2))
+        .min(u16::MAX as usize - 2) as u16
+        + 2)
+    .max(5);
     let rect = centered(area, 96, h);
     f.render_widget(Clear, rect);
     f.render_widget(Paragraph::new(lines).block(boxed(title)).wrap(Wrap { trim: false }), rect);

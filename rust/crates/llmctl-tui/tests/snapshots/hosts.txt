@@ -1,5 +1,5 @@
- llmctl-next  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit
-┌ Hosts ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+ llmctl-next  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
+┌ Hosts · workstation / vllm-engine ───────────────────────────────────────────────────────────────────────────────────────────────┐
 │workstation  agent 0.1.0  linux  seen 2 s ago  revision 42  3 workload(s)                                                         │
 │  vllm-engine          Running  Ready     intent running          qwen3.8-27b ✓                  managed  4 s ago                 │
 │  llama-router         Running  Ready     intent running          router ✓                       managed  4 s ago                 │

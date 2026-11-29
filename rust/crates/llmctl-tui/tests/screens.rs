@@ -17,6 +17,8 @@ const H: u16 = 30;
 /// Workstation fresh, m5 fresh (lanes), mbp2 asleep (STALE, cached).
 fn base_app() -> App {
     let mut app = App::new(vec!["workstation".into(), "m5".into(), "mbp2".into()], false);
+    app.browse = llmctl_tui::search::Browse::Workloads;
+    app.show_configs = true;
     app.now = t0();
     app.local_time = false;
     app.hosts = vec![

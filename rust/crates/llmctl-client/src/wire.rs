@@ -391,6 +391,8 @@ pub struct AuditResponse {
 /// at admission.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<SwitchPreview>,
     pub revision: u64,
     /// Workloads this plan would stop (conflicts + target restart), the
     /// destructive footprint a confirmation refers to.
@@ -400,6 +402,21 @@ pub struct PlanResponse {
     /// decision and its reason (M4c).
     #[serde(default)]
     pub notes: Vec<String>,
+}
+
+/// Host-local impact, measured when the plan was built.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SwitchPreview {
+    pub outgoing: std::collections::BTreeMap<String, Vec<String>>,
+    pub routed_requests: Option<u64>,
+    pub recent_seconds: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwitchRequest {
+    pub admission: AdmitRequest,
+    pub expected_model: String,
+    pub outgoing: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// Declared model stores with their free space (M4c item 1).
