@@ -22,6 +22,9 @@ use crate::api::ApiErr;
 use crate::fleet::HostSnapshot;
 use crate::search::{catalog_key, run_key, Browse};
 
+#[path = "hosts.rs"]
+pub mod hosts;
+
 #[path = "navigation.rs"]
 mod navigation;
 
@@ -114,6 +117,7 @@ impl LogTarget {
 /// Work for the worker. Every variant is one bounded agent conversation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
+    EngineModels { generation: u64, host: String, kind: String, services: Vec<String> },
     /// The bounded multi-host status call; `skip` = unreachable hosts not
     /// due for another try (their snapshot stays as it is).
     RefreshHosts { skip: Vec<String> },
@@ -209,6 +213,7 @@ pub enum LogPage {
 /// Answers from the worker.
 #[derive(Debug, Clone)]
 pub enum Msg {
+    EngineModels { generation: u64, inventory: hosts::EngineInventory },
     /// Snapshots as they land: one host's answer (or timeout) at a time, so
     /// a sleeping host never holds back the others.
     Hosts(Vec<HostSnapshot>),
@@ -424,6 +429,11 @@ pub struct App {
     pub host_order: Vec<String>,
     pub hosts: Vec<HostSnapshot>,
     pub hosts_sel: usize,
+    pub open_engine: Option<(String, String)>,
+    engine_generation: u64,
+    engine_initial_selection: bool,
+    engine_requested: Option<Instant>,
+    pub engine_inventory: Option<hosts::EngineInventory>,
     pub run_sel: usize,
     pub browse: Browse,
     pub query: String,
@@ -442,6 +452,8 @@ pub struct App {
     pub gpu: Vec<HostGpu>,
     pub logs: LogsView,
     pub modal: Option<Modal>,
+    pub preview_scroll: u16,
+    pub preview_max: std::cell::Cell<u16>,
     last_admit_attempt: u64,
     /// One line at the bottom: the last result or refusal.
     pub message: Option<String>,
@@ -474,6 +486,11 @@ impl App {
             host_order,
             hosts: Vec::new(),
             hosts_sel: 0,
+            open_engine: None,
+            engine_generation: 0,
+            engine_initial_selection: false,
+            engine_requested: None,
+            engine_inventory: None,
             run_sel: 0,
             browse: Browse::Models,
             query: String::new(),
@@ -492,6 +509,8 @@ impl App {
             gpu: Vec::new(),
             logs: LogsView { follow: true, ..LogsView::default() },
             modal: None,
+            preview_scroll: 0,
+            preview_max: Default::default(),
             last_admit_attempt: 0,
             message: None,
             presets: Vec::new(),
@@ -673,6 +692,9 @@ impl App {
             return out;
         }
         match self.screen {
+            Screen::Hosts if self.open_engine.is_some() && self.engine_requested.is_none_or(|t| now.duration_since(t) >= CATALOG_EVERY) => {
+                out.extend(self.request_engine_models(now));
+            }
             Screen::Ops => {
                 let every = if self.ops.iter().any(|(_, o)| !o.status.is_terminal()) {
                     OPS_ACTIVE_EVERY
@@ -786,6 +808,7 @@ impl App {
             out.push(self.hosts_request(now, true));
         }
         match self.screen {
+            Screen::Hosts => out.extend(self.request_engine_models(now)),
             Screen::Ops if !self.ops_pace.in_flight() => out.push(self.ops_request(now)),
             Screen::Audit if !self.audit_pace.in_flight() => out.push(self.audit_request(now)),
             Screen::Gpu if !self.gpu_pace.in_flight() => out.push(self.gpu_request(now)),
@@ -831,6 +854,7 @@ impl App {
                 Vec::new()
             }
             KeyCode::Char(c) if Screen::from_key(c).is_some() => {
+                self.message = None;
                 self.screen = Screen::from_key(c).expect("checked");
                 // Show what is there at once; ask for fresh data on entry.
                 self.on_enter(now)
@@ -861,29 +885,7 @@ impl App {
             matches!(key.code, KeyCode::Down | KeyCode::Char('j')),
         );
         match self.screen {
-            Screen::Hosts => {
-                let n = self.workload_rows().len();
-                step(&mut self.hosts_sel, n, up, down);
-                if matches!(key.code, KeyCode::Char('s' | 'S')) {
-                    if let Some(row) = self.workload_rows().get(self.hosts_sel) {
-                        return self.start_preview(OpKind::Stop, row.host.to_owned(), row.workload.name.clone(), row.stale);
-                    }
-                }
-                if key.code == KeyCode::Enter {
-                    // Enter on a workload: its log, following.
-                    let picked = self
-                        .workload_rows()
-                        .get(self.hosts_sel)
-                        .map(|r| LogTarget { host: r.host.to_string(), workload: r.workload.name.clone(), lane: None });
-                    if let Some(t) = picked {
-                        self.screen = Screen::Logs;
-                        let idx = self.log_targets().iter().position(|x| *x == t).unwrap_or(0);
-                        self.logs.picker_sel = idx;
-                        return self.open_logs(t, now);
-                    }
-                }
-                Vec::new()
-            }
+            Screen::Hosts => self.host_key(key.code, now),
             Screen::Run => {
                 let n = self.run_rows().len();
                 if key.code == KeyCode::Home {
@@ -1059,6 +1061,7 @@ impl App {
             self.message = Some(format!("{} is STALE (no answer): logs need the agent", target.host));
             return Vec::new();
         }
+        self.message = None;
         self.screen = Screen::Logs;
         if let Some(i) = self.log_targets().iter().position(|t| t == &target) {
             self.logs.picker_sel = i;
@@ -1091,6 +1094,7 @@ impl App {
             .find(|w| w.host == host && w.workload.name == workload)
             .map(|w| w.workload.model.clone());
         self.preview_generation += 1;
+        self.preview_scroll = 0;
         self.modal = Some(Modal::Preview {
             host: host.clone(),
             kind,
@@ -1123,6 +1127,7 @@ impl App {
             _ => None,
         });
         self.preview_generation += 1;
+        self.preview_scroll = 0;
         self.modal = Some(Modal::Preview {
             host: host.clone(),
             kind: OpKind::Run,
@@ -1238,6 +1243,13 @@ impl App {
     }
 
     fn modal_key(&mut self, key: KeyEvent) -> Vec<Request> {
+        if matches!(self.modal, Some(Modal::Preview { .. })) {
+            match key.code {
+                KeyCode::PageDown => { self.preview_scroll = self.preview_scroll.saturating_add(8).min(self.preview_max.get()); return Vec::new(); }
+                KeyCode::PageUp => { self.preview_scroll = self.preview_scroll.min(self.preview_max.get()).saturating_sub(8); return Vec::new(); }
+                _ => {}
+            }
+        }
         let yes = matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y'));
         let no = matches!(key.code, KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q'));
         match self.modal.take() {
@@ -1380,16 +1392,11 @@ impl App {
     fn refresh_selection(&mut self, msg: Msg, now: Instant) -> Vec<Request> {
         if !matches!(
             msg,
-            Msg::Hosts(_) | Msg::Presets(_) | Msg::Catalog(_) | Msg::ScanDone { .. }
+            Msg::Hosts(_) | Msg::Presets(_) | Msg::Catalog(_) | Msg::ScanDone { .. } | Msg::EngineModels { .. }
         ) {
             return self.apply_msg(msg, now);
         }
-        let hosts = |app: &Self| {
-            app.workload_rows()
-                .iter()
-                .map(|w| (w.host.to_string(), w.workload.name.clone()))
-                .collect::<Vec<_>>()
-        };
+        let hosts = |app: &Self| app.host_rows().iter().map(hosts::HostRow::key).collect::<Vec<_>>();
         let runs = |app: &Self| app.run_rows().iter().map(run_key).collect::<Vec<_>>();
         let cats = |app: &Self| app.catalog_rows().iter().map(catalog_key).collect::<Vec<_>>();
         let models = |app: &Self| match &app.browse {
@@ -1406,8 +1413,13 @@ impl App {
         };
         let old = (hosts(self), runs(self), cats(self), models(self));
         let sels = (self.hosts_sel, self.run_sel, self.catalog_sel, self.model_sel);
+        let initial_models = self.engine_initial_selection && matches!(&msg, Msg::EngineModels { generation, .. } if *generation == self.engine_generation);
         let requests = self.apply_msg(msg, now);
         self.hosts_sel = restore(&old.0, sels.0, &hosts(self));
+        if initial_models {
+            self.hosts_sel = 0;
+            self.engine_initial_selection = false;
+        }
         self.run_sel = restore(&old.1, sels.1, &runs(self));
         self.catalog_sel = restore(&old.2, sels.2, &cats(self));
         self.model_sel = restore(&old.3, sels.3, &models(self));
@@ -1426,6 +1438,12 @@ impl App {
 
     fn apply_msg(&mut self, msg: Msg, now: Instant) -> Vec<Request> {
         match msg {
+            Msg::EngineModels { generation, inventory } => {
+                if self.open_engine.is_some() && generation == self.engine_generation {
+                    self.engine_inventory = Some(inventory);
+                }
+                Vec::new()
+            }
             Msg::HostsDone => {
                 self.hosts_pace.finish();
                 Vec::new()
@@ -1439,7 +1457,7 @@ impl App {
                 }
                 let order = &self.host_order;
                 self.hosts.sort_by_key(|h| order.iter().position(|n| *n == h.name).unwrap_or(usize::MAX));
-                let n = self.workload_rows().len();
+                let n = self.host_rows().len();
                 clamp(&mut self.hosts_sel, n);
                 let run_n = self.run_rows().len();
                 clamp(&mut self.run_sel, run_n);
@@ -1660,17 +1678,19 @@ impl App {
             Msg::ScanDone { host, result } => {
                 match result {
                     Ok(s) => {
-                        let new: Vec<&str> = s.found.iter().filter(|f| f.record.is_none()).map(|f| f.source.as_str()).collect();
-                        self.message = Some(format!(
-                            "{host}: {} weights in the stores, {} not cataloged{}",
-                            s.found.len(),
-                            new.len(),
-                            if s.missing.is_empty() {
-                                String::new()
-                            } else {
-                                format!(", {} records point at weights that are gone", s.missing.len())
-                            }
-                        ));
+                        if self.screen == Screen::Catalog {
+                            let new: Vec<&str> = s.found.iter().filter(|f| f.record.is_none()).map(|f| f.source.as_str()).collect();
+                            self.message = Some(format!(
+                                "{host}: {} weights in the stores, {} not cataloged{}",
+                                s.found.len(),
+                                new.len(),
+                                if s.missing.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(", {} records point at weights that are gone", s.missing.len())
+                                }
+                            ));
+                        }
                         match self.scans.iter_mut().find(|(h, _)| h == &host) {
                             Some(slot) => *slot = (host, Ok(s)),
                             None => self.scans.push((host, Ok(s))),
@@ -1679,7 +1699,9 @@ impl App {
                         clamp(&mut self.catalog_sel, n);
                     }
                     Err(e) => {
-                        self.message = Some(format!("{host}: scan failed: {e}"));
+                        if self.screen == Screen::Catalog {
+                            self.message = Some(format!("{host}: scan failed: {e}"));
+                        }
                         match self.scans.iter_mut().find(|(h, _)| h == &host) {
                             Some(slot) => *slot = (host.clone(), Err(e.to_string())),
                             None => self.scans.push((host, Err(e.to_string()))),

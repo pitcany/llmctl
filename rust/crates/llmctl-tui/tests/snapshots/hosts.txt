@@ -1,17 +1,17 @@
  llmctl-next  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
-┌ Hosts · workstation / vllm-engine ───────────────────────────────────────────────────────────────────────────────────────────────┐
+┌ Hosts · workstation / Unspecified engine ────────────────────────────────────────────────────────────────────────────────────────┐
 │workstation  agent 0.1.0  linux  seen 2 s ago  revision 42  3 workload(s)                                                         │
-│  vllm-engine          Running  Ready     intent running          qwen3.8-27b ✓                  managed  4 s ago                 │
-│  llama-router         Running  Ready     intent running          router ✓                       managed  4 s ago                 │
-│      └ loaded gpt-oss-120b                                                                                                       │
-│      └ loaded qwen3-coder                                                                                                        │
-│  ollama-gpu1          Stopped  NotReady  intent stopped (manual) -                              managed  4 s ago                 │
+│  ▸ Unspecified engine   3 services · 2 running                                                                                   │
 │m5           agent 0.1.0  macos  seen 3 s ago  revision 7  1 workload(s)                                                          │
-│  llama-swap           Running  Ready     intent running          -                              managed  4 s ago                 │
-│      └ loaded qwen3-30b                                                                                                          │
+│  ▸ llama-swap   1 service · 1 running                                                                                            │
 │mbp2         STALE  last seen 42 min ago · last observations shown                                                                │
 │  (no answer within 10 s: asleep or unreachable (LLMCTL_NEXT_STATUS_TIMEOUT_S sets the limit))                                    │
-│  llama-swap           Running  Ready     intent running          -                              managed  4 s ago [stale]         │
+│  ▸ llama-swap   1 service · 1 last seen running                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
 │                                                                                                                                  │
 │                                                                                                                                  │
 │                                                                                                                                  │
@@ -27,4 +27,4 @@
 │                                                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-s stop engine · enter logs · ↑↓ select · r refresh · ? help · q quit
+Enter show models · ↑↓ select engine · r refresh · ? help

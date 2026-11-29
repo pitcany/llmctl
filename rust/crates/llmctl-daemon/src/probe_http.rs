@@ -186,11 +186,7 @@ async fn fetch_models_body(port: u16) -> Option<Vec<String>> {
 pub fn parse_models(body: &[u8]) -> Option<Vec<String>> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
     let data = v.get("data")?.as_array()?;
-    Some(
-        data.iter()
-            .filter_map(|m| m.get("id")?.as_str().map(str::to_owned))
-            .collect(),
-    )
+    data.iter().map(|m| m.get("id")?.as_str().map(str::to_owned)).collect()
 }
 
 #[cfg(test)]
@@ -201,6 +197,7 @@ mod tests {
     fn parse_models_reads_openai_list() {
         let body = br#"{"object":"list","data":[{"id":"qwen/a"},{"id":"qwen/b"}]}"#;
         assert_eq!(parse_models(body).unwrap(), vec!["qwen/a", "qwen/b"]);
+        assert!(parse_models(br#"{"data":[{"id":"one"},{}]}"#).is_none());
         assert!(parse_models(b"<html>").is_none());
         assert!(parse_models(br#"{"models":[]}"#).is_none());
     }

@@ -47,13 +47,15 @@ def until(check, label):
 def write_inventory(root):
     gpu = {"host": "workstation", "index": 0}
     second_gpu = {"host": "workstation", "index": 1}
-    cards = {"flash": [gpu, second_gpu], "side": [second_gpu]}
+    vendor_gpu = {"host": "workstation", "index": 2}
+    cards = {"flash": [gpu, second_gpu], "side": [second_gpu], "vendor": [vendor_gpu]}
     workloads = []
     for name, model, port in [
         ("old", "Old/Chat", 8100),
         ("flash", "Flash/Next", 8102),
         ("lite", "Flash/Lite", 8103),
         ("side", "Side/Model", 8101),
+        ("vendor", "ModelService", 8104),
     ]:
         unit = f"fake-{name}.service"
         workloads.append(
@@ -61,6 +63,7 @@ def write_inventory(root):
                 name=name,
                 model=model,
                 engine="fake",
+                engine_kind={"vendor": "ollama", "flash": "strata"}.get(name, "legacy"),
                 port=port,
                 gpus=cards.get(name, [gpu]),
                 unit={"scope": "user", "name": unit},
@@ -73,7 +76,7 @@ def write_inventory(root):
                 "inventory": dict(
                     host="workstation",
                     platform="linux",
-                    gpus=[gpu, second_gpu],
+                    gpus=[gpu, second_gpu, vendor_gpu],
                     workloads=workloads,
                     revision=1,
                 )
@@ -251,10 +254,50 @@ def scenario(root, stack):
     def keys(*seq):
         tm("send-keys", "-t", "fleet", *seq)
 
+    see("Unspecified engine")
+    keys("Enter")
     see("Old/Chat")
+    initial_ops = agent.get("/v1/operations").json()["operations"]
     keys("s")
     see("stop old on workstation")
+    see("Models going offline: Old/Chat")
     keys("Escape")
+    assert agent.get("/v1/operations").json()["operations"] == initial_ops
+
+    assert terminal(switch("vendor"))["status"] == "succeeded"
+    world_file = root / "world.json"
+    world = json.loads(world_file.read_text())
+    world["units"]["user/fake-vendor.service"]["loaded"] = ["model-a", "model-b"]
+    world_file.write_text(json.dumps(world))
+    plan = post("/v1/plans", {"kind": "stop", "workload": "vendor"})
+    assert plan["stop_targets"] == ["vendor"] and plan["stop_models"] == ["model-a", "model-b"]
+    keys("Escape")
+    see("Enter show models")
+    for _ in range(5):
+        if "Hosts · workstation / Ollama " in screen():
+            break
+        keys("Down")
+        time.sleep(0.1)
+    see("Hosts · workstation / Ollama ")
+    keys("Enter")
+    see("workstation / Ollama · Models")
+    keys("s")
+    for width, height in [(80, 25), (132, 42), (80, 25)]:
+        tm("resize-window", "-t", "fleet", "-x", str(width), "-y", str(height))
+        see("Models going offline: model-a, model-b")
+    keys("Escape")
+    assert all(o["kind"] != "stop" for o in agent.get("/v1/operations").json()["operations"])
+    keys("s")
+    see("Models going offline: model-a, model-b")
+    keys("y")
+    stop = until(lambda: next((o for o in agent.get("/v1/operations").json()["operations"]
+                               if o["kind"] == "stop"), None), "standalone stop")
+    assert stop["workload"] == "vendor" and terminal(stop)["status"] == "succeeded"
+    assert agent.get("/v1/status").json()["workloads"][0]["served_model"] == "Old/Chat"
+    keys("Escape", "Escape")
+    print("PASS grouped service stop, all loaded models, compact/wide preview, cancel and exact admission")
+
+
     keys("w", "/", "F", "l", "a", "s", "h", "Enter")
     see("Flash/Lite")
     see("Flash/Next")
@@ -325,7 +368,7 @@ def scenario(root, stack):
             keys("Enter")
             see("Wait and switch")
             keys("y")
-            see("requests: 1")
+            see("Draining on workstation · active routed requests: 1")
             op = next(
                 o
                 for o in agent.get("/v1/operations").json()["operations"]

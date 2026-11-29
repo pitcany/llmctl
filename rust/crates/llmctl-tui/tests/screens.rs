@@ -132,7 +132,7 @@ fn hosts_screen_shows_stale_never_stopped() {
     let text = render(&base_app(), W, H);
     let mbp2: Vec<&str> = text.lines().skip_while(|l| !l.contains("mbp2")).take(3).collect();
     assert!(mbp2[0].contains("STALE"), "{text}");
-    assert!(mbp2.iter().any(|l| l.contains("llama-swap") && l.contains("running") && l.contains("[stale]")), "{text}");
+    assert!(mbp2.iter().any(|l| l.contains("llama-swap") && l.contains("running") && l.contains("last seen running")), "{text}");
 }
 
 #[test]
@@ -183,6 +183,8 @@ fn stopped_workload_shows_its_configured_model_at_80_columns() {
     flash.model = "qwen3.8-flash-next-strata".into();
     let llmctl_tui::fleet::HostObservation::Fresh(status) = &mut app.hosts[0].observation else { panic!("expected fresh workstation") };
     status.workloads.push(flash);
+    app.open_engine = Some(("workstation".into(), "unspecified".into()));
+    app.hosts_sel = status.workloads.len() - 1;
     for screen in [Screen::Hosts, Screen::Run] {
         app.screen = screen;
         let text = render(&app, 80, 24);
@@ -210,11 +212,13 @@ fn stop_from_a_serving_preset_targets_its_engine_and_respects_write_guards() {
     assert!(app.modal.is_none());
 
     app.screen = Screen::Hosts;
+    app.open_engine = Some(("workstation".into(), "unspecified".into()));
     app.read_only = true;
     assert!(app.on_key(stop, now).is_empty());
     assert!(app.message.as_deref().unwrap().contains("read-only"));
     app.read_only = false;
-    app.hosts_sel = app.workload_rows().len() - 1;
+    app.open_engine = Some(("mbp2".into(), "llama_swap".into()));
+    app.hosts_sel = 0;
     assert!(app.on_key(stop, now).is_empty());
     assert!(app.message.as_deref().unwrap().contains("STALE"));
 }
@@ -430,6 +434,7 @@ fn an_older_reply_cannot_enable_a_reopened_stop_preview() {
     app.screen = Screen::Hosts;
     let now = std::time::Instant::now();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    app.on_key(key(KeyCode::Enter), now);
     let first = app.on_key(key(KeyCode::Char('s')), now);
     let [Request::Plan { host, kind, workload, generation, .. }] = first.as_slice() else {
         panic!("expected a stop preview");

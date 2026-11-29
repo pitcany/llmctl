@@ -18,6 +18,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::{AgentApi, ApiErr, ApiResult};
+use crate::app::hosts::{canonical_kind, EngineInventory, ModelList};
 use crate::app::{HostGpu, HostResult, LaneHost, LogPage, LogTarget, Msg, PresetResolved, Request, WatchStatus};
 use crate::fleet::{fetch_one, HostTarget};
 
@@ -69,6 +70,13 @@ impl Worker {
 
     async fn run(self, req: Request) {
         match req {
+            Request::EngineModels { generation, host, kind, services } => {
+                let inventory = match self.api(&host) {
+                    Some(api) => engine_inventory(api, &kind, services, self.timeout).await,
+                    None => EngineInventory { catalog_unavailable: true, ..Default::default() },
+                };
+                self.send(Msg::EngineModels { generation, inventory });
+            }
             Request::RefreshHosts { skip } => {
                 // Concurrently, each bounded; each snapshot is posted as
                 // it lands.
@@ -547,6 +555,49 @@ async fn logs_page(
 /// workloads' budgets and running lanes, and every engine that can say
 /// what it has loaded. A workload without lane records is not a lane
 /// workload (the error is the answer, not a fault).
+/// Read only the selected host and engine. The catalog also covers stopped engines.
+async fn engine_inventory(api: Arc<dyn AgentApi>, kind: &str, services: Vec<String>, limit: Duration) -> EngineInventory {
+    let mut tasks = tokio::task::JoinSet::new();
+    for name in services {
+        let api = api.clone();
+        let lanes = kind == "llama_swap";
+        tasks.spawn(async move {
+            let mut list = if lanes {
+                let status = bounded(limit, api.lanes_status(name.clone())).await.ok()?;
+                let available: Vec<_> = status.lanes.into_iter().map(|l| l.id).collect();
+                let loaded = match available.first() {
+                    Some(first) => bounded(limit, api.lanes_running(name.clone(), first.clone())).await.ok(),
+                    None => Some(Vec::new()),
+                };
+                ModelList { available, loaded }
+            } else {
+                let report = bounded(limit, api.engine_report(name.clone())).await.ok()?;
+                if report.state != "ready" { return None; }
+                ModelList { available: report.servable, loaded: report.loaded }
+            };
+            list.available.extend(list.loaded.iter().flatten().cloned());
+            list.available.sort();
+            list.available.dedup();
+            Some((name, list))
+        });
+    }
+    let mut inventory = EngineInventory::default();
+    match bounded(limit, api.catalog_models(false)).await {
+        Ok(catalog) => {
+            inventory.catalog = catalog.models.into_iter()
+                .filter(|m| m.enabled && canonical_kind(&m.engine) == kind)
+                .map(|m| m.registry_key().1).collect();
+            inventory.catalog.sort();
+            inventory.catalog.dedup();
+        }
+        Err(_) => inventory.catalog_unavailable = true,
+    }
+    while let Some(result) = tasks.join_next().await {
+        if let Ok(Some((service, models))) = result { inventory.services.insert(service, models); }
+    }
+    inventory
+}
+
 async fn gpu_of(api: Arc<dyn AgentApi>, host: String, workloads: Vec<String>, limit: Duration) -> HostGpu {
     let vram = Some(bounded(limit, api.vram()).await.map_err(|e| e.to_string()));
     let mut lanes = Vec::new();

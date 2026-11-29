@@ -524,13 +524,58 @@ async fn create_plan(
     } else {
         None
     };
+    let stop_models = if req.kind == llmctl_core::OpKind::Stop && !stop_targets.is_empty() {
+        let inv = state.ops.inventory().await;
+        match inv.workload(&plan.target) {
+            Some(def) if inv.revision == revision => stop_models(&state, def, &obs).await,
+            _ => None,
+        }
+    } else {
+        None
+    };
     Ok(Json(PlanResponse {
+        stop_models,
         switch,
         revision,
         stop_targets,
         plan,
         notes,
     }))
+}
+
+/// Model identities affected by stopping the service, including CPU-resident
+/// models. A catalog of available weights is not a loaded-model list.
+async fn stop_models(
+    state: &AppState,
+    def: &llmctl_core::WorkloadDefinition,
+    observations: &[crate::ops::ObservationLite],
+) -> Option<Vec<String>> {
+    use crate::engine_api::{self, EngineProtocol};
+    let mut models = if def.engine == "fake" {
+        if def.engine_kind.has_engine_unload() {
+            state.ops.engine().loaded_models(def).await?
+        } else {
+            let o = observations.iter().find(|o| o.workload == def.name.as_str())?;
+            let llmctl_core::ServedModel::Verified { model } = &o.served_model else { return None };
+            vec![model.clone()]
+        }
+    } else if crate::lanes::read_store(&crate::lanes::store_path(state, def.name.as_str())).await.ok()?.is_some() {
+        crate::lanes::running_on_checked(def.port).await?
+    } else {
+        let protocol = EngineProtocol::for_kind(&def.engine_kind);
+        if matches!(def.engine_kind, llmctl_core::EngineKind::Other(_)) {
+            return None;
+        }
+        let answer = engine_api::probe_local(protocol, def.port, std::time::Duration::from_secs(3)).await;
+        match (protocol, answer.probe) {
+            (EngineProtocol::OpenAi, crate::probe_http::HttpProbe::Models(ids)) => ids,
+            (_, crate::probe_http::HttpProbe::Models(_)) => answer.loaded?,
+            _ => return None,
+        }
+    };
+    models.sort();
+    models.dedup();
+    Some(models)
 }
 
 /// Read-only: no admission lock, so logs stay readable while an operation

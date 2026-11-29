@@ -46,6 +46,7 @@ fn all_host_arrival_orders_preserve_the_first_target_and_removal_disarms_it() {
         assert!(press(&mut app, KeyCode::Char('s')).is_empty());
         assert!(app.modal.is_none());
         press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
         assert!(
             matches!(press(&mut app,KeyCode::Char('s')).as_slice(),[Request::Plan{host,kind:OpKind::Stop,..}] if host!=order[0])
         );
@@ -120,4 +121,97 @@ fn adding_a_launch_configuration_preserves_selection_and_unlinked_variants_have_
     );
     assert!(app.variants().contains(&model));
     assert!(app.variant_hosts(&model).is_empty());
+}
+
+#[test]
+fn hosts_engine_drilldown_preserves_service_identity_and_escape_returns_to_the_group() {
+    let mut app = App::new(vec!["workstation".into()], false);
+    let mut status = workstation_status();
+    let mut flash = workload("flash", "Running", "Ready", "running", Some("qwen3.8-flash-next-strata"));
+    flash.engine_kind = Some("strata".into());
+    let mut ds = workload("dsv41", "Stopped", "NotReady", "stopped", None);
+    ds.model = "deepseek-v4.1-flash".into();
+    ds.engine_kind = flash.engine_kind.clone();
+    status.workloads = vec![flash, ds];
+    app.on_msg(Msg::Hosts(vec![snapshot("workstation", status.clone(), true)]), Instant::now());
+    let overview = render(&app, 80, 25);
+    assert!(overview.contains("Strata") && overview.contains("2 services · 1 running"));
+    assert!(press(&mut app, KeyCode::Char('s')).is_empty());
+    assert!(app.modal.is_none());
+    assert!(matches!(press(&mut app, KeyCode::Enter).as_slice(), [Request::EngineModels { .. }]));
+    for (w, h) in [(80, 25), (132, 42)] {
+        let frame = render(&app, w, h);
+        for label in ["Verified model  qwen3.8-flash-next-strata", "deepseek-v4.1-flash", "Stopped · NotReady · service dsv41"] {
+            assert!(frame.contains(label), "{frame}");
+        }
+    }
+    status.workloads.reverse();
+    app.on_msg(Msg::Hosts(vec![snapshot("workstation", status, true)]), Instant::now());
+    assert!(matches!(press(&mut app, KeyCode::Char('s')).as_slice(),
+        [Request::Plan { host, workload, kind: OpKind::Stop, .. }] if host == "workstation" && workload == "flash"));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.open_engine.is_none());
+    assert!(render(&app, 80, 25).contains("Hosts · workstation / Strata"));
+}
+
+#[test]
+fn slash_starts_a_new_search_and_empty_catalog_has_no_record_action() {
+    let mut app = App::new(vec!["workstation".into()], true);
+    reply(&mut app, "workstation", &[("flash", "Qwen/Flash"), ("dsv41", "DeepSeek/Flash")]);
+    press(&mut app, KeyCode::Char('w'));
+    for query in ["flash", "dsv41"] {
+        press(&mut app, KeyCode::Char('/'));
+        for c in query.chars() { press(&mut app, KeyCode::Char(c)); }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.query, query);
+    }
+    assert_eq!(app.variants(), ["DeepSeek/Flash"]);
+    press(&mut app, KeyCode::Char('m'));
+    app.catalog = vec![llmctl_tui::app::HostResult {
+        host: "workstation".into(), result: Ok(llmctl_client::catalog::CatalogListResponse {
+            host: "workstation".into(), host_names: vec![], revision: 1, models: vec![], disabled_hidden: 0,
+            unmapped: 0, profiles: 0,
+        }),
+    }];
+    app.catalog_query = "no match".into();
+    assert!(app.catalog_rows().is_empty());
+    let frame = render(&app, 80, 25);
+    assert!(frame.contains("No matching catalog entries") && !frame.contains("Enter related workload"));
+    assert!(press(&mut app, KeyCode::Enter).is_empty());
+    assert!(app.message.is_none());
+    app.message = Some("old catalog feedback".into());
+    press(&mut app, KeyCode::Char('g'));
+    assert!(!render(&app, 80, 25).contains("old catalog feedback"));
+}
+
+#[test]
+fn engine_inventory_is_scoped_and_catalog_only_models_cannot_stop_a_service() {
+    use llmctl_tui::app::hosts::{EngineInventory, ModelList};
+    let mut app = App::new(vec!["workstation".into()], false);
+    let mut status = workstation_status();
+    let mut server = workload("ollama", "Running", "Ready", "running", Some("ollama"));
+    server.engine_kind = Some("ollama".into());
+    status.workloads = vec![server];
+    app.on_msg(Msg::Hosts(vec![snapshot("workstation", status, true)]), Instant::now());
+    let open = press(&mut app, KeyCode::Enter);
+    let [Request::EngineModels { generation, services, .. }] = open.as_slice() else { panic!("expected inventory") };
+    assert_eq!(services, &["ollama"]);
+    let inventory = EngineInventory {
+        services: [("ollama".into(), ModelList { available: vec!["a".into(), "b".into()], loaded: None })].into(),
+        catalog: vec!["a".into(), "c".into()],
+        catalog_unavailable: false,
+    };
+    app.on_msg(Msg::EngineModels { generation: *generation, inventory }, Instant::now());
+    assert_eq!(app.host_rows().len(), 3);
+    assert!(render(&app, 80, 25).contains("Available · load state unknown"));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    assert!(press(&mut app, KeyCode::Char('s')).is_empty());
+    assert!(app.modal.is_none());
+    assert!(render(&app, 80, 25).contains("Model  c"));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Enter);
+    app.on_msg(Msg::EngineModels { generation: *generation, inventory: EngineInventory::default() }, Instant::now());
+    assert!(app.engine_inventory.is_none());
 }

@@ -391,6 +391,10 @@ pub struct AuditResponse {
 /// at admission.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanResponse {
+    /// Currently loaded model IDs for a standalone Stop. None means unverified
+    /// (also used by older agents). An empty list is a verified observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_models: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switch: Option<SwitchPreview>,
     pub revision: u64,

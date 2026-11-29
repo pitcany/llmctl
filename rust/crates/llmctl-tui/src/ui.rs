@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
+use crate::app::hosts::{HostRow, engine_label, model_server};
 use crate::app::{op_active, short, App, CatalogRow, Modal, PreviewPlan, Progress, RunRow, Screen, WatchStatus};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -108,24 +109,32 @@ fn action_hints(app: &App) -> &'static str {
         Screen::Run if matches!(app.browse, Browse::Hosts(_)) => {
             "↑↓ host · Enter preview · l workload logs · Esc variants · / search"
         }
+        Screen::Catalog if app.catalog_rows().is_empty() && !app.catalog_query.is_empty() =>
+            "/ new search or clear filter · s scan · r refresh",
+        Screen::Catalog if app.catalog_rows().get(app.catalog_sel).is_none() => "/ search · s scan · r refresh",
+        Screen::Catalog if app.read_only && matches!(app.catalog_rows().get(app.catalog_sel), Some(CatalogRow::Found { .. })) =>
+            "/ search · s scan · ↑↓ select",
         Screen::Catalog if app.read_only => "/ search · Enter related workload · s scan · ↑↓ select",
         Screen::Ops if app.read_only => "↑↓ select · r refresh · ? help",
-        Screen::Hosts if app.workload_rows().get(app.hosts_sel).is_none_or(|w| w.stale) => {
-            "↑↓ select · r refresh · ? help"
-        }
-        Screen::Hosts if app.read_only => "↑↓ select · enter logs · r refresh · ? help · q quit",
-        Screen::Hosts => "s stop engine · enter logs · ↑↓ select · r refresh · ? help · q quit",
+        Screen::Hosts => match app.host_rows().get(app.hosts_sel) {
+            Some(HostRow::Engine { .. }) => "Enter show models · ↑↓ select engine · r refresh · ? help",
+            Some(HostRow::Model { owner: None, .. }) => "↑↓ select model · Esc engines · r refresh",
+            Some(HostRow::Model { owner: Some(row), .. } | HostRow::Service(row)) if row.stale => "↑↓ select · Esc back · r refresh · ? help",
+            Some(HostRow::Service(_) | HostRow::Model { .. }) if app.read_only => "Enter logs · ↑↓ select · Esc back · r refresh · ? help",
+            Some(HostRow::Service(_) | HostRow::Model { .. }) => "s stop service · Enter logs · ↑↓ select · Esc back · ? help",
+            None => "↑↓ select · Esc back · r refresh · ? help",
+        },
         Screen::Run if app.read_only => "↑↓ select · l logs · b models · p launch configurations",
         Screen::Run => match app.run_rows().get(app.run_sel) {
             Some(RunRow::Workload(w)) if w.stale => "↑↓ select · b models · r refresh",
             Some(RunRow::Preset { stale: true, .. }) | None => "↑↓ select · b models · r refresh",
             Some(RunRow::Preset { preset, .. }) if preset.link.as_ref().is_some_and(|l| l.active) => {
-                "s stop serving engine · enter run preset · ↑↓ select · q quit"
+                "s stop service · enter run preset · ↑↓ select · q quit"
             }
             Some(RunRow::Preset { .. }) => {
-                "enter run preset · select its workload to stop the engine · ↑↓ select · q quit"
+                "enter run preset · select its workload to stop the service · ↑↓ select · q quit"
             }
-            _ => "s stop engine · enter run · T restart · ↑↓ select · q quit",
+            _ => "s stop service · enter run · T restart · ↑↓ select · q quit",
         },
         Screen::Ops => match app.ops.get(app.ops_sel) {
             Some((h, o)) if !app.host_stale(h) && !o.status.is_terminal() => {
@@ -234,43 +243,97 @@ fn host_header(app: &App, h: &crate::fleet::HostSnapshot) -> Line<'static> {
     }
 }
 
-/// Items for a host list, and which item each selectable row is.
-fn host_items(app: &App, with_children: bool) -> (Vec<ListItem<'static>>, Vec<usize>) {
+fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
+    let rows = app.host_rows();
+    let selected = rows.get(app.hosts_sel);
+    let title = match (&app.open_engine, selected) {
+        (Some((host, kind)), _) => format!(" Hosts · {host} / {} · Models ", engine_label(kind)),
+
+        (_, Some(HostRow::Engine { host, kind, .. })) => format!(" Hosts · {host} / {} ", engine_label(kind)),
+        _ => " Hosts ".into(),
+    };
     let mut items = Vec::new();
-    let mut selectable = Vec::new();
+    let mut highlight = None;
     if app.hosts.is_empty() {
-        items.push(ListItem::new(Line::styled("asking the agents…", DIM)));
+        items.push(ListItem::new("asking the agents…"));
     }
-    for h in &app.hosts {
-        items.push(ListItem::new(host_header(app, h)));
-        if let crate::fleet::HostObservation::Offline { error: err, .. } = &h.observation {
-            items.push(ListItem::new(Line::styled(format!("  ({err})"), STALE)));
+    for host in &app.hosts {
+        if app.open_engine.as_ref().is_some_and(|(h, _)| h != &host.name) { continue; }
+        items.push(ListItem::new(host_header(app, host)));
+        if let crate::fleet::HostObservation::Offline { error, .. } = &host.observation {
+            items.push(ListItem::new(Line::styled(format!("  ({error})"), STALE)));
         }
-        if let Some(s) = h.shown() {
-            for w in &s.workloads {
-                selectable.push(items.len());
-                items.push(workload_item(app, w, h.is_stale(), "  "));
-                if with_children {
-                    for m in app.loaded_under(&h.name, &w.name) {
-                        items.push(ListItem::new(Line::styled(format!("      └ loaded {m}"), DIM)));
-                    }
+        for (n, row) in rows.iter().enumerate().filter(|(_, r)| r.host() == host.name) {
+            if n == app.hosts_sel { highlight = Some(items.len()); }
+            match row {
+                HostRow::Engine { kind, services, running, .. } => {
+                    let state = if host.is_stale() { "last seen running" } else { "running" };
+                    let noun = if *services == 1 { "service" } else { "services" };
+                    items.push(ListItem::new(format!("  ▸ {}   {services} {noun} · {running} {state}", engine_label(kind))));
+                }
+                HostRow::Model { id, state, owner, .. } => {
+                    let suffix = owner.as_ref().map(|r| format!(" · service {}", r.workload.name)).unwrap_or_default();
+                    items.push(ListItem::new(vec![
+                        Line::raw(format!("  {id}")), Line::styled(format!("    {state}{suffix}"), DIM)
+                    ]));
+                }
+                HostRow::Service(w) => {
+                    let kind = app.open_engine.as_ref().map(|(_, k)| k.as_str()).unwrap_or("");
+                    let model = if model_server(kind) {
+                        let reason = if w.stale { "Host offline" }
+                            else if w.workload.process.eq_ignore_ascii_case("stopped") { "Service stopped" }
+                            else if app.engine_inventory.is_none() { "Checking available models…" }
+                            else if app.engine_inventory.as_ref().is_some_and(|inv| inv.services.contains_key(&w.workload.name)) { "No models reported" }
+                            else { "Model inventory unavailable" };
+                        format!("{reason} · service {}", w.workload.name)
+                    } else {
+                        w.workload.served_model.as_deref().unwrap_or(&w.workload.model).to_string()
+                    };
+                    let freshness = if w.stale { "STALE · " } else { "" };
+                    items.push(ListItem::new(vec![
+                        Line::raw(format!("  {model}")),
+                        Line::styled(format!("    {freshness}{} · {} · service {}", w.workload.process, w.workload.readiness, w.workload.name), DIM),
+                    ]));
                 }
             }
         }
     }
-    (items, selectable)
-}
-
-fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
-    let (items, selectable) = host_items(app, true);
-    let mut state = ListState::default().with_selected(selectable.get(app.hosts_sel).copied());
-    let title = app
-        .workload_rows()
-        .get(app.hosts_sel)
-        .map(|r| format!(" Hosts · {} / {} ", r.host, r.workload.name))
-        .unwrap_or_else(|| " Hosts ".into());
-    let list = List::new(items).block(boxed(title)).highlight_style(SEL);
-    f.render_stateful_widget(list, area, &mut state);
+    if app.engine_inventory.as_ref().is_some_and(|i| i.catalog_unavailable) {
+        items.push(ListItem::new(Line::styled("  Host catalog unavailable", STALE)));
+    }
+    let mut list_area = area;
+    if let Some(HostRow::Model { host, id, state, owner }) = selected {
+        let service = owner.as_ref().map(|w| format!(" / {}", w.workload.name)).unwrap_or_default();
+        let detail = Paragraph::new(format!("{host}{service} · {state}\nModel  {id}")).wrap(Wrap { trim: false });
+        let height = detail.line_count(area.width).min(usize::from(area.height / 2)) as u16;
+        let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).split(area);
+        list_area = parts[0];
+        f.render_widget(detail, parts[1]);
+    } else if let Some(HostRow::Service(row)) = selected {
+        let w = row.workload;
+        let observed = w.served_model.as_deref();
+        if app.open_engine.is_some() || area.width < 112 || observed.is_some_and(|m| m.chars().count() > 28) {
+            let (model, label) = match observed {
+                Some(m) if row.stale => (m, "Last observed"),
+                Some(m) if w.served_model_verified => (m, "Verified"),
+                Some(m) => (m, "Unverified"),
+                None => (w.model.as_str(), "Configured"),
+            };
+            let mut identity = format!("{} / {} · {} · {}\n{label} model  {model}", row.host, w.name, w.process, w.readiness);
+            if app.open_engine.as_ref().is_some_and(|(_, kind)| model_server(kind)) {
+                identity = format!("{} / {} · {} · {}", row.host, w.name, w.process, w.readiness);
+            } else if observed.is_some() && w.model != model && !w.model.is_empty() && w.model != "-" {
+                identity.push_str(&format!("\nConfigured model  {}", w.model));
+            }
+            let detail = Paragraph::new(identity).wrap(Wrap { trim: false });
+            let height = detail.line_count(area.width).min(usize::from(area.height / 2)) as u16;
+            let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).split(area);
+            list_area = parts[0];
+            f.render_widget(detail, parts[1]);
+        }
+    }
+    let mut state = ListState::default().with_selected(highlight);
+    f.render_stateful_widget(List::new(items).block(boxed(title)).highlight_style(SEL), list_area, &mut state);
 }
 
 // ---- Run ----------------------------------------------------------------
@@ -973,6 +1036,7 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
             ),
         ],
         None if app.catalog.is_empty() => vec![Line::styled("asking the agents…", DIM)],
+        None if rows.is_empty() && !app.catalog_query.is_empty() => vec![Line::raw("No matching catalog entries. Press / to search again or clear the filter.")],
         None => vec![Line::styled("nothing selected", DIM)],
     };
     f.render_widget(
@@ -1070,8 +1134,8 @@ pub fn plan_lines(p: &PlanResponse, host: &str) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::styled(format!("plan: {} {} on {host} @ inventory revision {}", plan.kind, plan.target, plan.revision), BOLD),
         Line::raw(format!(
-            "expected model: {}  gpus: {}",
-            plan.expected_model,
+            "{} model: {}  gpus: {}",
+            if plan.kind == llmctl_core::OpKind::Stop { "configured" } else { "expected" }, plan.expected_model,
             plan.affected_gpus.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(",")
         )),
     ];
@@ -1145,6 +1209,20 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                     }
                 }
                 PreviewPlan::Ready(p) => {
+                    if *kind == llmctl_core::OpKind::Stop {
+                        l.push(Line::styled(format!("Stop service {workload} on {host}"), BOLD));
+                        let impact = if p.stop_targets.is_empty() {
+                            "No running service in this plan".to_owned()
+                        } else {
+                            match p.stop_models.as_deref() {
+                                None => "Affected model list unverified".to_owned(),
+                                Some([]) => "No loaded models reported".to_owned(),
+                                Some(models) => models.join(", "),
+                            }
+                        };
+                        l.push(Line::raw(format!("Models going offline: {impact}")));
+                        l.push(Line::styled("y stop service · Esc cancel · PgUp/PgDn details", BOLD));
+                    }
                     if let Some(impact) = &p.switch {
                         let outgoing = impact
                             .outgoing
@@ -1217,7 +1295,7 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                     }
                     l.extend(plan_lines(p, host));
                     l.push(Line::raw(""));
-                    if p.switch.is_none() {
+                    if p.switch.is_none() && *kind != llmctl_core::OpKind::Stop {
                         l.push(if *kind == llmctl_core::OpKind::Run {
                             Line::styled("Agent upgrade needed for model switching · Esc close", STALE)
                         } else {
@@ -1264,7 +1342,15 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
     .max(5);
     let rect = centered(area, 96, h);
     f.render_widget(Clear, rect);
-    f.render_widget(Paragraph::new(lines).block(boxed(title)).wrap(Wrap { trim: false }), rect);
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let max_scroll = paragraph.line_count(rect.width.saturating_sub(2)).saturating_sub(rect.height.saturating_sub(2) as usize);
+    let scroll = if matches!(m, Modal::Preview { .. }) {
+        app.preview_max.set(max_scroll.min(u16::MAX as usize) as u16);
+        app.preview_scroll.min(app.preview_max.get())
+    } else {
+        0
+    };
+    f.render_widget(paragraph.block(boxed(title)).scroll((scroll, 0)), rect);
 }
 
 // ---- helpers ------------------------------------------------------------

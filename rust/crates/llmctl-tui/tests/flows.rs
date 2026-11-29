@@ -67,6 +67,7 @@ async fn hosts_stop_previews_the_selected_engine_and_waits_for_confirmation() {
     let fake = ws();
     let mut r = runner(vec![target(fake.clone(), true)], false, T);
     settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
+    r.step(code(KeyCode::Enter)).unwrap();
     r.step(code(KeyCode::Down)).unwrap();
     for stop in ['s', 'S'] {
         r.step(key(stop)).unwrap();
@@ -256,7 +257,7 @@ async fn a_sleeping_host_shows_stale_from_the_cache_within_the_timeout() {
     assert!(m5.shown().is_some(), "cached observations must be shown");
     let text = screen_text(&r);
     assert!(text.contains("STALE"), "{text}");
-    assert!(text.contains("[stale]"), "{text}");
+    assert!(text.contains("last seen running"), "{text}");
     assert!(!text.lines().any(|l| l.contains("llama-swap") && l.contains("stopped")), "a sleeping host is never 'stopped'");
 
     // Other screens skip it rather than wait on it.
@@ -287,7 +288,8 @@ async fn logs_follow_pages_by_cursor_and_lane_logs_come_from_the_lane() {
     fake.logs.lock().unwrap().extend([entry(1, "first"), entry(2, "second")]);
     let mut r = runner(vec![target(fake.clone(), true)], false, T);
     settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
-    // Enter on Hosts opens the selected workload's log.
+    // Enter opens the engine, then the selected workload log.
+    r.step(code(KeyCode::Enter)).unwrap();
     r.step(code(KeyCode::Enter)).unwrap();
     assert_eq!(r.app.screen, Screen::Logs);
     settle(&mut r, T, "first page", |r| r.app.logs.lines.iter().any(|l| l.contains("second"))).await;
@@ -319,13 +321,15 @@ async fn gpu_screen_gathers_lanes_and_engine_models_and_hosts_show_them_as_rows(
         running: vec!["qwen3-30b".into()],
     });
     let mac = Arc::new(mac);
-    let fake = ws();
+    let mut status = workstation_status();
+    status.workloads[1].engine_kind = Some("llama_cpp_router".into());
+    let fake = Arc::new(Fake::new("workstation", status));
     fake.engines.lock().unwrap().push(llmctl_client::wire::EngineReport {
         workload: "llama-router".into(),
         engine_kind: "llama_cpp".into(),
         protocol: "openai".into(),
         state: "ready".into(),
-        servable: vec!["gpt-oss-120b".into()],
+        servable: vec!["gpt-oss-120b".into(), "another-model".into()],
         loaded: Some(vec!["gpt-oss-120b".into()]),
         supports_unload: true,
         supports_load: false,
@@ -341,9 +345,24 @@ async fn gpu_screen_gathers_lanes_and_engine_models_and_hosts_show_them_as_rows(
     assert!(mac.calls().iter().any(|c| c == "lanes-running llama-swap qwen3-30b"));
     assert!(mac.ops.lock().unwrap().is_empty());
     r.step(key('d')).unwrap();
-    let text = screen_text(&r);
-    assert!(text.contains("└ loaded gpt-oss-120b"), "{text}");
-    assert!(text.contains("└ loaded qwen3-30b"), "{text}");
+    assert!(!screen_text(&r).contains("gpt-oss-120b"), "overview contains only engines");
+    for (host, engine, available, loaded) in [
+        ("workstation", "llama_cpp_router", "another-model", "gpt-oss-120b"),
+        ("m5", "llama_swap", "gemma-27b", "qwen3-30b"),
+    ] {
+        r.app.hosts_sel = r.app.host_rows().iter().position(|row| matches!(row,
+            llmctl_tui::app::hosts::HostRow::Engine { host: h, kind, .. } if *h == host && *kind == engine)).unwrap();
+        r.step(code(KeyCode::Enter)).unwrap();
+        settle(&mut r, T, "available and loaded models", |r| {
+            let rows = r.app.host_rows();
+            let has = |id: &str, state: &str| rows.iter().any(|row| matches!(row,
+                llmctl_tui::app::hosts::HostRow::Model { id: m, state: s, .. } if *m == id && *s == state));
+            has(available, "Available · not loaded") && has(loaded, "Loaded")
+        }).await;
+        let frame = screen_text(&r);
+        assert!(frame.contains(available) && frame.contains(loaded), "{frame}");
+        r.step(code(KeyCode::Esc)).unwrap();
+    }
 
     // The logs picker lists the lanes; a lane's log comes from the lane.
     r.step(key('l')).unwrap();

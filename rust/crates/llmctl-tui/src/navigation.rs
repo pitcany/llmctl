@@ -27,7 +27,13 @@ impl App {
             KeyCode::Char('/') if matches!(self.screen, Screen::Run | Screen::Catalog) => {
                 if self.screen == Screen::Run {
                     self.show_variants();
+                    self.query.clear();
+                    self.model_sel = 0;
+                } else {
+                    self.catalog_query.clear();
+                    self.catalog_sel = 0;
                 }
+                self.message = None;
                 self.editing = true;
                 Some(Vec::new())
             }
@@ -35,9 +41,11 @@ impl App {
                 let i = Screen::ALL.iter().position(|s| *s == self.screen)?;
                 let len = Screen::ALL.len();
                 let reverse = matches!(key, KeyCode::BackTab | KeyCode::Left);
+                self.message = None;
                 self.screen = Screen::ALL[(i + if reverse { len - 1 } else { 1 }) % len];
                 Some(self.on_enter(now))
             }
+            KeyCode::Esc if self.screen == Screen::Hosts => Some(self.host_key(key, now)),
             KeyCode::Enter if self.screen == Screen::Catalog => Some(self.catalog_target(now)),
             _ if self.screen == Screen::Run => self.run_navigation(key, now),
             _ => None,
@@ -150,7 +158,11 @@ impl App {
     }
 
     fn catalog_target(&mut self, now: Instant) -> Vec<Request> {
-        let selected = self.catalog_rows().get(self.catalog_sel).and_then(|row| {
+        let rows = self.catalog_rows();
+        if rows.get(self.catalog_sel).is_none() {
+            return Vec::new();
+        }
+        let selected = rows.get(self.catalog_sel).and_then(|row| {
             let CatalogRow::Model { host, model, .. } = row else {
                 return None;
             };
@@ -180,6 +192,7 @@ impl App {
             .iter()
             .position(|t| t.host == host && t.preset == preset && t.name == name)
             .unwrap_or(usize::MAX);
+        self.message = None;
         self.screen = Screen::Run;
         self.on_enter(now)
     }

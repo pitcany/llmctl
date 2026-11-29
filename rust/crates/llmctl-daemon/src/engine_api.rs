@@ -149,7 +149,7 @@ async fn probe_ollama(port: u16, timeout: Duration) -> EngineAnswer {
     let loaded = get_json(port, "/api/ps", timeout)
         .await
         .ok()
-        .map(|ps| ollama_names(&ps));
+        .and_then(|ps| checked_ollama_names(&ps));
     EngineAnswer {
         probe: HttpProbe::Models(ids),
         loaded,
@@ -158,16 +158,13 @@ async fn probe_ollama(port: u16, timeout: Duration) -> EngineAnswer {
 
 /// `name`s from Ollama's `{"models":[{"name":...}]}` (`/api/tags`, `/api/ps`).
 pub fn ollama_names(v: &Value) -> Vec<String> {
-    v.get("models")
-        .and_then(Value::as_array)
-        .map(|ms| {
-            ms.iter()
-                .filter_map(|m| m.get("name").or_else(|| m.get("model")))
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    checked_ollama_names(v).unwrap_or_default()
+}
+
+fn checked_ollama_names(v: &Value) -> Option<Vec<String>> {
+    v.get("models")?.as_array()?.iter()
+        .map(|m| m.get("name").or_else(|| m.get("model"))?.as_str().map(str::to_owned))
+        .collect()
 }
 
 async fn probe_lmstudio(port: u16, timeout: Duration) -> EngineAnswer {

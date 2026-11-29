@@ -570,11 +570,7 @@ pub(crate) async fn running_on_checked(port: u16) -> Option<Vec<String>> {
         Ok((200, body)) => serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
             .and_then(|v| v.get("running").and_then(|r| r.as_array()).cloned())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|m| m.get("model").and_then(|x| x.as_str()).map(str::to_owned))
-                    .collect()
-            }),
+            .and_then(|a| a.iter().map(|m| m.get("model")?.as_str().map(str::to_owned)).collect()),
         _ => None,
     }
 }

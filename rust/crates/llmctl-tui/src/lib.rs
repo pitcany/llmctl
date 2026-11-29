@@ -51,6 +51,7 @@ pub struct Runner<B: Backend> {
 
 fn kind_of_req(r: &Request) -> &'static str {
     match r {
+        Request::EngineModels { .. } => "engine models",
         Request::RefreshHosts { .. } => "hosts",
         Request::RefreshOps { .. } => "ops",
         Request::RefreshAudit { .. } => "audit",
@@ -74,6 +75,7 @@ fn kind_of_req(r: &Request) -> &'static str {
 fn kind_of_msg(m: &Msg) -> &'static str {
     match m {
         Msg::Hosts(_) => "host",
+        Msg::EngineModels { .. } => "engine models",
         Msg::HostsDone => "hosts",
         Msg::Ops(_) => "ops",
         Msg::Audit(_) => "audit",
