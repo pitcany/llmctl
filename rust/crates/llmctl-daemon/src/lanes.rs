@@ -62,6 +62,11 @@ pub struct LaneStore {
     /// release). `llamacpp install` stages a version into its own dir.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub engine_recipes: std::collections::BTreeMap<String, llmctl_core::ReleaseArchiveRecipe>,
+    /// Previous macro value before the last macro change, keyed by macro name
+    /// (the rollback target). `llamacpp install` refuses to restage either the
+    /// live macro path or this rollback target.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub previous_macros: std::collections::BTreeMap<String, String>,
 }
 
 impl LaneStore {
@@ -258,8 +263,8 @@ pub async fn import(state: &AppState, req: LaneImportRequest) -> Result<LaneImpo
     // A re-import follows a hand edit of the file. It changes what the
     // records say, not what the owner accepted: pins stay (for lanes that
     // still exist), so a moved engine path shows as drift, not as a pin.
-    let (mut versions, budget_gib, mut peaks_gib, engine_recipes) = existing
-        .map(|s| (s.versions, s.budget_gib, s.peaks_gib, s.engine_recipes))
+    let (mut versions, budget_gib, mut peaks_gib, engine_recipes, previous_macros) = existing
+        .map(|s| (s.versions, s.budget_gib, s.peaks_gib, s.engine_recipes, s.previous_macros))
         .unwrap_or_default();
     versions.retain(|id, _| cfg.lane(id).is_some());
     peaks_gib.retain(|id, _| cfg.lane(id).is_some());
@@ -277,6 +282,7 @@ pub async fn import(state: &AppState, req: LaneImportRequest) -> Result<LaneImpo
             budget_gib,
             peaks_gib,
             engine_recipes,
+            previous_macros,
         },
     )
     .await
@@ -1158,6 +1164,11 @@ pub async fn write_and_confirm(
         let mut store = read_store(sp).await.ok().flatten();
         if let Some(s) = store.as_mut() {
             let previous = std::mem::replace(&mut s.records, records);
+            for (k, old_val) in &previous.macros {
+                if s.records.macro_value(k) != Some(old_val.as_str()) {
+                    s.previous_macros.insert(k.clone(), old_val.clone());
+                }
+            }
             crate::lane_version::follow_write(s, &previous).await;
             let kept: Vec<String> = s.records.lanes.iter().map(|l| l.id.clone()).collect();
             s.peaks_gib.retain(|id, _| kept.contains(id));

@@ -14,6 +14,10 @@ use tokio::sync::oneshot;
 use llmctl_client::wire::{OpStatus, PhaseStatus};
 use llmctl_core::{IdempotencyKey, OpKind, OperationId, Plan, WorkloadName};
 
+/// Retention window for terminal, acknowledged operations. Active and
+/// unacknowledged rows are never pruned.
+const OP_RETENTION_DAYS: i64 = 90;
+
 /// Queue depth for database work. A full queue is a `Busy` error, surfaced
 /// honestly — never an unbounded pile-up inside the daemon.
 const QUEUE_DEPTH: usize = 64;
@@ -126,6 +130,10 @@ enum DbMsg {
     /// Mark a nonterminal operation as `cancel_requested` without touching its
     /// phases/result/recovery columns (avoids clobbering concurrent executor writes).
     RequestCancel(String, oneshot::Sender<Result<(), DbError>>),
+    /// All rows that can block admission or need startup reconciliation:
+    /// nonterminal rows, plus unacknowledged `needs_attention`/`interrupted` rows.
+    /// Avoids scanning/deserializing bounded recent-op windows that can miss old stuck ops.
+    ListBlockingOps(oneshot::Sender<Result<Vec<OpRow>, DbError>>),
 }
 
 /// One foreign-write finding (M5a, decision 1): a managed workload's
@@ -257,6 +265,12 @@ impl Db {
     pub async fn list_ops(&self, limit: usize) -> Result<Vec<OpRow>, DbError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::ListOps(limit, tx))?;
+        rx.await.map_err(|_| DbError::Closed)?
+    }
+
+    pub async fn list_blocking_ops(&self) -> Result<Vec<OpRow>, DbError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ListBlockingOps(tx))?;
         rx.await.map_err(|_| DbError::Closed)?
     }
 
@@ -546,6 +560,19 @@ fn handle(conn: &mut Connection, msg: DbMsg) -> Result<(), Box<dyn std::error::E
         }
         DbMsg::InsertOp(boxed, tx) => {
             let row = *boxed;
+            let cutoff = (Utc::now() - chrono::Duration::days(OP_RETENTION_DAYS)).to_rfc3339();
+            // Prune aged terminal+acknowledged operations (and stale recovery rows
+            // only if unreferenced — recoveries stay bounded by workload retention
+            // separately) so the table cannot grow without bound.
+            let _ = conn.execute(
+                "DELETE FROM operations
+                 WHERE updated_at < ?1
+                   AND (
+                     status IN ('\"succeeded\"', '\"failed\"', '\"canceled\"')
+                     OR (status IN ('\"needs_attention\"', '\"interrupted\"') AND acknowledged = 1)
+                   )",
+                params![cutoff],
+            );
             let out = conn
                 .execute(
                     "INSERT INTO operations(
@@ -614,6 +641,23 @@ fn handle(conn: &mut Connection, msg: DbMsg) -> Result<(), Box<dyn std::error::E
             )?;
             let out = stmt
                 .query_map(params![limit as i64], op_row_from)
+                .map_err(DbError::from)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(DbError::from);
+            let _ = tx.send(out);
+        }
+        DbMsg::ListBlockingOps(tx) => {
+            let mut stmt = conn.prepare(
+                "SELECT id, idempotency_key, kind, workload, status,
+                        plan, phases, result, recovery, acknowledged,
+                        created_at, updated_at, request_fingerprint
+                 FROM operations
+                 WHERE status IN ('\"admitted\"', '\"executing\"', '\"cancel_requested\"')
+                    OR (status IN ('\"needs_attention\"', '\"interrupted\"') AND acknowledged = 0)
+                 ORDER BY created_at DESC",
+            )?;
+            let out = stmt
+                .query_map([], op_row_from)
                 .map_err(DbError::from)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(DbError::from);
@@ -1132,5 +1176,57 @@ mod migration_tests {
             db.get_op(id.as_str()).await.unwrap().unwrap().status,
             OpStatus::CancelRequested
         );
+    }
+
+    #[tokio::test]
+    async fn list_blocking_ops_finds_old_unacked_and_prunes_aged_terminal_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("journal.sqlite")).unwrap();
+        let old = Utc::now() - chrono::Duration::days(OP_RETENTION_DAYS + 10);
+        let name = WorkloadName::new("coder").unwrap();
+        let make = |key: &str, status: OpStatus, ack: bool, ts: DateTime<Utc>| {
+            let id = OperationId::generate();
+            OpRow {
+                id: id.clone(),
+                idempotency_key: IdempotencyKey::new(key).unwrap(),
+                request_fingerprint: None,
+                kind: OpKind::Run,
+                workload: name.clone(),
+                status,
+                plan: Plan {
+                    id,
+                    kind: OpKind::Run,
+                    target: name.clone(),
+                    revision: 1,
+                    expected_model: "fake/coder".into(),
+                    affected_gpus: vec![],
+                    steps: vec![],
+                    rollback: vec![],
+                },
+                phases: vec![],
+                result: None,
+                recovery: None,
+                acknowledged: ack,
+                created_at: ts,
+                updated_at: ts,
+            }
+        };
+        let aged_done = make("aged-done", OpStatus::Succeeded, true, old);
+        let aged_unacked = make("aged-unacked", OpStatus::NeedsAttention, false, old);
+        let active = make("active-now", OpStatus::Executing, false, Utc::now());
+        let aged_done_id = aged_done.id.clone();
+        let aged_unacked_id = aged_unacked.id.clone();
+        let active_id = active.id.clone();
+        db.insert_op(aged_done).await.unwrap();
+        db.insert_op(aged_unacked).await.unwrap();
+        // Third insert triggers retention prune of aged terminal rows only.
+        db.insert_op(active).await.unwrap();
+
+        assert!(db.get_op(aged_done_id.as_str()).await.unwrap().is_none(), "aged succeeded op pruned");
+        assert!(db.get_op(aged_unacked_id.as_str()).await.unwrap().is_some(), "unacked op kept");
+        let blocking: Vec<_> = db.list_blocking_ops().await.unwrap().into_iter().map(|r| r.id).collect();
+        assert!(blocking.contains(&aged_unacked_id));
+        assert!(blocking.contains(&active_id));
+        assert_eq!(blocking.len(), 2);
     }
 }

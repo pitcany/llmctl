@@ -451,10 +451,15 @@ enum HostCmd {
         source: Option<PathBuf>,
     },
     /// Remove the agent (LaunchAgent, binary; data dir kept unless --purge).
+    /// Fails if the remote host cannot be reached over SSH unless --offline is passed.
     Remove {
         name: String,
         #[arg(long)]
         purge: bool,
+        /// Remove the local enrollment record even when the remote host is unreachable
+        /// (remote LaunchAgent and binary will stay installed until removed there).
+        #[arg(long)]
+        offline: bool,
     },
     /// Show enrolled hosts with agent version, protocol and last-seen.
     List,
@@ -1125,8 +1130,12 @@ async fn cmd_host(cli: &Cli, cmd: HostCmd) -> Result<u8, CliError> {
                 .map_err(CliError::Daemon)?;
             Ok(0)
         }
-        HostCmd::Remove { name, purge } => {
-            enroll::host_remove(&name, purge).map_err(CliError::Daemon)?;
+        HostCmd::Remove {
+            name,
+            purge,
+            offline,
+        } => {
+            enroll::host_remove(&name, purge, offline).map_err(CliError::Daemon)?;
             Ok(0)
         }
         HostCmd::List => {

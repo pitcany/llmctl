@@ -281,7 +281,7 @@ impl OpManager {
     /// Downloads (`Acquire`) are their own class: a download that runs for
     /// an hour must not block a swap, and a swap must not block a download.
     async fn check_blockers(&self, admitting_download: bool) -> Result<(), OpsError> {
-        for row in self.db.list_ops(1000).await? {
+        for row in self.db.list_blocking_ops().await? {
             if !row.status.is_terminal() && (row.kind == OpKind::Acquire) == admitting_download {
                 return Err(OpsError::Overlapping {
                     existing: row.id.to_string(),
@@ -1188,8 +1188,13 @@ impl OpManager {
             // The host lock is held until the operation is terminal
             // (rollback included), then released by the drop.
             let _hold = hold;
-            if let Err(e) = manager.execute(op_id).await {
-                tracing::error!(error = %e, "operation execution failed");
+            if let Err(e) = manager.execute(op_id.clone()).await {
+                tracing::error!(op = %op_id, error = %e, "operation execution failed");
+                // Never leave an admitted op nonterminal after an unrecoverable
+                // executor error (e.g. sustained DB saturation): best-effort mark
+                // `needs_attention` so the owner sees it instead of a permanently
+                // wedged overlap blocker.
+                manager.mark_executor_failure(&op_id, &e.to_string()).await;
             }
         });
 
@@ -1268,8 +1273,7 @@ impl OpManager {
 
     async fn execute(&self, id: OperationId) -> Result<(), OpsError> {
         let mut row = self
-            .db
-            .get_op(id.as_str())
+            .get_op_retrying(id.as_str())
             .await?
             .ok_or_else(|| OpsError::UnknownOperation(id.to_string()))?;
         row.status = OpStatus::Executing;
@@ -1280,7 +1284,7 @@ impl OpManager {
 
         for (i, step) in steps.iter().enumerate() {
             // Cancellation check between phases: explicit, persisted.
-            let fresh = self.db.get_op(id.as_str()).await?;
+            let fresh = self.get_op_retrying(id.as_str()).await?;
             if let Some(fresh) = fresh {
                 if fresh.status == OpStatus::CancelRequested {
                     self.finish_canceled(
@@ -2293,20 +2297,74 @@ impl OpManager {
     /// concurrent `CancelRequested` from the API wins over the executor's
     /// stale `Executing`. The database enforces this in the update itself;
     /// a separate read/check/write would race with an accepted cancellation.
+    /// Transient `DbError::Busy` (bounded queue spike) is retried with short
+    /// backoff so a burst of status polls cannot abandon a running operation.
     async fn persist(&self, row: &mut OpRow) -> Result<(), OpsError> {
-        self.db
-            .mutate_op(
-                row.id.as_str(),
-                OpMutation {
-                    status: row.status,
-                    phases: row.phases.clone(),
-                    result: row.result.clone(),
-                    recovery: row.recovery.clone(),
-                    acknowledged: row.acknowledged,
-                },
-            )
-            .await?;
-        Ok(())
+        let mutation = OpMutation {
+            status: row.status,
+            phases: row.phases.clone(),
+            result: row.result.clone(),
+            recovery: row.recovery.clone(),
+            acknowledged: row.acknowledged,
+        };
+        let mut delay_ms = 25u64;
+        for attempt in 0..8 {
+            match self.db.mutate_op(row.id.as_str(), mutation.clone()).await {
+                Ok(()) => return Ok(()),
+                Err(crate::db::DbError::Busy) if attempt < 7 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    delay_ms = (delay_ms * 2).min(500);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!()
+    }
+
+    async fn get_op_retrying(&self, id: &str) -> Result<Option<OpRow>, OpsError> {
+        let mut delay_ms = 25u64;
+        for attempt in 0..8 {
+            match self.db.get_op(id).await {
+                Ok(v) => return Ok(v),
+                Err(crate::db::DbError::Busy) if attempt < 7 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    delay_ms = (delay_ms * 2).min(500);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!()
+    }
+
+    /// Best-effort fallback if `execute()` itself exits with an error (e.g.
+    /// sustained DB failure): move a still-nonterminal row to `needs_attention`
+    /// so it does not wedge admission as an invisible live op until restart.
+    async fn mark_executor_failure(&self, id: &OperationId, err: &str) {
+        let mut delay_ms = 50u64;
+        for attempt in 0..6 {
+            match self.db.get_op(id.as_str()).await {
+                Ok(Some(mut row)) => {
+                    if row.status.is_terminal() {
+                        return;
+                    }
+                    row.status = OpStatus::NeedsAttention;
+                    row.acknowledged = false;
+                    row.result = Some(json!({
+                        "outcome": "needs_attention",
+                        "error": format!("executor failed: {err}"),
+                        "failed_at": Utc::now().to_rfc3339(),
+                    }));
+                    if self.persist(&mut row).await.is_ok() {
+                        return;
+                    }
+                }
+                Ok(None) => return,
+                Err(crate::db::DbError::Busy) if attempt < 5 => {}
+                Err(_) => return,
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            delay_ms = (delay_ms * 2).min(500);
+        }
     }
 
     fn model_for(&self, row: &OpRow, workload: &WorkloadName) -> Option<String> {
@@ -2340,7 +2398,7 @@ impl OpManager {
     ///   blocking mutations until acknowledged.
     pub async fn reconcile_interrupted(&self) -> Result<Vec<String>, OpsError> {
         let mut resolved = Vec::new();
-        for mut row in self.db.list_ops(1000).await? {
+        for mut row in self.db.list_blocking_ops().await? {
             if row.status.is_terminal() {
                 continue;
             }
