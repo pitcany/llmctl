@@ -188,82 +188,77 @@ async fn operations_resolve_by_idempotency_key() {
 /// control socket verbatim: a raw HTTP request through the pipe gets the
 /// daemon's real answer (the ssh half of the transport is exercised on
 /// the real Mac in the M3 drills).
+///
+/// The client side must speak like the real one: hyper over the ssh stdio
+/// pipe keeps its write side open until it has read the answer, and only
+/// then closes. A client that half-closes right after writing loses its
+/// answer deterministically — the daemon (hyper's HTTP/1 server) drops any
+/// connection whose FIN is already pending when it first reads it (60/60
+/// in a probe against a live daemon; a FIN that lands after the request
+/// was read is answered normally). The test frames the answer off the
+/// relay and drops stdin only afterwards.
 #[tokio::test]
 async fn bridge_subcommand_relays_http_to_the_socket() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let request = "GET /v1/health HTTP/1.1\r\nhost: bridge-test\r\nconnection: close\r\n\r\n";
+    let d = spawn_daemon();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
+        .arg("--socket")
+        .arg(&d.socket)
+        .arg("bridge")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn bridge");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    stdin.write_all(request.as_bytes()).await.unwrap();
+    stdin.flush().await.unwrap();
+    // stdin stays open until the answer is read (see the test doc above).
+    let response = read_one_http_response(&mut stdout).await;
+    drop(stdin); // EOF: the relay half-closes, the daemon closes, the child exits
 
-    // Under the full parallel suite a daemon can hit its inherited 256-fd
-    // soft limit (macOS default) and then closes new connections without
-    // answering — sticky for that daemon, so each retry gets a fresh one.
-    let mut last = String::new();
-    for attempt in 0..3 {
-        let d = spawn_daemon();
-        // Warm the accept loop with one full roundtrip.
-        let health = d.client().health().await.expect("daemon answers http");
-        let started = std::time::Instant::now();
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
-            .arg("--socket")
-            .arg(&d.socket)
-            .arg("bridge")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn bridge");
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = child.stdout.take().unwrap();
-        stdin.write_all(request.as_bytes()).await.unwrap();
-        stdin.flush().await.unwrap();
-        drop(stdin); // EOF: the relay half-closes and drains the answer
-
-        let mut response = String::new();
-        let read = tokio::time::timeout(
-            Duration::from_secs(10),
-            stdout.read_to_string(&mut response),
-        )
-        .await
-        .expect("relay drain must not hang");
-        read.unwrap();
-        let status = child.wait().await.unwrap();
-        if response.starts_with("HTTP/1.1 200") {
-            assert!(response.contains("\"host\":\"workstation\""), "{response}");
-            return;
-        }
-        eprintln!(
-            "bridge attempt {attempt} on fresh daemon in {:?} (was healthy: {}): \
-             status={status} response={response:?}",
-            started.elapsed(),
-            health.daemon_version
-        );
-        // Split child vs daemon: same request over a raw socket, no child.
-        let raw = raw_http_roundtrip(&d.socket, request).await;
-        eprintln!("raw socket roundtrip on the same daemon: {raw:?}");
-        last = response;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-    panic!("bridge relay never answered on three fresh daemons: {last:?}");
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).await.unwrap();
+    assert!(rest.is_empty(), "relay sent more than one answer: {rest:?}");
+    let status = child.wait().await.unwrap();
+    assert!(status.success(), "bridge exited {status} after a clean exchange");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("\"host\":\"workstation\""), "{response}");
 }
 
-/// One raw HTTP/1.1 exchange over a Unix socket, no client library, no
-/// child process — returns the daemon's raw bytes (diagnostics for the
-/// bridge test).
-async fn raw_http_roundtrip(socket: &Path, request: &str) -> String {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = match tokio::net::UnixStream::connect(socket).await {
-        Ok(s) => s,
-        Err(e) => return format!("connect failed: {e}"),
+/// Read one complete HTTP/1.1 answer (headers plus the Content-Length
+/// body) from a stream. The relay holds its stdout open while its stdin
+/// is open, so a client that wants the answer before closing its own
+/// side — the only correct pattern, see the bridge test — must frame it
+/// itself, exactly like hyper does over the ssh pipe.
+async fn read_one_http_response(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        let n = stream.read(&mut chunk).await.expect("relay sent headers");
+        assert!(n > 0, "relay closed stdout before sending headers");
+        buf.extend_from_slice(&chunk[..n]);
     };
-    if let Err(e) = stream.write_all(request.as_bytes()).await {
-        return format!("write failed: {e}");
+    let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let content_length = headers
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+        .expect("the health answer carries content-length");
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut chunk).await.expect("relay sent the body");
+        assert!(n > 0, "relay closed stdout before the full body");
+        buf.extend_from_slice(&chunk[..n]);
     }
-    let _ = stream.shutdown().await;
-    let mut out = String::new();
-    match stream.read_to_string(&mut out).await {
-        Ok(_) => out,
-        Err(e) => format!("read failed: {e}"),
-    }
+    String::from_utf8_lossy(&buf[..header_end + content_length]).into_owned()
 }
 
 // ---- batch criterion 1: a second client sees the same operation ----------
