@@ -570,6 +570,7 @@ mod tests {
             budget_gib: None,
             peaks_gib: Default::default(),
             engine_recipes: Default::default(),
+            previous_macros: Default::default(),
         };
         assert_eq!(
             lane_actor(&store, &["ttl-lane".into()], &[]),

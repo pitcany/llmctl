@@ -758,19 +758,15 @@ name = "llmctl-client"
 version = "0.2.0"
 dependencies = [
  "chrono",
- "clap",
  "http-body-util",
  "hyper",
  "hyper-util",
  "llmctl-core",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror",
  "tokio",
  "tower",
- "tracing",
- "uuid",
 ]
 
 [[package]]

@@ -281,7 +281,7 @@ impl OpManager {
     /// Downloads (`Acquire`) are their own class: a download that runs for
     /// an hour must not block a swap, and a swap must not block a download.
     async fn check_blockers(&self, admitting_download: bool) -> Result<(), OpsError> {
-        for row in self.db.list_ops(1000).await? {
+        for row in self.db.list_blocking_ops().await? {
             if !row.status.is_terminal() && (row.kind == OpKind::Acquire) == admitting_download {
                 return Err(OpsError::Overlapping {
                     existing: row.id.to_string(),
@@ -1188,8 +1188,13 @@ impl OpManager {
             // The host lock is held until the operation is terminal
             // (rollback included), then released by the drop.
             let _hold = hold;
-            if let Err(e) = manager.execute(op_id).await {
-                tracing::error!(error = %e, "operation execution failed");
+            if let Err(e) = manager.execute(op_id.clone()).await {
+                tracing::error!(op = %op_id, error = %e, "operation execution failed");
+                // Never leave an admitted op nonterminal after an unrecoverable
+                // executor error (e.g. sustained DB saturation): best-effort mark
+                // `needs_attention` so the owner sees it instead of a permanently
+                // wedged overlap blocker.
+                manager.mark_executor_failure(&op_id, &e.to_string()).await;
             }
         });
 
@@ -1220,19 +1225,20 @@ impl OpManager {
         if row.status == OpStatus::CancelRequested {
             return Ok(row);
         }
+        if !self.db.request_cancel(id).await? {
+            // Zero rows changed: the operation went terminal between the
+            // read above and this write. Report what it actually is now.
+            let fresh = self
+                .db
+                .get_op(id)
+                .await?
+                .ok_or_else(|| OpsError::UnknownOperation(id.to_string()))?;
+            return Err(OpsError::InvalidState(format!(
+                "operation already terminal: {:?}",
+                fresh.status
+            )));
+        }
         row.status = OpStatus::CancelRequested;
-        self.db
-            .mutate_op(
-                id,
-                OpMutation {
-                    status: row.status,
-                    phases: row.phases.clone(),
-                    result: row.result.clone(),
-                    recovery: row.recovery.clone(),
-                    acknowledged: row.acknowledged,
-                },
-            )
-            .await?;
         // The executor observes the persisted status between phases and
         // records the cancellation outcome; success is claimed only then.
         Ok(row)
@@ -1260,7 +1266,8 @@ impl OpManager {
             return Ok(row);
         }
         row.acknowledged = true;
-        self.db
+        let _: Option<OpStatus> = self
+            .db
             .mutate_op(
                 id,
                 OpMutation {
@@ -1279,8 +1286,7 @@ impl OpManager {
 
     async fn execute(&self, id: OperationId) -> Result<(), OpsError> {
         let mut row = self
-            .db
-            .get_op(id.as_str())
+            .get_op_retrying(id.as_str())
             .await?
             .ok_or_else(|| OpsError::UnknownOperation(id.to_string()))?;
         row.status = OpStatus::Executing;
@@ -1291,7 +1297,7 @@ impl OpManager {
 
         for (i, step) in steps.iter().enumerate() {
             // Cancellation check between phases: explicit, persisted.
-            let fresh = self.db.get_op(id.as_str()).await?;
+            let fresh = self.get_op_retrying(id.as_str()).await?;
             if let Some(fresh) = fresh {
                 if fresh.status == OpStatus::CancelRequested {
                     self.finish_canceled(
@@ -1306,7 +1312,20 @@ impl OpManager {
             }
 
             set_phase(&mut row.phases, i, |p| p.status = PhaseStatus::Running);
-            self.persist(&mut row).await?;
+            let stored = self.persist_status(&mut row).await?;
+            if stored == Some(OpStatus::CancelRequested) {
+                // The cancellation committed between the boundary check
+                // and this write (the journal's CASE guard kept it): stop
+                // before starting the effect.
+                self.finish_canceled(
+                    &mut row,
+                    i,
+                    "cancel observed at the phase write",
+                    &applied_identities,
+                )
+                .await?;
+                return Ok(());
+            }
 
             let outcome = self
                 .run_step(&mut row, step, i, &mut applied_identities)
@@ -2051,16 +2070,15 @@ impl OpManager {
                         .map(|o| Some(o.identity))
                         .map_err(|e| e.to_string())
                 }
-                PlanStep::PersistIntent { workload, intent } => {
-                    let _ = self
-                        .db
-                        .set_intent(
-                            workload.as_str(),
-                            &serde_json::to_string(intent).expect("intent"),
-                        )
-                        .await;
-                    Ok(None)
-                }
+                PlanStep::PersistIntent { workload, intent } => self
+                    .db
+                    .set_intent(
+                        workload.as_str(),
+                        &serde_json::to_string(intent).expect("intent"),
+                    )
+                    .await
+                    .map(|_| None)
+                    .map_err(|e| format!("persisting rollback intent: {e}")),
                 PlanStep::ApplyDefinition {
                     workload,
                     definition,
@@ -2305,20 +2323,83 @@ impl OpManager {
     /// concurrent `CancelRequested` from the API wins over the executor's
     /// stale `Executing`. The database enforces this in the update itself;
     /// a separate read/check/write would race with an accepted cancellation.
+    /// Transient `DbError::Busy` (bounded queue spike) is retried with short
+    /// backoff so a burst of status polls cannot abandon a running operation.
     async fn persist(&self, row: &mut OpRow) -> Result<(), OpsError> {
-        self.db
-            .mutate_op(
-                row.id.as_str(),
-                OpMutation {
-                    status: row.status,
-                    phases: row.phases.clone(),
-                    result: row.result.clone(),
-                    recovery: row.recovery.clone(),
-                    acknowledged: row.acknowledged,
-                },
-            )
-            .await?;
-        Ok(())
+        self.persist_status(row).await.map(|_| ())
+    }
+
+    /// [`persist`] that also reports the status the journal holds after
+    /// the write. The executor checks it at the `Running` phase boundary:
+    /// a cancellation that committed between the boundary check and the
+    /// write (the journal's CASE guard kept `cancel_requested`) must stop
+    /// the operation before the effect starts.
+    async fn persist_status(&self, row: &mut OpRow) -> Result<Option<OpStatus>, OpsError> {
+        let mutation = OpMutation {
+            status: row.status,
+            phases: row.phases.clone(),
+            result: row.result.clone(),
+            recovery: row.recovery.clone(),
+            acknowledged: row.acknowledged,
+        };
+        let mut delay_ms = 25u64;
+        for attempt in 0..8 {
+            match self.db.mutate_op(row.id.as_str(), mutation.clone()).await {
+                Ok(stored) => return Ok(stored),
+                Err(crate::db::DbError::Busy) if attempt < 7 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    delay_ms = (delay_ms * 2).min(500);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!()
+    }
+
+    async fn get_op_retrying(&self, id: &str) -> Result<Option<OpRow>, OpsError> {
+        let mut delay_ms = 25u64;
+        for attempt in 0..8 {
+            match self.db.get_op(id).await {
+                Ok(v) => return Ok(v),
+                Err(crate::db::DbError::Busy) if attempt < 7 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    delay_ms = (delay_ms * 2).min(500);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!()
+    }
+
+    /// Best-effort fallback if `execute()` itself exits with an error (e.g.
+    /// sustained DB failure): move a still-nonterminal row to `needs_attention`
+    /// so it does not wedge admission as an invisible live op until restart.
+    async fn mark_executor_failure(&self, id: &OperationId, err: &str) {
+        let mut delay_ms = 50u64;
+        for attempt in 0..6 {
+            match self.db.get_op(id.as_str()).await {
+                Ok(Some(mut row)) => {
+                    if row.status.is_terminal() {
+                        return;
+                    }
+                    row.status = OpStatus::NeedsAttention;
+                    row.acknowledged = false;
+                    row.result = Some(json!({
+                        "outcome": "needs_attention",
+                        "error": format!("executor failed: {err}"),
+                        "failed_at": Utc::now().to_rfc3339(),
+                    }));
+                    if self.persist(&mut row).await.is_ok() {
+                        return;
+                    }
+                }
+                Ok(None) => return,
+                Err(crate::db::DbError::Busy) if attempt < 5 => {}
+                Err(_) => return,
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            delay_ms = (delay_ms * 2).min(500);
+        }
     }
 
     fn model_for(&self, row: &OpRow, workload: &WorkloadName) -> Option<String> {
@@ -2352,7 +2433,7 @@ impl OpManager {
     ///   blocking mutations until acknowledged.
     pub async fn reconcile_interrupted(&self) -> Result<Vec<String>, OpsError> {
         let mut resolved = Vec::new();
-        for mut row in self.db.list_ops(1000).await? {
+        for mut row in self.db.list_blocking_ops().await? {
             if row.status.is_terminal() {
                 continue;
             }
@@ -2458,8 +2539,14 @@ fn is_destructive(step: &PlanStep) -> bool {
         step,
         PlanStep::StopUnit { .. }
             | PlanStep::StartUnit { .. }
+            | PlanStep::ApplyDefinition { .. }
+            | PlanStep::UnloadModel { .. }
+            | PlanStep::LoadModel { .. }
             | PlanStep::ApplyEnvFile { .. }
+            | PlanStep::LoadLane { .. }
+            | PlanStep::UnloadLane { .. }
             | PlanStep::RunHook { .. }
+            | PlanStep::Acquire { .. }
             | PlanStep::WriteSwapConfig { .. }
             | PlanStep::LoadRouterModel { .. }
             | PlanStep::UnloadRouterModel { .. }
@@ -2744,6 +2831,48 @@ mod reconcile_tests {
             EffectPending,
         ]);
         assert!(matches!(classify_interrupted(&plan(), &p), Reconciled::NeedsAttention(_)));
+    }
+
+    #[test]
+    fn interrupted_mid_load_lane_or_apply_definition_needs_attention() {
+        let steps = vec![
+            PlanStep::LoadLane {
+                workload: w("swap"),
+                lane: "fast".into(),
+                port: 8001,
+                timeout_secs: 60,
+                evicts: vec![],
+            },
+            PlanStep::UnloadModel {
+                workload: w("swap"),
+                unit: u("swap"),
+                model: "m".into(),
+            },
+            PlanStep::LoadModel {
+                workload: w("swap"),
+                unit: u("swap"),
+                model: "m".into(),
+                keep_alive_secs: -1,
+                timeout_secs: 60,
+            },
+        ];
+        for step in steps {
+            let plan = Plan {
+                id: OperationId::generate(),
+                kind: OpKind::LaneSwap,
+                target: w("swap"),
+                revision: 1,
+                expected_model: "m".into(),
+                affected_gpus: vec![],
+                steps: vec![step],
+                rollback: Vec::new(),
+            };
+            let p = phases(&[EffectPending]);
+            assert!(
+                matches!(classify_interrupted(&plan, &p), Reconciled::NeedsAttention(_)),
+                "interrupted mid-effect must not auto-resolve as ObservationOnly"
+            );
+        }
     }
 }
 

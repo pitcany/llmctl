@@ -58,8 +58,6 @@ const ROUTER_ONLY: &[&str] = &[
     "models-autoload",
     "no-models-autoload",
 ];
-/// Preset-only keys (not command-line arguments).
-const PRESET_ONLY: &[&str] = &["load-on-startup", "stop-timeout", "dedup-cache-models"];
 
 // ---- records -----------------------------------------------------------------------
 
@@ -855,7 +853,9 @@ pub fn parse_models(v: &serde_json::Value) -> Option<Vec<RouterModelStatus>> {
     let rows = v.get("data")?.as_array()?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
-        let id = r.get("id")?.as_str()?.to_string();
+        let Some(id) = r.get("id").and_then(|v| v.as_str()).map(str::to_owned) else {
+            continue;
+        };
         let status = r.get("status");
         let state = status
             .and_then(|s| s.get("value"))
@@ -1308,11 +1308,6 @@ impl LlamaLane {
         }
         f
     }
-}
-
-/// Keys llama.cpp reads only from a preset, never as flags.
-pub fn is_preset_only(key: &str) -> bool {
-    PRESET_ONLY.contains(&key)
 }
 
 #[cfg(test)]

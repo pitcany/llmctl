@@ -160,11 +160,13 @@ async fn run_logged_with(
 /// Free bytes on the filesystem that holds `path`. `df -Pk` is the form GNU
 /// and macOS both speak (`-B1 --output=avail` is GNU only, and failed every
 /// stage on the Macs).
-fn free_bytes(path: &Path) -> Result<u64, UpgradeError> {
-    let out = std::process::Command::new("df")
+async fn free_bytes(path: &Path) -> Result<u64, UpgradeError> {
+    let out = Command::new("df")
         .arg("-Pk")
         .arg(path)
+        .kill_on_drop(true)
         .output()
+        .await
         .map_err(|e| UpgradeError::Io(format!("spawning df: {e}")))?;
     if !out.status.success() {
         return Err(UpgradeError::Io(format!(
@@ -295,7 +297,7 @@ async fn stage_python_env(
     // Free disk first: an env that cannot fit is refused before anything
     // is written.
     tokio::fs::create_dir_all(&root).await?;
-    let free = free_bytes(&root)?;
+    let free = free_bytes(&root).await?;
     if free < MIN_FREE_BYTES {
         return Err(refuse(format!(
             "only {} GiB free under {}; a staged env needs ~{} GiB",
@@ -434,7 +436,7 @@ pub async fn stage_release_archive(
     let archive = root.join(format!("{id}.archive"));
 
     tokio::fs::create_dir_all(&root).await?;
-    let free = free_bytes(&root)?;
+    let free = free_bytes(&root).await?;
     if free < MIN_FREE_DIR_BYTES {
         return Err(refuse(format!(
             "only {} GiB free under {}; a staged archive needs ~{} GiB",
@@ -560,7 +562,7 @@ async fn stage_source_build(
     let work = root.join(format!("{id}.work"));
 
     tokio::fs::create_dir_all(&root).await?;
-    let free = free_bytes(&root)?;
+    let free = free_bytes(&root).await?;
     if free < MIN_FREE_DIR_BYTES {
         return Err(refuse(format!(
             "only {} GiB free under {}; a staged build needs ~{} GiB",
@@ -1510,8 +1512,8 @@ mod tests {
         assert_eq!(owned_env_id("engine", &dashed), Some(dashed.clone()));
     }
 
-    #[test]
-    fn free_bytes_reads_posix_df_on_linux_and_macos() {
+    #[tokio::test]
+    async fn free_bytes_reads_posix_df_on_linux_and_macos() {
         // `df -Pk` as GNU coreutils and macOS print it.
         let gnu = "Filesystem     1024-blocks      Used Available Capacity Mounted on\n\
                    /dev/nvme0n1p2  1921724676 812345678 1011234567      45% /\n";
@@ -1522,6 +1524,6 @@ mod tests {
         assert_eq!(parse_df_pk("Filesystem\n"), None);
         // And the real df on this host answers for a directory that exists.
         let dir = tempfile::tempdir().expect("tempdir");
-        assert!(free_bytes(dir.path()).expect("df answers") > 0);
+        assert!(free_bytes(dir.path()).await.expect("df answers") > 0);
     }
 }

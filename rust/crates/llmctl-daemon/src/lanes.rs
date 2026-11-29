@@ -62,6 +62,11 @@ pub struct LaneStore {
     /// release). `llamacpp install` stages a version into its own dir.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub engine_recipes: std::collections::BTreeMap<String, llmctl_core::ReleaseArchiveRecipe>,
+    /// Previous macro value before the last macro change, keyed by macro name
+    /// (the rollback target). `llamacpp install` refuses to restage either the
+    /// live macro path or this rollback target.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub previous_macros: std::collections::BTreeMap<String, String>,
 }
 
 impl LaneStore {
@@ -258,8 +263,8 @@ pub async fn import(state: &AppState, req: LaneImportRequest) -> Result<LaneImpo
     // A re-import follows a hand edit of the file. It changes what the
     // records say, not what the owner accepted: pins stay (for lanes that
     // still exist), so a moved engine path shows as drift, not as a pin.
-    let (mut versions, budget_gib, mut peaks_gib, engine_recipes) = existing
-        .map(|s| (s.versions, s.budget_gib, s.peaks_gib, s.engine_recipes))
+    let (mut versions, budget_gib, mut peaks_gib, engine_recipes, previous_macros) = existing
+        .map(|s| (s.versions, s.budget_gib, s.peaks_gib, s.engine_recipes, s.previous_macros))
         .unwrap_or_default();
     versions.retain(|id, _| cfg.lane(id).is_some());
     peaks_gib.retain(|id, _| cfg.lane(id).is_some());
@@ -277,6 +282,7 @@ pub async fn import(state: &AppState, req: LaneImportRequest) -> Result<LaneImpo
             budget_gib,
             peaks_gib,
             engine_recipes,
+            previous_macros,
         },
     )
     .await
@@ -1158,6 +1164,11 @@ pub async fn write_and_confirm(
         let mut store = read_store(sp).await.ok().flatten();
         if let Some(s) = store.as_mut() {
             let previous = std::mem::replace(&mut s.records, records);
+            for (k, old_val) in &previous.macros {
+                if s.records.macro_value(k) != Some(old_val.as_str()) {
+                    s.previous_macros.insert(k.clone(), old_val.clone());
+                }
+            }
             crate::lane_version::follow_write(s, &previous).await;
             let kept: Vec<String> = s.records.lanes.iter().map(|l| l.id.clone()).collect();
             s.peaks_gib.retain(|id, _| kept.contains(id));
@@ -1263,13 +1274,13 @@ pub(crate) async fn git_commit(path: &str, message: &str) -> String {
     let (Some(dir), Some(file)) = (p.parent(), p.file_name()) else {
         return String::new();
     };
-    let run = |args: Vec<String>| {
+    let run = |args: Vec<String>| async move {
         let mut c = tokio::process::Command::new("git");
         c.arg("-C").arg(dir).args(args).kill_on_drop(true);
-        c
+        tokio::time::timeout(Duration::from_secs(30), c.output()).await
     };
-    let inside = run(vec!["rev-parse".into(), "--is-inside-work-tree".into()]).output().await;
-    if !matches!(&inside, Ok(o) if o.status.success()) {
+    let inside = run(vec!["rev-parse".into(), "--is-inside-work-tree".into()]).await;
+    if !matches!(&inside, Ok(Ok(o)) if o.status.success()) {
         return "; not in a git repo (no commit)".into();
     }
     let file = file.to_string_lossy().to_string();
@@ -1281,15 +1292,14 @@ pub(crate) async fn git_commit(path: &str, message: &str) -> String {
         "--".into(),
         file.clone(),
     ])
-    .output()
     .await;
     match out {
-        Ok(o) if o.status.success() => "; committed to the config repo".into(),
-        Ok(o) => {
+        Ok(Ok(o)) if o.status.success() => "; committed to the config repo".into(),
+        Ok(Ok(o)) => {
             // An untracked file needs an add first; never stage anything else.
-            let added = run(vec!["add".into(), "--".into(), file.clone()]).output().await;
-            if matches!(&added, Ok(a) if a.status.success()) {
-                if let Ok(o2) = run(vec![
+            let added = run(vec!["add".into(), "--".into(), file.clone()]).await;
+            if matches!(&added, Ok(Ok(a)) if a.status.success()) {
+                if let Ok(Ok(o2)) = run(vec![
                     "commit".into(),
                     "--quiet".into(),
                     "-m".into(),
@@ -1297,7 +1307,6 @@ pub(crate) async fn git_commit(path: &str, message: &str) -> String {
                     "--".into(),
                     file,
                 ])
-                .output()
                 .await
                 {
                     if o2.status.success() {
@@ -1310,7 +1319,8 @@ pub(crate) async fn git_commit(path: &str, message: &str) -> String {
                 String::from_utf8_lossy(&o.stderr).trim().chars().take(200).collect::<String>()
             )
         }
-        Err(e) => format!("; git not runnable: {e}"),
+        Ok(Err(e)) => format!("; git not runnable: {e}"),
+        Err(_) => "; git commit timed out".into(),
     }
 }
 

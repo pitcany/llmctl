@@ -15,7 +15,9 @@ use serde_yaml::Value;
 /// Same shape as Python's `_KEY_RE` (letters, digits, `_`, `.`, `-`).
 fn key_of(line: &str) -> Option<&str> {
     let bytes = line.as_bytes();
-    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+    if bytes.is_empty()
+        || !(bytes[0].is_ascii_alphanumeric() || matches!(bytes[0], b'_' | b'.' | b'-'))
+    {
         return None;
     }
     let mut i = 1;

@@ -102,19 +102,37 @@ fn legacy_store_for(store_dir: &std::path::Path, legacy_dir: &std::path::Path) -
 fn load_hosts_at(path: &std::path::Path, legacy: Option<&std::path::Path>) -> Hosts {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(_) => match legacy.map(|l| (l, std::fs::read_to_string(l))) {
-            Some((legacy, Ok(text))) if legacy != path => {
-                eprintln!(
-                    "note: no {}; reading the enrollments at {} (copy hosts.json and hosts/ into the data dir)",
-                    path.display(),
-                    legacy.display()
-                );
-                text
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match legacy.map(|l| (l, std::fs::read_to_string(l))) {
+                Some((legacy, Ok(text))) if legacy != path => {
+                    eprintln!(
+                        "note: no {}; reading the enrollments at {} (copy hosts.json and hosts/ into the data dir)",
+                        path.display(),
+                        legacy.display()
+                    );
+                    text
+                }
+                _ => return Hosts::default(),
             }
-            _ => return Hosts::default(),
-        },
+        }
+        Err(e) => {
+            eprintln!("warning: reading {}: {e}; enrollments unavailable", path.display());
+            return Hosts::default();
+        }
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    match serde_json::from_str(&text) {
+        Ok(hosts) => hosts,
+        Err(e) => {
+            let backup = path.with_extension("json.corrupt");
+            let _ = std::fs::write(&backup, &text);
+            eprintln!(
+                "warning: {} is corrupt ({e}); preserved copy at {} — refusing to overwrite silently",
+                path.display(),
+                backup.display()
+            );
+            Hosts::default()
+        }
+    }
 }
 
 pub fn save_hosts(hosts: &Hosts) -> Result<(), String> {
@@ -122,8 +140,26 @@ pub fn save_hosts(hosts: &Hosts) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
     }
+    // Never silently clobber an existing unparseable hosts.json with an empty
+    // list after a corrupt load.
+    if hosts.hosts.is_empty() && path.exists() {
+        if let Ok(existing) = std::fs::read_to_string(&path) {
+            if serde_json::from_str::<Hosts>(&existing).is_err() {
+                return Err(format!(
+                    "{} is corrupt; fix or remove it before saving enrollments",
+                    path.display()
+                ));
+            }
+        }
+    }
     let text = serde_json::to_string_pretty(hosts).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("writing {}: {e}", path.display()))
+    // A unique staging name per process: two concurrent CLI saves (a
+    // `status --all` beside a `host add`) would otherwise rename each
+    // other's staging file. Each process now owns its tmp file; the
+    // last rename wins, as any last-writer-wins save does.
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("renaming {}: {e}", path.display()))
 }
 
 pub fn find_host<'a>(hosts: &'a Hosts, name: &str) -> Option<&'a HostRecord> {
@@ -138,7 +174,11 @@ pub fn find_host<'a>(hosts: &'a Hosts, name: &str) -> Option<&'a HostRecord> {
 /// Run `ssh <alias> <cmd>`, return stdout. ssh's own errors surface as
 /// Err with its stderr so callers can show why.
 pub fn ssh(alias: &str, cmd: &str) -> Result<String, String> {
+    if alias.is_empty() || alias.starts_with('-') || alias.chars().any(char::is_whitespace) {
+        return Err(format!("invalid ssh alias {alias:?}"));
+    }
     let out = std::process::Command::new("ssh")
+        .arg("--")
         .arg(alias)
         .arg(cmd)
         .output()
@@ -544,36 +584,55 @@ pub async fn host_upgrade(
 
 /// `host remove <name>`: boot out the agent, remove its plist and binary.
 /// The data dir (journal, inventory) is kept unless `purge`.
-pub fn host_remove(name: &str, purge: bool) -> Result<(), String> {
+/// Fails if SSH cleanup fails unless `offline` is true.
+pub fn host_remove(name: &str, purge: bool, offline: bool) -> Result<(), String> {
     let mut hosts = load_hosts();
-    let Some(record) = hosts.hosts.iter().find(|h| &h.name == name).cloned() else {
+    let Some(record) = hosts.hosts.iter().find(|h| h.name == name).cloned() else {
         return Err(format!("no enrolled host named {name}"));
     };
     let alias = &record.ssh_alias;
-    let _ = ssh(
+    let mut remote_errors: Vec<String> = Vec::new();
+    if let Err(e) = ssh(
         alias,
-        &format!(
-            "launchctl bootout gui/$(id -u)/{AGENT_LABEL} 2>/dev/null || true"
-        ),
-    );
-    let _ = ssh(
+        &format!("launchctl bootout gui/$(id -u)/{AGENT_LABEL} 2>/dev/null || true"),
+    ) {
+        remote_errors.push(format!("bootout: {e}"));
+    }
+    if let Err(e) = ssh(
         alias,
         &format!("rm -f ~/Library/LaunchAgents/{AGENT_LABEL}.plist ~/.local/bin/llmctl-next"),
-    );
-    if purge {
-        let _ = ssh(alias, "rm -rf ~/.local/state/llmctl-next");
+    ) {
+        remote_errors.push(format!("remove plist/binary: {e}"));
     }
-    hosts.hosts.retain(|h| &h.name != name);
+    if purge {
+        if let Err(e) = ssh(alias, "rm -rf ~/.local/state/llmctl-next") {
+            remote_errors.push(format!("purge data dir: {e}"));
+        }
+    }
+    if !remote_errors.is_empty() && !offline {
+        return Err(format!(
+            "remote cleanup on {name} failed ({}); enrollment kept so the remote agent is not orphaned — re-run when reachable or pass --offline to drop only the local record",
+            remote_errors.join("; ")
+        ));
+    }
+    hosts.hosts.retain(|h| h.name != name);
     save_hosts(&hosts)?;
     let _ = std::fs::remove_file(status_cache_path(name));
-    println!(
-        "removed agent from {name} (data dir kept{})",
-        if purge {
-            " and purged"
-        } else {
-            "; pass --purge to delete it"
-        }
-    );
+    if !remote_errors.is_empty() {
+        eprintln!(
+            "warning: remote cleanup on {name} failed ({}); removed local enrollment only (--offline)",
+            remote_errors.join("; ")
+        );
+    } else {
+        println!(
+            "removed agent from {name} (data dir kept{})",
+            if purge {
+                " and purged"
+            } else {
+                "; pass --purge to delete it"
+            }
+        );
+    }
     Ok(())
 }
 

@@ -62,19 +62,10 @@ fn python_interpreter_for(recipe: &PythonEnvRecipe, def: &WorkloadDefinition) ->
     execs
         .iter()
         .map(|c| c.path.as_str())
-        .chain(
-            def.unit
-                .name
-                .is_empty()
-                .then_some("")
-                .into_iter()
-                .map(|_| ""),
-        )
         .find(|p| {
             let base = p.rsplit('/').next().unwrap_or(p);
             base == "python" || base.starts_with("python3") || base.starts_with("python.")
         })
-        .filter(|p| !p.is_empty())
         .map(str::to_owned)
 }
 
@@ -491,9 +482,7 @@ pub async fn exec_digests_of(def: &WorkloadDefinition) -> Vec<(String, String)> 
 }
 
 fn is_system_path(path: &str) -> bool {
-    ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt"]
-        .iter()
-        .any(|p| path == *p || path.starts_with(&format!("{p}/")))
+    crate::lane_version::is_system_path(path)
 }
 
 /// Offline validation of a staged install (plan D.4, M4a-generalized):

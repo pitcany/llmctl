@@ -253,6 +253,12 @@ fn a_record_is_deleted_only_with_its_token_and_while_nothing_names_it() {
         let (code, _, err) = cli(&a, &["model", "delete", name, "--confirm", v["confirm"].as_str().unwrap()]);
         assert_eq!(code, 4, "a named record is refused: {err}");
         assert!(err.contains(by), "{err}");
+        // The same refusal in JSON mode: the exit code is the conflict's.
+        // A fresh preview: the confirm token is single-use.
+        let fresh = json(&a, &["model", "delete", name, "--json"]);
+        let (code, out, err) = cli(&a, &["model", "delete", name, "--confirm", fresh["confirm"].as_str().unwrap(), "--json"]);
+        assert_eq!(code, 4, "refused in JSON too: {err}");
+        assert!(err.contains(by) && out.is_empty(), "{err}{out}");
     }
 
     // The token is bound to the catalog revision: any write in between voids it.

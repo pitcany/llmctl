@@ -451,10 +451,15 @@ enum HostCmd {
         source: Option<PathBuf>,
     },
     /// Remove the agent (LaunchAgent, binary; data dir kept unless --purge).
+    /// Fails if the remote host cannot be reached over SSH unless --offline is passed.
     Remove {
         name: String,
         #[arg(long)]
         purge: bool,
+        /// Remove the local enrollment record even when the remote host is unreachable
+        /// (remote LaunchAgent and binary will stay installed until removed there).
+        #[arg(long)]
+        offline: bool,
     },
     /// Show enrolled hosts with agent version, protocol and last-seen.
     List,
@@ -1067,10 +1072,14 @@ async fn cmd_bridge(cli: &Cli) -> Result<u8, CliError> {
     let (mut socket_rd, mut socket_wr) = socket.split();
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
-    // EOF on stdin (client gone) half-closes the socket; the daemon then
-    // finishes its answer and closes, which ends the reader. Only a
-    // *reader* error fails the relay — an EOF on either side is the
-    // normal end.
+    // EOF on stdin (client gone) half-closes the socket. The daemon answers
+    // such a connection only if it had already read the request before the
+    // FIN landed — hyper's HTTP/1 server drops a connection whose FIN is
+    // pending at its first read. The real client (hyper over the ssh stdio
+    // pipe) closes its side only after reading the answer, so its FIN
+    // always lands on an already-read connection and the daemon closes,
+    // which ends this reader. Only a *reader* error fails the relay — an
+    // EOF on either side is the normal end.
     let to_socket = async {
         let copied = tokio::io::copy(&mut stdin, &mut socket_wr).await;
         let _ = socket_wr.shutdown().await;
@@ -1125,8 +1134,12 @@ async fn cmd_host(cli: &Cli, cmd: HostCmd) -> Result<u8, CliError> {
                 .map_err(CliError::Daemon)?;
             Ok(0)
         }
-        HostCmd::Remove { name, purge } => {
-            enroll::host_remove(&name, purge).map_err(CliError::Daemon)?;
+        HostCmd::Remove {
+            name,
+            purge,
+            offline,
+        } => {
+            enroll::host_remove(&name, purge, offline).map_err(CliError::Daemon)?;
             Ok(0)
         }
         HostCmd::List => {
@@ -1678,7 +1691,11 @@ impl LogPrinter {
         }
         if e.invocation.is_some() && e.invocation != self.last_run {
             let id = e.invocation.as_deref().unwrap_or_default();
-            writeln!(out, "-- run {} --", &id[..id.len().min(8)])?;
+            let prefix = match id.char_indices().nth(8) {
+                Some((idx, _)) => &id[..idx],
+                None => id,
+            };
+            writeln!(out, "-- run {} --", prefix)?;
             self.last_run = e.invocation.clone();
         }
         let when = e
@@ -2354,7 +2371,7 @@ async fn cmd_audit(
     if !json {
         println!("\n{total} {label}(s){}", since.map(|t| format!(" since {}", t.to_rfc3339())).unwrap_or_default());
     }
-    if unexplained && missing > 0 {
+    if missing > 0 {
         eprintln!("audit incomplete: {missing} host(s) did not return findings");
         return Ok(3);
     }
