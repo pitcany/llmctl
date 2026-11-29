@@ -1678,7 +1678,11 @@ impl LogPrinter {
         }
         if e.invocation.is_some() && e.invocation != self.last_run {
             let id = e.invocation.as_deref().unwrap_or_default();
-            writeln!(out, "-- run {} --", &id[..id.len().min(8)])?;
+            let prefix = match id.char_indices().nth(8) {
+                Some((idx, _)) => &id[..idx],
+                None => id,
+            };
+            writeln!(out, "-- run {} --", prefix)?;
             self.last_run = e.invocation.clone();
         }
         let when = e
@@ -2354,7 +2358,7 @@ async fn cmd_audit(
     if !json {
         println!("\n{total} {label}(s){}", since.map(|t| format!(" since {}", t.to_rfc3339())).unwrap_or_default());
     }
-    if unexplained && missing > 0 {
+    if missing > 0 {
         eprintln!("audit incomplete: {missing} host(s) did not return findings");
         return Ok(3);
     }

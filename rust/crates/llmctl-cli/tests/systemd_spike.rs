@@ -1380,7 +1380,6 @@ fn staged_upgrade_promotes_verifies_and_rolls_back() {
     let dir = tempfile::tempdir().unwrap();
     let wheelhouse = build_fakeengine_wheels(dir.path());
     let env1 = make_env(dir.path(), &wheelhouse, "1.0");
-    let env2 = make_env(dir.path(), &wheelhouse, "2.0");
     let port = free_port();
     let model = "spike/model";
 

@@ -62,19 +62,10 @@ fn python_interpreter_for(recipe: &PythonEnvRecipe, def: &WorkloadDefinition) ->
     execs
         .iter()
         .map(|c| c.path.as_str())
-        .chain(
-            def.unit
-                .name
-                .is_empty()
-                .then_some("")
-                .into_iter()
-                .map(|_| ""),
-        )
         .find(|p| {
             let base = p.rsplit('/').next().unwrap_or(p);
             base == "python" || base.starts_with("python3") || base.starts_with("python.")
         })
-        .filter(|p| !p.is_empty())
         .map(str::to_owned)
 }
 

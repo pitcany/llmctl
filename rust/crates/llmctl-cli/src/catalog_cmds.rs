@@ -307,6 +307,7 @@ pub async fn cmd_model_catalog(cli: &Cli, cmd: ModelCatalogCmd) -> Result<u8, Cl
                 println!("  deleted (catalog revision {}); its weights are not touched", resp.revision);
             } else if !resp.references.is_empty() {
                 println!("  still named by: {}; a delete is refused", resp.references.join(", "));
+                return Ok(4);
             } else if !applying {
                 println!("  dry run. Delete exactly this with --confirm {}", resp.confirm);
             }

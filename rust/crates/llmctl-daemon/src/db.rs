@@ -123,6 +123,9 @@ enum DbMsg {
     SetSeen(String, String, DateTime<Utc>, oneshot::Sender<Result<(), DbError>>),
     /// Keep `audit_seen` rows only for these workloads (inventory left one).
     PruneSeen(Vec<String>, oneshot::Sender<Result<(), DbError>>),
+    /// Mark a nonterminal operation as `cancel_requested` without touching its
+    /// phases/result/recovery columns (avoids clobbering concurrent executor writes).
+    RequestCancel(String, oneshot::Sender<Result<(), DbError>>),
 }
 
 /// One foreign-write finding (M5a, decision 1): a managed workload's
@@ -260,6 +263,12 @@ impl Db {
     pub async fn mutate_op(&self, id: &str, mutation: OpMutation) -> Result<(), DbError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::MutateOp(id.into(), mutation, tx))?;
+        rx.await.map_err(|_| DbError::Closed)?
+    }
+
+    pub async fn request_cancel(&self, id: &str) -> Result<(), DbError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::RequestCancel(id.into(), tx))?;
         rx.await.map_err(|_| DbError::Closed)?
     }
 
@@ -629,6 +638,22 @@ fn handle(conn: &mut Connection, msg: DbMsg) -> Result<(), Box<dyn std::error::E
                             .as_ref()
                             .map(|v| serde_json::to_string(v).unwrap_or_default()),
                         m.acknowledged as i64,
+                        Utc::now().to_rfc3339(),
+                    ],
+                )
+                .map(|_| ())
+                .map_err(DbError::from);
+            let _ = tx.send(out);
+        }
+        DbMsg::RequestCancel(id, tx) => {
+            let out = conn
+                .execute(
+                    "UPDATE operations SET status = ?2, updated_at = ?3
+                     WHERE id = ?1
+                       AND status IN ('\"admitted\"', '\"executing\"', '\"cancel_requested\"')",
+                    params![
+                        id,
+                        serde_json::to_string(&OpStatus::CancelRequested).unwrap_or_default(),
                         Utc::now().to_rfc3339(),
                     ],
                 )

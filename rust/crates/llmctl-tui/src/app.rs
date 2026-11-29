@@ -1480,7 +1480,7 @@ impl App {
     fn push_entry(&mut self, e: &LogEntry) {
         if e.invocation.is_some() && e.invocation != self.logs.last_run {
             let id = e.invocation.as_deref().unwrap_or_default();
-            self.logs.lines.push(format!("-- run {} --", &id[..id.len().min(8)]));
+            self.logs.lines.push(format!("-- run {} --", short(id)));
             self.logs.last_run = e.invocation.clone();
         }
         let when = self.fmt_time(e.timestamp, "%b %d %H:%M:%S");
@@ -1501,7 +1501,10 @@ pub fn op_active(op: &OperationView) -> bool {
 }
 
 pub fn short(id: &str) -> &str {
-    &id[..id.len().min(8)]
+    match id.char_indices().nth(8) {
+        Some((idx, _)) => &id[..idx],
+        None => id,
+    }
 }
 
 fn step(sel: &mut usize, n: usize, up: bool, down: bool) {
