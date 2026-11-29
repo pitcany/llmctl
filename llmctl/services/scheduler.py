@@ -890,9 +890,7 @@ class SchedulerService:
             )
         ).all()
         for record in records:
-            if record.status == SessionStatus.PLANNED and (record.launch_plan or {}).get(
-                "dry_run"
-            ):
+            if record.is_dry_run_plan:
                 continue
             if record.port:
                 ports.add(record.port)

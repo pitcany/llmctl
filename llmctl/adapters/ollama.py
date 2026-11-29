@@ -67,6 +67,8 @@ class OllamaAdapter(HttpRuntimeAdapter):
             return None
         return self._parse_models(data)
 
+    listing_key = "models"
+
     def _parse_models(self, data: object) -> list[Model]:
         """Parse the ``/api/tags`` payload into models."""
         if not isinstance(data, dict):

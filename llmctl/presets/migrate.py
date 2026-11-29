@@ -17,6 +17,7 @@ import stat
 import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -34,10 +35,18 @@ class ManifestError(Exception):
     """The manifest is missing or malformed."""
 
 
+class MigrationAction(StrEnum):
+    MOVE = "move"
+    IDENTICAL = "identical"
+    ALREADY_MIGRATED = "already-migrated"
+    COLLISION = "collision"
+    INVALID = "invalid"
+
+
 @dataclass(frozen=True)
 class Action:
     alias: str
-    action: str  # move|identical|already-migrated|collision|invalid
+    action: MigrationAction
     legacy: Path
     canonical: Path
 
@@ -78,7 +87,7 @@ def _validate(data: bytes) -> str | None:
 def _classify(legacy: Path, canonical: Path) -> Action:
     stem = legacy.stem
 
-    def act(alias: str, name: str) -> Action:
+    def act(alias: str, name: MigrationAction) -> Action:
         return Action(alias, name, legacy, canonical)
 
     if legacy.is_symlink():
@@ -87,35 +96,35 @@ def _classify(legacy: Path, canonical: Path) -> Action:
         except (OSError, RuntimeError):
             same = False
         if same and _is_real_file(canonical):
-            return act(stem, "already-migrated")
-        return act(stem, "invalid")
+            return act(stem, MigrationAction.ALREADY_MIGRATED)
+        return act(stem, MigrationAction.INVALID)
     if not legacy.is_file():
-        return act(stem, "invalid")
+        return act(stem, MigrationAction.INVALID)
     try:
         data = legacy.read_bytes()
     except OSError:
-        return act(stem, "invalid")
+        return act(stem, MigrationAction.INVALID)
     alias = _validate(data)
     if alias is None:
-        return act(stem, "invalid")
+        return act(stem, MigrationAction.INVALID)
 
     if canonical.is_symlink():
         try:
             target = canonical.resolve(strict=True)
         except (OSError, RuntimeError):
-            return act(alias, "move")  # broken link or cycle: no canonical real file
+            return act(alias, MigrationAction.MOVE)  # broken link or cycle: no canonical real file
         if target == legacy.resolve(strict=True):
-            return act(alias, "move")
-        return act(alias, "collision")
+            return act(alias, MigrationAction.MOVE)
+        return act(alias, MigrationAction.COLLISION)
     if not canonical.exists():
-        return act(alias, "move")
+        return act(alias, MigrationAction.MOVE)
     if canonical.is_file():
         try:
             same_bytes = canonical.read_bytes() == data
         except OSError:
             same_bytes = False
-        return act(alias, "identical" if same_bytes else "collision")
-    return act(alias, "collision")
+        return act(alias, MigrationAction.IDENTICAL if same_bytes else MigrationAction.COLLISION)
+    return act(alias, MigrationAction.COLLISION)
 
 
 def plan(legacy_dir: Path | None = None, canonical_dir: Path | None = None) -> list[Action]:
@@ -126,7 +135,7 @@ def plan(legacy_dir: Path | None = None, canonical_dir: Path | None = None) -> l
     for path in _iter_yaml_files(legacy_dir):
         canonical = canonical_dir / path.name
         if same_dir:
-            actions.append(Action(path.stem, "invalid", path, canonical))
+            actions.append(Action(path.stem, MigrationAction.INVALID, path, canonical))
         else:
             actions.append(_classify(path, canonical))
     return actions
@@ -218,12 +227,13 @@ def apply(legacy_dir: Path | None = None, canonical_dir: Path | None = None) -> 
     error: BaseException | None = None
     try:
         for a in actions:
-            if a.action not in ("move", "identical"):
+            if a.action not in (MigrationAction.MOVE, MigrationAction.IDENTICAL):
                 continue
             data = a.legacy.read_bytes()
             mode = stat.S_IMODE(a.legacy.stat().st_mode)
             before = _canonical_before(a.canonical)
-            _replace_with_file(a.canonical, data, mode)
+            if a.action == MigrationAction.MOVE:
+                _replace_with_file(a.canonical, data, mode)
             rel = os.path.relpath(os.path.realpath(a.canonical), os.path.realpath(a.legacy.parent))
             try:
                 _replace_with_symlink(a.legacy, rel)
@@ -248,16 +258,24 @@ def apply(legacy_dir: Path | None = None, canonical_dir: Path | None = None) -> 
         error = exc
     manifest = None
     if changes:
-        manifest = _write_manifest(
-            canonical_dir,
-            {
-                "version": MANIFEST_VERSION,
-                "created": datetime.now(UTC).isoformat(),
-                "canonical_dir": str(canonical_dir),
-                "legacy_dir": str(legacy_dir),
-                "changes": changes,
-            },
-        )
+        try:
+            manifest = _write_manifest(
+                canonical_dir,
+                {
+                    "version": MANIFEST_VERSION,
+                    "created": datetime.now(UTC).isoformat(),
+                    "canonical_dir": str(canonical_dir),
+                    "legacy_dir": str(legacy_dir),
+                    "changes": changes,
+                },
+            )
+        except OSError as exc:
+            _, skipped = _rollback_changes(changes)
+            if skipped:
+                raise ManifestError(
+                    f"manifest write failed and rollback skipped {skipped}"
+                ) from exc
+            raise
     if error is not None:
         raise error
     return ApplyResult(actions, manifest)
@@ -287,7 +305,10 @@ def _load_manifest(path: Path) -> list[dict[str, Any]]:
 
 def rollback(manifest: Path) -> tuple[list[str], list[str]]:
     """Undo a migration. Returns (restored aliases, skipped descriptions)."""
-    changes = _load_manifest(manifest)
+    return _rollback_changes(_load_manifest(manifest))
+
+
+def _rollback_changes(changes: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
     restored: list[str] = []
     skipped: list[str] = []
     for c in changes:

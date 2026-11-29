@@ -109,37 +109,34 @@ class RegistryService:
         for runtime in self.router.list_runtimes():
             adapter = self.router.get_adapter(runtime)
             try:
-                reachable, discovered = run_sync(self._probe(adapter))
+                discovered = run_sync(self._probe(adapter))
             except Exception:
-                reachable, discovered = False, []
+                discovered = None
+            if discovered is None:
+                continue
             # One commit per runtime, not per row: a scan of a few hundred
             # Ollama/HF entries was a few hundred fsyncs.
             for model in discovered:
                 self._upsert(model, commit=False)
             self.db.commit()
-            if reachable:
-                self._reconcile_missing(runtime, discovered)
+            self._reconcile_missing(runtime, discovered)
         return self.list_models()
 
     @staticmethod
-    async def _probe(adapter: RuntimeAdapter) -> tuple[bool, list[Model]]:
-        """Return ``(reachable, discovered)`` for a single adapter.
-
-        Health check and discovery run in the same coroutine. A runtime counts
-        as reachable only when health is OK *and* the discovery call itself
-        succeeded: HTTP adapters return ``[]`` on a failed listing just as for
-        an empty catalog, so treating a failed listing as "empty" would let
-        reconcile wrongly flag every model MISSING. When not reachable,
-        discovery results are discarded and ``[]`` is returned so reconcile is
-        skipped entirely.
-        """
+    async def _probe(adapter: RuntimeAdapter) -> list[Model] | None:
+        """Return a completed listing (possibly empty), or None when discovery failed."""
         health = await adapter.health_check()
         if health.state != HealthState.OK:
-            return False, []
+            return None
+        discover_listing = getattr(adapter, "discover_listing", None)
+        if discover_listing is not None:
+            listing = await discover_listing()
+            return listing.models if listing.complete else None
+        # Adapters implementing the original list-only interface.
         discovered = await adapter.discover_models()
         if getattr(adapter, "last_discovery_ok", True) is False:
-            return False, []
-        return True, discovered
+            return None
+        return discovered
 
     def _reconcile_missing(self, runtime: RuntimeName, discovered: list[Model]) -> None:
         """Flag auto-discovered models of ``runtime`` absent from ``discovered``.

@@ -231,10 +231,6 @@ class AddModelModal(ModalScreen[AddRequest | None]):
 
     BINDINGS = [("escape", "cancel", "Cancel")]
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._plan: AddPlan | None = None
-
     def compose(self) -> ComposeResult:
         with Vertical(id="add-dialog", classes="panel"):
             yield Static("[b]Add model[/b]", id="add-title")
@@ -251,32 +247,34 @@ class AddModelModal(ModalScreen[AddRequest | None]):
             yield Static("", id="add-preview")
             yield Static(_ADD_EXAMPLES, id="add-examples", classes="muted")
             with Horizontal(id="add-buttons"):
-                yield Button("Add", variant="success", id="add-submit")
+                yield Button("Add", variant="success", id="add-submit", disabled=True)
                 yield Button("Manual entry", id="add-manual")
                 yield Button("Cancel", variant="error", id="add-cancel")
 
-    def _replan(self) -> None:
+    def _replan(self) -> AddPlan | None:
         source = self.query_one("#add-source", Input).value
         engine = self.query_one("#add-engine", Select).value
         name = self.query_one("#add-name", Input).value.strip() or None
         preview = self.query_one("#add-preview", Static)
+        submit = self.query_one("#add-submit", Button)
+        submit.disabled = True
         if not source.strip():
-            self._plan = None
             preview.update("")
-            return
+            return None
         try:
-            self._plan = plan_add(
+            plan = plan_add(
                 source, None if engine in ("auto", Select.BLANK) else str(engine), name=name
             )
         except ModelOpsError as exc:
-            self._plan = None
             preview.update(f"[{C_ERR}]{esc(str(exc))}[/]")
-            return
-        label = _ENGINE_LABELS.get(self._plan.engine, self._plan.engine.value)
+            return None
+        label = _ENGINE_LABELS.get(plan.engine, plan.engine.value)
         preview.update(
-            f"[{C_OK}]→ {esc(label)}:[/] {esc(self._plan.summary)}\n"
-            f"[{C_MUTED}]same as: {esc(self._plan.command)}[/]"
+            f"[{C_OK}]→ {esc(label)}:[/] {esc(plan.summary)}\n"
+            f"[{C_MUTED}]same as: {esc(plan.command)}[/]"
         )
+        submit.disabled = False
+        return plan
 
     def on_input_changed(self, event: Input.Changed) -> None:
         self._replan()
@@ -296,13 +294,13 @@ class AddModelModal(ModalScreen[AddRequest | None]):
             self._submit()
 
     def _submit(self) -> None:
-        self._replan()
-        if self._plan is None:
+        plan = self._replan()
+        if plan is None:
             self.app.notify(
                 "Enter a source that shows a green preview first.", severity="error"
             )
             return
-        self.dismiss(AddRequest(plan=self._plan))
+        self.dismiss(AddRequest(plan=plan))
 
     def action_cancel(self) -> None:
         self.dismiss(None)

@@ -8,7 +8,7 @@ from textual.app import App, ComposeResult, SystemCommand
 from textual.binding import Binding
 from textual.screen import Screen
 
-from llmctl.tui._base import esc
+from llmctl.tui._base import action_screens, esc
 from llmctl.tui._modals import ConfirmActionModal, TextViewModal
 from llmctl.tui.screens_benchmarks import BenchmarksScreen
 from llmctl.tui.screens_dashboard import DashboardScreen
@@ -115,11 +115,6 @@ def help_text(screen: object, extra: Iterable[ScreenRow] = ()) -> str:
 
 class MissionControlApp(App[None]):
     """Terminal mission-control UI with live backend data binding."""
-
-    #: Action workers currently running, across every screen. Screen-level
-    #: ``_action_busy`` only knows about its own screen, but a launch started
-    #: on Presets must still be announced if the operator quits from Models.
-    _actions_in_flight: int = 0
 
     CSS = """
     Screen { background: #071113; color: #d8f3f0; }
@@ -330,7 +325,7 @@ class MissionControlApp(App[None]):
         yet brought vLLM up would leave the machine serving nothing, so say so
         before letting the operator walk away from it.
         """
-        if self._actions_in_flight:
+        if action_screens(self):
 
             def _on_close(confirmed: bool | None) -> None:
                 if confirmed:

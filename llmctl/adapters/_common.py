@@ -22,7 +22,7 @@ from pathlib import Path
 
 import httpx
 
-from llmctl.adapters.base import RuntimeAdapter, SpawnCallback
+from llmctl.adapters.base import ModelListing, RuntimeAdapter, SpawnCallback
 from llmctl.config import RuntimeConfig
 from llmctl.db import RuntimeName, SessionStatus, utcnow
 from llmctl.discovery import discover_filesystem_models
@@ -95,20 +95,26 @@ class HttpRuntimeAdapter(RuntimeAdapter):
 
     async def discover_models(self) -> list[Model]:
         """Discover models exposed by the HTTP runtime; empty when unavailable."""
+        return (await self.discover_listing()).models
+
+    listing_key = "data"
+
+    async def discover_listing(self) -> ModelListing:
+        """Return models and completeness from the same HTTP response."""
         ok, data, _ = await self._get_json(self.models_path)
-        self._last_discovery_ok = ok
-        if not ok or data is None:
-            return []
-        return self._parse_models(data)
+        rows = data.get(self.listing_key) if isinstance(data, dict) else None
+        models = self._parse_models(data) if ok and isinstance(rows, list) else []
+        complete = ok and isinstance(rows, list) and len(models) == len(rows)
+        self._last_discovery_ok = complete
+        return ModelListing(models, complete)
 
     @property
     def last_discovery_ok(self) -> bool:
         """Whether the most recent ``discover_models`` HTTP call succeeded.
 
         ``discover_models`` returns ``[]`` both when the listing endpoint is
-        unreachable/errors and when the catalog is genuinely empty. Callers
-        that must not treat a failed listing as an empty catalog (the scan
-        reconcile pass) consult this flag.
+        unavailable and when the catalog is empty. This property supports list-only callers.
+        Reconciliation uses the completeness returned by the same call.
         """
         return self._last_discovery_ok
 

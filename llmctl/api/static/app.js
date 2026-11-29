@@ -8,30 +8,26 @@
   var COLUMNS = ["#", "Model", "Engine", "Name", "Cards", "State", "Last load"];
 
   var pollTimer = null;
-  var pollInFlight = false;
+  var listPoll = "idle";
   var jobId = null;
   var lastDoneId = null;
   var jobBusy = false;
-  var refreshQueued = false;
   var jobTimer = null;
-  var jobRunning = false;
+  var memoryToken = null;
+  var tokenPrompt = null;
+  var errorSource = null;
   var servingCount = 0;
-  var confirmAction = null;
+  var confirmation = { phase: "closed" };
 
   // Shorthand lookup so the rest of the file stays readable.
-  function $(id) {
-    return document.getElementById(id);
-  }
+  function $(id) { return document.getElementById(id); }
 
   // Removes all children of a node.
-  function clear(node) {
-    while (node.firstChild) {
-      node.removeChild(node.firstChild);
-    }
-  }
+  function clear(node) { node.replaceChildren(); }
 
   // Reads the saved token; localStorage may throw when storage is blocked.
   function getToken() {
+    if (memoryToken !== null) { return memoryToken; }
     try { return window.localStorage.getItem(TOKEN_KEY) || ""; } catch (e) { return ""; }
   }
 
@@ -40,7 +36,8 @@
     try {
       if (value) { window.localStorage.setItem(TOKEN_KEY, value); }
       else { window.localStorage.removeItem(TOKEN_KEY); }
-    } catch (e) { /* storage blocked: the token will not be remembered */ }
+      memoryToken = null;
+    } catch (e) { memoryToken = value; }
     $("token-forget").hidden = !getToken();
   }
 
@@ -58,10 +55,9 @@
   }
 
   // Single entry point to the server; relative /swap paths keep it same-origin.
-  function api(method, path, body) {
+  function api(method, path, body, token) {
     if (path.indexOf("/swap") !== 0) { return Promise.reject(apiError("refusing non-/swap path", 0)); }
     var headers = { Accept: "application/json" };
-    var token = getToken();
     if (token) { headers["Authorization"] = "Bearer " + token; }
     var init = { method: method, headers: headers };
     if (body !== undefined && body !== null) {
@@ -85,8 +81,6 @@
     );
   }
 
-  // Who put the current message up: "list" (the 5 s poll) or "action".
-  var errorSource = null;
 
   // Shows a message in the alert area.
   function showError(message, source) {
@@ -96,8 +90,7 @@
     errorSource = source || "action";
   }
 
-  // Hides the alert area. With a source, only that source's message goes, so a
-  // successful poll does not wipe a 409 from Run before anyone reads it.
+  // A successful list poll clears only its own errors.
   function clearError(source) {
     if (source && errorSource !== source) { return; }
     var area = $("error-area");
@@ -106,8 +99,6 @@
     errorSource = null;
   }
 
-  // One shared promise, so concurrent 401s all resume on a single submit.
-  var tokenPrompt = null;
 
   // Asks for a token; resolves once the user submits one, so the caller can retry.
   function askForToken() {
@@ -132,8 +123,10 @@
 
   // Calls api(); on 401 shows the token form and retries after submit.
   function apiWithAuth(method, path, body) {
-    return api(method, path, body).catch(function (err) {
+    var token = getToken();
+    return api(method, path, body, token).catch(function (err) {
       if (err.status !== 401) { throw err; }
+      if (getToken() && token !== getToken()) { return apiWithAuth(method, path, body); }
       setToken("");
       showError("Authentication required: enter the API token.");
       return askForToken().then(function () {
@@ -212,17 +205,16 @@
   function actionCell(row, serving) {
     var td = el("td", null, "actions");
     if (serving) {
-      td.appendChild(button("Stop", function () { startStop({ name: row.name }); }, jobRunning));
+      td.appendChild(button("Stop", function () { startStop({ name: row.name }); }, actionsBusy()));
     } else {
-      td.appendChild(button("Run", function () { startRun(row.name); }, jobRunning));
+      td.appendChild(button("Run", function () { startRun(row.name); }, actionsBusy()));
     }
     return td;
   }
 
   var allRows = [];
 
-  // Redraws the table body from the /swap payload. Endpoints and aliases live
-  // in the Serving box only: repeating them here made serving rows four lines tall.
+  // Redraws the filtered table from the /swap payload.
   function renderRows(rows) {
     var q = ($("rows-filter").value || "").trim().toLowerCase();
     if (q) {
@@ -266,7 +258,7 @@
     });
     if (serving.length && gatewayUrl) { box.appendChild(copyLine("Gateway", gatewayUrl)); }
     servingCount = serving.length;
-    $("stop-all-btn").disabled = !serving.length || jobRunning;
+    $("stop-all-btn").disabled = !serving.length || actionsBusy();
   }
 
   // Shows lines in the confirm panel; with an action, the confirm button runs it.
@@ -275,17 +267,21 @@
     var go = $("confirm-run-btn");
     clear(body);
     lines.forEach(function (line) { body.appendChild(el("div", line)); });
-    confirmAction = action || null;
+    confirmation = { phase: action ? "ready" : "result", submit: action };
+    $("confirm-cancel-btn").disabled = false;
     go.textContent = label;
     go.hidden = !action;
     go.disabled = false;
     $("confirm-panel").hidden = false;
+    updateActions();
   }
 
   // Hides the confirm panel and forgets the pending action.
   function closeConfirm() {
-    confirmAction = null;
+    confirmation = { phase: "closed" };
+    $("confirm-cancel-btn").disabled = false;
     $("confirm-panel").hidden = true;
+    updateActions();
   }
 
   // Reports an action failure (409 busy, 404 unknown) in the error area.
@@ -296,17 +292,28 @@
 
   // Runs the pending action once; the button locks so a double click sends one request.
   function onConfirm() {
-    if (!confirmAction || $("confirm-run-btn").disabled) { return; }
+    if (confirmation.phase !== "ready" || actionsBusy()) { return; }
+    confirmation.phase = "submitting";
+    $("confirm-cancel-btn").disabled = true;
+    updateActions();
     $("confirm-run-btn").disabled = true;
-    confirmAction();
+    confirmation.submit();
   }
 
+  // Each preview owns its response until the operator cancels it or selects another.
+  function preview(path, body, render) {
+    if (actionsBusy()) { return; }
+    openConfirm(["Loading preview…"], "", null);
+    var pending = confirmation = { phase: "previewing" };
+    apiWithAuth("POST", path, body).then(function (data) {
+      if (confirmation === pending) { clearError(); render(data); }
+    }, function (err) { if (confirmation === pending) { failAction(err); } });
+  }
   // Dry-runs a swap and asks the user to confirm the preview.
   function startRun(name) {
-    apiWithAuth("POST", "/swap/run", { name: name, dry_run: true }).then(function (data) {
-      clearError();
+    preview("/swap/run", { name: name, dry_run: true }, function (data) {
       openConfirm(data.preview || [], "Run " + data.name, function () { confirmRun(name); });
-    }, failAction);
+    });
   }
 
   // Sends the real run: 202 opens the job panel, 200 means it already serves.
@@ -327,14 +334,13 @@
   // Dry-runs a stop for {name} or {all:true} and lists what it would free.
   function startStop(target) {
     var dry = Object.assign({ dry_run: true }, target);
-    apiWithAuth("POST", "/swap/stop", dry).then(function (data) {
-      clearError();
+    preview("/swap/stop", dry, function (data) {
       var lines = (data.items || []).map(function (i) {
         return i.label + " — frees cards " + i.cards;
       });
       if (!lines.length) { openConfirm(["Nothing is serving."], "", null); return; }
       openConfirm(lines, "Stop", function () { confirmStop(target); });
-    }, failAction);
+    });
   }
 
   // Sends the real stop, lists each result, then refreshes the list.
@@ -348,17 +354,16 @@
     }, failAction);
   }
 
+  // A submitted action and an attached job both own the write controls.
+  function actionsBusy() { return jobId !== null || confirmation.phase === "submitting"; }
   // Enables or disables every Run, Stop and Stop all button.
-  function setJobRunning(flag) {
-    jobRunning = flag;
+  function updateActions() {
+    var flag = actionsBusy();
     document.querySelectorAll("td.actions button").forEach(function (b) { b.disabled = flag; });
     $("stop-all-btn").disabled = flag || !servingCount;
   }
 
-  // Draws one job snapshot; returns true once the job has finished. The
-  // operation phase (§3C) says what the swap is doing, not just "running";
-  // phase_label/phase_hint are the TUI's words for it (describe_phase), so
-  // the browser and the terminal say the same thing.
+  // Draws the operation phase and returns true once the job has finished.
   function renderJob(job) {
     var running = job.status === "running";
     // No exit code = killed by a signal, or the server restarted mid-swap.
@@ -380,22 +385,24 @@
     if (id === null || jobBusy) { return; }
     jobBusy = true;
     apiWithAuth("GET", "/swap/jobs/" + encodeURIComponent(id)).then(function (job) {
+      if (id !== jobId) { return; }
       jobBusy = false;
-      if (id === jobId && renderJob(job)) {
+      if (renderJob(job)) {
         window.clearInterval(jobTimer);
         lastDoneId = id;
         jobId = null;
-        setJobRunning(false);
+        updateActions();
         refresh();
       }
     }, function (err) {
+      if (id !== jobId) { return; }
       jobBusy = false;
       showError(err.message);
       if (err.status === 404 && id === jobId) {
         window.clearInterval(jobTimer);
         lastDoneId = id;
         jobId = null;
-        setJobRunning(false);
+        updateActions();
       }
     });
   }
@@ -408,33 +415,30 @@
     $("job-panel").hidden = false;
     $("job-status").textContent = "running";
     $("job-log").textContent = "";
-    setJobRunning(true);
+    updateActions();
     pollJob();
     jobTimer = window.setInterval(pollJob, JOB_POLL_MS);
   }
 
+  // Consume one coalesced refresh after the current list request settles.
+  function finishRefresh() {
+    var queued = listPoll === "refreshQueued";
+    listPoll = "idle";
+    if (queued && !document.hidden) { refresh(); }
+  }
   // Fetches the list once and renders it; clears the error only on success.
   function refresh() {
-    if (pollInFlight) { refreshQueued = true; return Promise.resolve(); }
-    pollInFlight = true;
-    return apiWithAuth("GET", "/swap").then(
-      function (data) {
-        pollInFlight = false;
-        allRows = data.rows || [];
-        renderRows(allRows);
-        renderServing(data.rows || [], data.gateway_url);
-        clearError("list");
-        if (data.job && jobId === null && data.job.job_id !== lastDoneId) {
-          attachJob(data.job.job_id);
-        }
-        if (refreshQueued) { refreshQueued = false; refresh(); }
-      },
-      function (err) {
-        pollInFlight = false;
-        showError(err.message, "list");
-        if (refreshQueued) { refreshQueued = false; refresh(); }
+    if (listPoll !== "idle") { listPoll = "refreshQueued"; return Promise.resolve(); }
+    listPoll = "fetching";
+    return apiWithAuth("GET", "/swap").then(function (data) {
+      allRows = data.rows || [];
+      renderRows(allRows);
+      renderServing(data.rows || [], data.gateway_url);
+      clearError("list");
+      if (data.job && jobId === null && data.job.job_id !== lastDoneId) {
+        attachJob(data.job.job_id);
       }
-    );
+    }, function (err) { showError(err.message, "list"); }).finally(finishRefresh);
   }
 
   // Restarts the 5 s loop (and refreshes now); a hidden tab makes no requests.
@@ -450,7 +454,6 @@
   function init() {
     renderHeader();
     $("token-clear").addEventListener("click", function () { setToken(""); $("token-input").value = ""; });
-    // Forget: drop the saved token; the next poll's 401 brings the form back.
     $("token-forget").hidden = !getToken();
     $("token-forget").addEventListener("click", function () { setToken(""); refresh(); });
     $("refresh-btn").addEventListener("click", refresh);
@@ -458,7 +461,6 @@
     $("stop-all-btn").addEventListener("click", function () { startStop({ all: true }); });
     $("confirm-run-btn").addEventListener("click", onConfirm);
     $("confirm-cancel-btn").addEventListener("click", closeConfirm);
-    // Pauses polling while the tab is hidden and resumes when it is shown.
     document.addEventListener("visibilitychange", startPolling);
     startPolling();
   }

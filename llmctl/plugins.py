@@ -49,8 +49,9 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -145,6 +146,9 @@ class PluginRegistry:
 _registry: PluginRegistry | None = None
 
 
+_discovery_lock = threading.RLock()
+
+
 def load_plugins(
     *,
     eps: Sequence[Any] | None = None,
@@ -156,26 +160,37 @@ def load_plugins(
     cache.
     """
     global _registry
-    if _registry is not None:
-        return _registry
-    registry = PluginRegistry()
-    if os.environ.get(DISABLE_ENV, "").strip().lower() in {"none", "0", "off"}:
-        _registry = registry
-        return registry
+    with _discovery_lock:
+        if _registry is not None:
+            return _registry
+        # A registering plugin may ask for the registry. Only the loader thread
+        # sees this in-progress instance. Other callers wait for discovery.
+        _registry = PluginRegistry()
+        try:
+            if os.environ.get(DISABLE_ENV, "").strip().lower() not in {"none", "0", "off"}:
+                _discover(_registry, eps, stderr)
+            return _registry
+        except BaseException:
+            _registry = None
+            raise
+
+
+def _discover(registry: PluginRegistry, eps: Sequence[Any] | None, stderr: Logger | None) -> None:
     report = stderr or (lambda msg: print(msg, file=sys.stderr))
     if eps is None:
         eps = list(entry_points(group=ENTRY_POINT_GROUP))
     for ep in eps:
+        previous = {f.name: getattr(registry, f.name).copy() for f in fields(registry)}
         try:
             register = ep.load()
             register(registry)
         except Exception as exc:  # noqa: BLE001 - one bad plugin must not kill the CLI
+            for name, items in previous.items():
+                getattr(registry, name)[:] = items
             registry.failed.append((ep.name, f"{type(exc).__name__}: {exc}"))
             report(f"llmctl: plugin {ep.name!r} failed to load and was skipped: {exc}")
             continue
         registry.loaded.append(ep.name)
-    _registry = registry
-    return registry
 
 
 def registry() -> PluginRegistry:
@@ -186,7 +201,8 @@ def registry() -> PluginRegistry:
 def reset() -> None:
     """Forget loaded plugins (tests)."""
     global _registry
-    _registry = None
+    with _discovery_lock:
+        _registry = None
 
 
 @dataclass

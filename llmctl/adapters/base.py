@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from llmctl.schemas import AdapterStatus, LaunchPlan, Model, Session
 
@@ -30,6 +31,14 @@ CAPABILITY_KEYS = (
     "logs",
     "health_check",
 )
+
+
+@dataclass(frozen=True)
+class ModelListing:
+    """Models observed by one call and whether absence is authoritative."""
+
+    models: list[Model]
+    complete: bool
 
 
 class RuntimeAdapter(ABC):

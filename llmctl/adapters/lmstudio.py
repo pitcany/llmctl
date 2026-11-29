@@ -24,6 +24,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from llmctl.adapters._common import ClientFactory, HttpRuntimeAdapter
+from llmctl.adapters.base import ModelListing
 from llmctl.db import ModelStatus, RuntimeName
 from llmctl.schemas import Model
 
@@ -150,7 +151,7 @@ class LMStudioAdapter(HttpRuntimeAdapter):
         """OpenAI-compatible model listing endpoint."""
         return "/v1/models"
 
-    async def discover_models(self) -> list[Model]:
+    async def discover_listing(self) -> ModelListing:
         """Discover served models and attribute each to its LM Link device.
 
         The HTTP listing is the source of truth for *which* models exist (and
@@ -158,19 +159,20 @@ class LMStudioAdapter(HttpRuntimeAdapter):
         host. A failed enrichment leaves ``host`` unset rather than dropping or
         duplicating any model.
         """
-        models = await super().discover_models()
-        if not models:
-            return models
+        listing = await super().discover_listing()
+        if not listing.models:
+            return listing
         try:
             device_map = await asyncio.to_thread(self._device_map_fn)
         except Exception:
             device_map = {}
         if not device_map:
-            return models
-        return [
+            return listing
+        models = [
             model.model_copy(update={"host": device_map.get(model.name, model.host)})
-            for model in models
+            for model in listing.models
         ]
+        return ModelListing(models, listing.complete)
 
     async def list_loaded_models(self) -> list[Model] | None:
         """Return only models resident in memory, via ``GET /api/v0/models``.

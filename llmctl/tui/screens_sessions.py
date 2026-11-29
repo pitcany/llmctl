@@ -76,7 +76,7 @@ class SessionsScreen(DataScreen):
         yield Static(
             f"Sessions  -  [{C_MUTED}]x = stop, ctrl+r = restart, "
             f"c = cleanup (marks dead), shift+C = purge records[/]\n"
-            f"[{C_MUTED}]planned = recorded, never launched (dry run) · "
+            f"[{C_MUTED}]planned = preparing to launch or saved dry run · "
             f"starting = loading · degraded = process up, endpoint silent · "
             f"adopted = systemd owns it (stop it on Units)[/]",
             classes="panel safe",
@@ -97,8 +97,9 @@ class SessionsScreen(DataScreen):
     def fetch(self) -> Any:
         """Return sessions plus the tail of the highlighted session's log."""
         sessions = _data.get_sessions()
-        tail = _data.tail_log(self._tail_id) if self._tail_id else ""
-        return {"sessions": sessions, "tail": tail}
+        selected = self._tail_id
+        tail = _data.tail_log(selected) if selected else ""
+        return {"sessions": sessions, "tail_id": selected, "tail": tail}
 
     def render_data(self, data: Any) -> None:
         """Render the sessions table and the log pane."""
@@ -134,6 +135,8 @@ class SessionsScreen(DataScreen):
         log = self.query_one("#session-log", Static)
         if not self._tail_id:
             log.update(f"[{C_MUTED}]Highlight a session to view its log tail.[/]")
+        elif data.get("tail_id") != self._tail_id:
+            log.update(f"[{C_MUTED}]Loading the selected session log…[/]")
         elif not data["tail"]:
             log.update(
                 _last_change_line(sessions, self._tail_id)

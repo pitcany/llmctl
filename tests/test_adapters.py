@@ -118,3 +118,16 @@ def test_process_adapter_missing_command_fails() -> None:
     session = asyncio.run(adapter.start(plan))
     assert session.status == SessionStatus.FAILED
     assert session.error is not None
+
+
+def test_only_complete_ollama_listings_can_reconcile_absent_models() -> None:
+    payloads = iter([{"models": []}, {"error": "loading"}, {"models": [{"name": "one"}, {}]}])
+    adapter = OllamaAdapter(
+        client_factory=_factory(lambda _: httpx.Response(200, json=next(payloads)))
+    )
+    empty = asyncio.run(adapter.discover_listing())
+    unavailable = asyncio.run(adapter.discover_listing())
+    partial = asyncio.run(adapter.discover_listing())
+    assert empty.complete and not empty.models
+    assert not unavailable.complete and not unavailable.models
+    assert not partial.complete and [m.name for m in partial.models] == ["one"]

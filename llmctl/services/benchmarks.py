@@ -82,6 +82,22 @@ _DONE = object()
 
 
 @dataclass
+class _FirstTokenTiming:
+    started: float
+    generated_ms: float | None = None
+    content_ms: float | None = None
+
+    def observe(self, *, generated: bool, content: bool) -> None:
+        """Capture each first event once, sharing its timestamp when both arrive together."""
+        if (generated and self.generated_ms is None) or (content and self.content_ms is None):
+            elapsed_ms = round((time.perf_counter() - self.started) * 1000, 2)
+            if self.generated_ms is None:
+                self.generated_ms = elapsed_ms
+            if content and self.content_ms is None:
+                self.content_ms = elapsed_ms
+
+
+@dataclass
 class _Target:
     """A resolved live benchmark endpoint."""
 
@@ -961,8 +977,7 @@ class BenchmarkService:
                 "stream_options": {"include_usage": True},
             }
         start = time.perf_counter()
-        ttft: float | None = None
-        first_token: float | None = None
+        timing = _FirstTokenTiming(start)
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         usage: dict[str, object] = {}
@@ -980,13 +995,8 @@ class BenchmarkService:
                 delta = _extract_delta(payload)  # type: ignore[arg-type]
                 reasoning = _extract_reasoning(payload)  # type: ignore[arg-type]
                 generated = bool(delta or reasoning or _has_tool_delta(payload))  # type: ignore[arg-type]
-                if generated and first_token is None:
-                    # First *any* generated output: content, reasoning or a
-                    # tool call. TTFT below stays content-only.
-                    first_token = time.perf_counter() - start
+                timing.observe(generated=generated, content=bool(delta))
                 if delta:
-                    if ttft is None:
-                        ttft = time.perf_counter() - start
                     content_parts.append(delta)
                 if reasoning:
                     reasoning_parts.append(reasoning)
@@ -1013,10 +1023,8 @@ class BenchmarkService:
             "completion_tokens": completion,
             "token_count_source": token_source,
             "latency_ms": round(elapsed * 1000.0, 2),
-            "ttft_ms": round(ttft * 1000.0, 2) if ttft is not None else None,
-            "first_token_ms": (
-                round(first_token * 1000.0, 2) if first_token is not None else None
-            ),
+            "ttft_ms": timing.content_ms,
+            "first_token_ms": timing.generated_ms,
             "reasoning_chars": len("".join(reasoning_parts)),
         }
 

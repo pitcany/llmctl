@@ -22,6 +22,7 @@ from collections.abc import Callable
 from typing import Any, NamedTuple
 
 from llmctl.adapters._common import ProcessRuntimeAdapter
+from llmctl.adapters.base import ModelListing
 from llmctl.config import (
     ManagedUnitConfig,
     ManagedUnitsConfig,
@@ -209,6 +210,10 @@ class VLLMAdapter(ProcessRuntimeAdapter):
         return await super().health_check()
 
     async def discover_models(self) -> list[Model]:
+        """Return all observed models, including filesystem-only results."""
+        return (await self.discover_listing()).models
+
+    async def discover_listing(self) -> ModelListing:
         """Discover models by probing managed-unit ports first.
 
         Each served model is registered with ``runtime=vllm``,
@@ -259,7 +264,7 @@ class VLLMAdapter(ProcessRuntimeAdapter):
             models.append(fs_model)
 
         self._last_discovery_ok = any_unit_answered
-        return models
+        return ModelListing(models, any_unit_answered)
 
 
 def _default_http_get(url: str, timeout: float) -> Any:

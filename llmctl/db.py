@@ -318,6 +318,13 @@ class SessionRecord(SQLModel, table=True):
     stopped_at: datetime | None = None
     updated_at: datetime = Field(default_factory=utcnow)
 
+    @property
+    def is_dry_run_plan(self) -> bool:
+        """Return whether this PLANNED row is a saved preview."""
+        return self.status == SessionStatus.PLANNED and bool(
+            (self.launch_plan or {}).get("dry_run")
+        )
+
 
 class BenchmarkRecord(SQLModel, table=True):
     """Benchmark result history."""

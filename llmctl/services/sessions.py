@@ -122,22 +122,6 @@ _OWNED_PROBE_TIMEOUT_S = 3.0
 _PROBE_MAX_WORKERS = 8
 
 
-def _is_dry_run_planned(record: SessionRecord) -> bool:
-    """True for a PLANNED row left behind by a dry-run start.
-
-    A dry-run start records its plan (with ``dry_run: true``) and never
-    launches a process, so nothing ever transitions the row out of
-    ``PLANNED`` — without special handling it reserves its endpoint
-    forever. A *real* start also passes through PLANNED, but only for the
-    instants before ``_launch_record`` moves it to STARTING, and its plan
-    carries ``dry_run: false`` — those rows must never be treated as stale.
-    """
-    if record.status != SessionStatus.PLANNED:
-        return False
-    plan = record.launch_plan or {}
-    return bool(plan.get("dry_run"))
-
-
 class AdoptError(ValueError):
     """Raised when an adopt request cannot be honored.
 
@@ -367,14 +351,12 @@ class SessionService:
             if record.kind == SessionKind.ADOPTED
             else _OWNED_PROBE_TIMEOUT_S
         )
-        served = self._probe(record.endpoint_url, timeout)
-        if served is None and record.status == SessionStatus.RUNNING:
-            # Debounce, for OWNED and ADOPTED alike: one slow/failed answer
-            # under load must not demote a healthy RUNNING session (for an
-            # adopted row that means STOPPED and dropped from routing); only
-            # two consecutive failures do.
+        attempts = 2 if record.status == SessionStatus.RUNNING else 1
+        for _ in range(attempts):
             served = self._probe(record.endpoint_url, timeout)
-        return served
+            if served is not None:
+                return served
+        return None
 
     def _reconcile_owned(self, record: SessionRecord, served: list[str] | None) -> int:
         """Reconcile one active OWNED record; return 1 if it changed.
@@ -629,7 +611,7 @@ class SessionService:
         planned = self.db.exec(
             select(SessionRecord).where(SessionRecord.status == SessionStatus.PLANNED)
         ).all()
-        stale_records.extend(r for r in planned if _is_dry_run_planned(r))
+        stale_records.extend(r for r in planned if r.is_dry_run_plan)
 
         host = self.settings.scheduler.default_host
         freed_ports: list[int] = []
@@ -996,7 +978,7 @@ class SessionService:
             # dry-run start records the endpoint URL without launching,
             # and adopting on top would silently fork the routing.
             if prior.status in _ADOPT_BLOCKING_STATES:
-                if _is_dry_run_planned(prior):
+                if prior.is_dry_run_plan:
                     remedy = (
                         "It is a leftover dry-run plan (nothing was launched); "
                         "clear it with `llmctl cleanup --remove-stale` and retry."

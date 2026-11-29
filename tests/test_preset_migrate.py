@@ -188,3 +188,24 @@ def test_broken_canonical_symlink_is_move(dirs):
     assert not (canon / "a.yaml").is_symlink()
     assert run("--rollback", json.loads(r.stdout)["manifest"]).exit_code == 0
     assert os.readlink(canon / "a.yaml") == "does-not-exist.yaml"
+
+
+def test_manifest_write_failure_restores_completed_moves(dirs, monkeypatch) -> None:
+    from llmctl.presets import migrate
+
+    legacy, canon = dirs
+    src = legacy / "a.yaml"
+    src.write_text(_doc("a"))
+    target = canon / "a.yaml"
+    canon.mkdir(parents=True)
+    target.symlink_to(src)
+
+    def disk_full(*args: object) -> Path:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(migrate, "_write_manifest", disk_full)
+    with pytest.raises(OSError, match="disk full"):
+        migrate.apply(legacy, canon)
+    assert not src.is_symlink()
+    assert src.read_text() == _doc("a")
+    assert target.is_symlink() and target.resolve() == src.resolve()

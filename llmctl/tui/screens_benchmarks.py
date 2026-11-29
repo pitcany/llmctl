@@ -307,9 +307,7 @@ class BenchmarksScreen(DataScreen):
         if result is None:
             self.app.notify("Benchmark not found.", severity="warning")
             return
-        baseline = next(
-            (r for r in data if r.id == self._baseline_id), None
-        ) if self._baseline_id else None
+        baseline = self._baseline_for(data)
         self.app.push_screen(
             BenchmarkInspectModal(
                 f"Benchmark: {result.name}", self._inspect_lines(result, baseline)

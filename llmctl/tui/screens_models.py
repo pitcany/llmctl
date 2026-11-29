@@ -91,7 +91,7 @@ class ModelsScreen(DataScreen):
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         """Track the highlighted model by id and refresh the detail panel."""
         row = event.cursor_row
-        if 0 <= row < len(self._ids):
+        if row == event.data_table.cursor_row and 0 <= row < len(self._ids):
             self._anchor_id = self._ids[row]
             self._update_detail()
 
@@ -188,6 +188,7 @@ class ModelsScreen(DataScreen):
     def render_data(self, data: Any) -> None:
         """Render the filtered table, anchored to the selected model id."""
         self._last_data = data
+        self._sync_engine_options(data["models"])
         models = [m for m in data["models"] if self._matches(m)]
         missing_ids: set[str] = data.get(
             "missing_ids",
@@ -201,7 +202,6 @@ class ModelsScreen(DataScreen):
         table.clear()
         self._ids = []
         self._meta = {}
-        self._sync_engine_options(data["models"])
         anchored_row: int | None = None
         for model in models:
             mid = model.id or ""
@@ -240,12 +240,14 @@ class ModelsScreen(DataScreen):
                 "No models match — clear the filter, a to add one, ctrl+s to scan",
                 "-", "-", "-", "-", "-", "-",
             )
-        if anchored_row is not None and 0 <= anchored_row < len(self._ids):
-            table.move_cursor(row=anchored_row)
-        elif self._ids and 0 <= cursor < len(self._ids):
-            table.move_cursor(row=cursor)
-        elif self._ids:
-            table.move_cursor(row=0)
+        if self._ids:
+            selected = anchored_row if anchored_row is not None else (
+                cursor if 0 <= cursor < len(self._ids) else 0
+            )
+            self._anchor_id = self._ids[selected]
+            table.move_cursor(row=selected)
+        else:
+            self._anchor_id = None
         self._update_detail()
 
     def _sync_engine_options(self, models: Any) -> None:

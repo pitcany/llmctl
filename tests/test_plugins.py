@@ -79,6 +79,17 @@ def test_a_broken_plugin_is_skipped_and_reported_not_fatal() -> None:
     assert reported and "bad" in reported[0]
 
 
+def test_failed_registration_rolls_back_hooks_and_recursive_lookup() -> None:
+    def broken(reg: PluginRegistry) -> None:
+        assert plugins.registry() is reg
+        reg.commands.append(lambda app: None)
+        raise ValueError("incomplete")
+
+    reg = load_plugins(eps=[_EntryPoint("broken", broken)])
+    assert reg.commands == []
+    assert reg.failed == [("broken", "ValueError: incomplete")]
+
+
 def test_llmctl_plugins_none_disables_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LLMCTL_PLUGINS", "none")
     calls: list[str] = []

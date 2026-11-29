@@ -11,6 +11,7 @@ records zero samples and :meth:`summary` returns ``None`` aggregates.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import dataclass, field
@@ -58,6 +59,7 @@ class GPUSampler:
             raise ValueError("interval_s must be > 0")
         self.interval_s = interval_s
         self._samples: list[GPUSample] = []
+        self._lifecycle = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -75,20 +77,25 @@ class GPUSampler:
 
     def start(self) -> None:
         """Spawn the polling thread if NVML is available; otherwise no-op."""
-        if self._thread is not None:
-            return
-        self._thread = threading.Thread(
-            target=self._run, name="llmctl-gpu-sampler", daemon=True
-        )
-        self._thread.start()
+        with self._lifecycle:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            thread = threading.Thread(target=self._run, name="llmctl-gpu-sampler", daemon=True)
+            thread.start()
+            self._thread = thread
 
     def stop(self) -> None:
-        """Signal the polling thread to exit and join it."""
-        if self._thread is None:
-            return
-        self._stop.set()
-        self._thread.join(timeout=self.interval_s * 3 + 1.0)
-        self._thread = None
+        """Signal shutdown, retaining the worker until its current NVML call finishes."""
+        with self._lifecycle:
+            if self._thread is None:
+                return
+            self._stop.set()
+            self._thread.join(timeout=self.interval_s * 3 + 1.0)
+            if self._thread.is_alive():
+                logging.getLogger(__name__).warning("GPU sampler still waiting for NVML")
+            else:
+                self._thread = None
 
     @property
     def samples(self) -> list[GPUSample]:

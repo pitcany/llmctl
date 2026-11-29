@@ -43,12 +43,15 @@ def esc(value: object) -> str:
     return escape(str(value))
 
 
+def action_screens(app: Any) -> set[Screen]:
+    """Return screens currently running a write in this Textual app."""
+    if not hasattr(app, "_action_screens"):
+        app._action_screens = set()
+    return app._action_screens
+
+
 class DataScreen(Screen[None]):
     """Screen that fetches data off-thread and renders on the UI thread."""
-
-    #: True while an action worker is in flight. A class-level default so
-    #: subclasses that never call ``DataScreen.__init__`` still read False.
-    _action_busy: bool = False
 
     def on_mount(self) -> None:
         """Mount hook, kept so subclasses can extend it via ``super()``.
@@ -126,7 +129,9 @@ class DataScreen(Screen[None]):
         Data refreshes are deliberately not covered: they use their own
         worker group, so the screen keeps updating while an action runs.
         """
-        if self._action_busy:
+        app = self.app
+        active = action_screens(app)
+        if self in active:
             self.notify(
                 "An action is already running on this screen. Wait for it to "
                 "finish.",
@@ -135,9 +140,7 @@ class DataScreen(Screen[None]):
             )
             return
 
-        app = self.app  # captured here; self.app is unreliable once the app stops
-        self._action_busy = True
-        app._actions_in_flight = getattr(app, "_actions_in_flight", 0) + 1
+        active.add(self)
 
         def _worker() -> None:
             try:
@@ -151,20 +154,18 @@ class DataScreen(Screen[None]):
                 except Exception as exc:
                     self._on_ui(app, self._notify_error, exc, "Action failed")
             finally:
-                # Must clear on every path, or the screen is inert until restart.
-                self._action_busy = False
-                app._actions_in_flight = max(
-                    0, getattr(app, "_actions_in_flight", 1) - 1
-                )
+                self._on_ui(app, active.discard, self)
 
         # A daemon thread, not run_worker(thread=True): Textual thread workers
         # run on the event loop's default executor, which asyncio.run joins on
         # the way out with a 300s grace period. A launch waits up to 300s for
         # readiness, so quitting during one left the shell dead for minutes
         # with the UI already gone. Daemon threads are not joined at exit.
-        threading.Thread(
-            target=_worker, name="llmctl-tui-action", daemon=True
-        ).start()
+        try:
+            threading.Thread(target=_worker, name="llmctl-tui-action", daemon=True).start()
+        except RuntimeError as exc:
+            active.discard(self)
+            self._notify_error(exc, "Action failed")
 
     @staticmethod
     def _on_ui(app: Any, fn: Any, *args: Any) -> None:
