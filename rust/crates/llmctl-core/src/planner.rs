@@ -13,6 +13,33 @@ use crate::plan::{OpKind, Plan, PlanStep};
 /// becomes an adapter setting when real engines land).
 pub const DEFAULT_READINESS_TIMEOUT_SECS: u64 = 120;
 
+/// A lifecycle plan (restart, unload, load) needs its target observed
+/// running; every other observed state is a named refusal. The
+/// `Some(Running)` arm is unreachable while the guard stands — kept so a
+/// future `ProcessState` variant fails to compile here instead of
+/// silently reporting "not observed".
+fn require_running(
+    observations: &[Observation],
+    target: &WorkloadName,
+) -> Result<(), CoreError> {
+    let state = observations
+        .iter()
+        .find(|o| &o.workload == target)
+        .map(|o| o.process);
+    if state == Some(ProcessState::Running) {
+        return Ok(());
+    }
+    Err(CoreError::NotRunning {
+        workload: target.to_string(),
+        state: match state {
+            Some(ProcessState::Stopped) => "stopped",
+            Some(ProcessState::Unknown) => "state unknown",
+            Some(ProcessState::Running) | None => "not observed",
+        }
+        .into(),
+    })
+}
+
 /// Conflicting workloads for a run of `target`: running (per observation),
 /// not the target itself, and holding at least one of the target's GPUs.
 /// A two-GPU plan accounts for both cards and other consumers.
@@ -494,21 +521,7 @@ pub fn plan_restart_with(
     if inventory.workload(target).is_none() {
         return Err(CoreError::UnknownWorkload(target.to_string()));
     }
-    let state = observations
-        .iter()
-        .find(|o| &o.workload == target)
-        .map(|o| o.process);
-    if state != Some(ProcessState::Running) {
-        return Err(CoreError::NotRunning {
-            workload: target.to_string(),
-            state: match state {
-                Some(ProcessState::Stopped) => "stopped",
-                Some(ProcessState::Unknown) => "state unknown",
-                Some(ProcessState::Running) | None => "not observed",
-            }
-            .into(),
-        });
-    }
+    require_running(observations, target)?;
     let mut plan = plan_run_with(inventory, observations, target, keep_neighbours)?;
     plan.kind = OpKind::Restart;
     Ok(plan)
@@ -595,21 +608,7 @@ pub fn plan_unload(
             reason: format!("unload needs one model name, not {model:?}"),
         });
     }
-    let state = observations
-        .iter()
-        .find(|o| &o.workload == target)
-        .map(|o| o.process);
-    if state != Some(ProcessState::Running) {
-        return Err(CoreError::NotRunning {
-            workload: target.to_string(),
-            state: match state {
-                Some(ProcessState::Stopped) => "stopped",
-                Some(ProcessState::Unknown) => "state unknown",
-                Some(ProcessState::Running) | None => "not observed",
-            }
-            .into(),
-        });
-    }
+    require_running(observations, target)?;
     Ok(Plan {
         id: OperationId::generate(),
         kind: OpKind::Unload,
@@ -671,21 +670,7 @@ pub fn plan_load(
             reason: "keep_alive 0 unloads immediately; that is what `unload` is for".into(),
         });
     }
-    let state = observations
-        .iter()
-        .find(|o| &o.workload == target)
-        .map(|o| o.process);
-    if state != Some(ProcessState::Running) {
-        return Err(CoreError::NotRunning {
-            workload: target.to_string(),
-            state: match state {
-                Some(ProcessState::Stopped) => "stopped",
-                Some(ProcessState::Unknown) => "state unknown",
-                Some(ProcessState::Running) | None => "not observed",
-            }
-            .into(),
-        });
-    }
+    require_running(observations, target)?;
     Ok(Plan {
         id: OperationId::generate(),
         kind: OpKind::Load,

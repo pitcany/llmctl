@@ -58,8 +58,6 @@ const ROUTER_ONLY: &[&str] = &[
     "models-autoload",
     "no-models-autoload",
 ];
-/// Preset-only keys (not command-line arguments).
-const PRESET_ONLY: &[&str] = &["load-on-startup", "stop-timeout", "dedup-cache-models"];
 
 // ---- records -----------------------------------------------------------------------
 
@@ -1310,11 +1308,6 @@ impl LlamaLane {
         }
         f
     }
-}
-
-/// Keys llama.cpp reads only from a preset, never as flags.
-pub fn is_preset_only(key: &str) -> bool {
-    PRESET_ONLY.contains(&key)
 }
 
 #[cfg(test)]

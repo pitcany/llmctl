@@ -69,7 +69,11 @@ fn engine_packages(kind: &EngineKind) -> &'static [&'static str] {
     }
 }
 
-fn is_system_path(path: &str) -> bool {
+/// System path prefixes (Linux and macOS): a path under one of these is
+/// the OS's or distribution's own, not a project's. Shared by lane pins
+/// (shell lines also name `/dev/null`, `/System` binaries) and engine
+/// version checks (a workload's exec path).
+pub(crate) fn is_system_path(path: &str) -> bool {
     ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/System", "/dev", "/proc"]
         .iter()
         .any(|p| path == *p || path.starts_with(&format!("{p}/")))

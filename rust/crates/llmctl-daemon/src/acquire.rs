@@ -78,15 +78,6 @@ pub async fn free_bytes(path: &Path) -> Option<u64> {
     Some(avail_kib * 1024)
 }
 
-fn kind_name(kind: StoreKind) -> &'static str {
-    match kind {
-        StoreKind::HfCache => "hf_cache",
-        StoreKind::Directory => "directory",
-        StoreKind::Ollama => "ollama",
-        StoreKind::Lmstudio => "lmstudio",
-    }
-}
-
 pub async fn stores(state: &AppState) -> StoresResponse {
     let inv = state.ops.inventory().await;
     let mut out = Vec::new();
@@ -94,7 +85,7 @@ pub async fn stores(state: &AppState) -> StoresResponse {
         let path = Path::new(&s.path);
         out.push(StoreView {
             name: s.name.clone(),
-            kind: kind_name(s.kind).into(),
+            kind: s.kind.name().into(),
             path: s.path.clone(),
             reserve_gib: s.reserve_gib,
             workload: s.workload.as_ref().map(|w| w.to_string()),
@@ -178,7 +169,7 @@ pub async fn acquire(
         return Err(OpsError::Invalid(format!(
             "{source} cannot go into store {} (kind {})",
             store.name,
-            kind_name(store.kind)
+            store.kind.name()
         )));
     }
     let workload: WorkloadName = match (&req.for_workload, &store.workload) {

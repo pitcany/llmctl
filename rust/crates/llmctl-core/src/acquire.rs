@@ -24,6 +24,18 @@ pub enum StoreKind {
     Lmstudio,
 }
 
+impl StoreKind {
+    /// The kind's wire name, as store declarations and the catalog spell it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            StoreKind::HfCache => "hf_cache",
+            StoreKind::Directory => "directory",
+            StoreKind::Ollama => "ollama",
+            StoreKind::Lmstudio => "lmstudio",
+        }
+    }
+}
+
 /// A place model weights live, declared in the inventory. Stores are
 /// separate records from engines: removing an engine never removes
 /// weights (design decision 5).
