@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use llmctl_client::catalog::{
-    CatalogListResponse, CatalogModel, PresetListResponse, PresetSummary, ScanFound, ScanResponse,
+    CatalogListResponse, CatalogModel, PresetListResponse, PresetSummary, ScanFound, ScanResponse, StrataVariant,
 };
 use llmctl_client::wire::{
     AuditFinding, EngineReport, LogEntry, LogSource, OpStatus, OperationView, PlanResponse,
@@ -424,12 +424,13 @@ pub enum RunRow<'a> {
 pub enum CatalogRow<'a> {
     Model { host: &'a str, model: &'a CatalogModel, stale: bool },
     Found { host: &'a str, found: &'a ScanFound, stale: bool },
+    Strata { host: &'a str, variant: &'a StrataVariant, state: &'static str },
 }
 
 impl CatalogRow<'_> {
     pub fn host(&self) -> &str {
         match self {
-            CatalogRow::Model { host, .. } | CatalogRow::Found { host, .. } => host,
+            CatalogRow::Model { host, .. } | CatalogRow::Found { host, .. } | CatalogRow::Strata { host, .. } => host,
         }
     }
 }
@@ -596,6 +597,18 @@ impl App {
         let mut rows = Vec::new();
         for h in &self.catalog {
             if let Ok(c) = &h.result {
+                let mut variants = Vec::new();
+                for variant in &c.strata {
+                    let serving = !self.host_stale(&h.host) && variant.workloads.iter().any(|w| {
+                        self.workload_on(&h.host, w).filter(|service| hosts::engine_kind(service) == "strata")
+                            .and_then(crate::search::verified_model)
+                            .is_some_and(|id| Some(id) == variant.served_name.as_deref())
+                    });
+                    let state = if serving { "Serving" } else if variant.configs.is_empty() { "Needs setup" } else { "Configured" };
+                    variants.push((!serving, CatalogRow::Strata { host: &h.host, variant, state }));
+                }
+                variants.sort_by_key(|(inactive, _)| *inactive);
+                rows.extend(variants.into_iter().map(|(_, row)| row));
                 for m in &c.models {
                     rows.push(CatalogRow::Model { host: &h.host, model: m, stale: self.host_stale(&h.host) });
                 }
@@ -608,14 +621,19 @@ impl App {
                 }
             }
         }
+        let query = self.catalog_query.to_lowercase();
         rows.retain(|r| match r {
+            CatalogRow::Strata { host, variant, state } => ["strata", host, state, &variant.weights]
+                .into_iter().chain(variant.pack.as_deref()).chain(variant.served_name.as_deref())
+                .chain(variant.configs.iter().chain(&variant.workloads).map(String::as_str))
+                .any(|v| v.to_lowercase().contains(&query)),
             CatalogRow::Model { model, .. } => [&model.name, model.source.as_ref().unwrap_or(&model.name)]
                 .iter()
-                .any(|v| v.to_lowercase().contains(&self.catalog_query.to_lowercase())),
+                .any(|v| v.to_lowercase().contains(&query)),
             CatalogRow::Found { found, .. } => found
                 .source
                 .to_lowercase()
-                .contains(&self.catalog_query.to_lowercase()),
+                .contains(&query),
         });
         rows
     }
@@ -1077,11 +1095,13 @@ impl App {
                 enum Picked {
                     Model { host: String },
                     Found { host: String, found: ScanFound, stale: bool },
+                    Strata { host: String },
                     None,
                 }
                 let rows = self.catalog_rows();
                 let picked = match rows.get(self.catalog_sel) {
                     Some(CatalogRow::Model { host, .. }) => Picked::Model { host: host.to_string() },
+                    Some(CatalogRow::Strata { host, .. }) => Picked::Strata { host: host.to_string() },
                     Some(CatalogRow::Found { host, found, stale }) => Picked::Found {
                         host: host.to_string(),
                         found: (*found).clone(),
@@ -1097,6 +1117,7 @@ impl App {
                     // A scan with `add` false is a read: allowed even
                     // read-only (`R`, which records, stays off).
                     (KeyCode::Char('s'), Picked::Model { host, .. })
+                    | (KeyCode::Char('s'), Picked::Strata { host })
                     | (KeyCode::Char('s'), Picked::Found { host, .. }) => {
                         self.message = Some(format!("{host}: scanning the stores…"));
                         vec![Request::ModelScan { host }]

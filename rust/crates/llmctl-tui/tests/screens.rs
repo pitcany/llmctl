@@ -85,6 +85,7 @@ fn base_app() -> App {
         HostResult {
             host: "workstation".into(),
             result: Ok(llmctl_client::catalog::CatalogListResponse {
+                strata: vec![],
                 host: "workstation".into(),
                 host_names: vec!["yannik-desktop".into()],
                 revision: 1,
@@ -100,6 +101,7 @@ fn base_app() -> App {
         HostResult {
             host: "m5".into(),
             result: Ok(llmctl_client::catalog::CatalogListResponse {
+                strata: vec![],
                 host: "m5".into(),
                 host_names: vec!["Yanniks-MacBook-Pro.local".into()],
                 revision: 1,
@@ -539,4 +541,43 @@ fn catalog_advertises_only_the_service_enter_will_open() {
         assert_eq!(selected.workload.as_deref(), Some("vllm-engine"));
         assert_eq!(selected.name, "qwen38-unc");
     }
+}
+
+#[test]
+fn strata_catalog_at_80x25_distinguishes_weights_behind_one_served_id() {
+    use llmctl_client::catalog::StrataVariant;
+    let id = "qwen3.8-flash-next-strata";
+    let mut app = base_app();
+    app.screen = Screen::Catalog;
+    app.catalog_query = "strata".into();
+    let mut status = workstation_status();
+    status.workloads = vec![workload("flash", "Running", "Ready", "running", Some(id))];
+    status.workloads[0].engine_kind = Some("strata".into());
+    app.hosts[0] = snapshot("workstation", status.clone(), true);
+    let variant = |name: &str, config: bool, linked: bool| StrataVariant {
+        weights: format!("/models/{name}.gguf"),
+        pack: None,
+        served_name: config.then(|| id.into()),
+        configs: config.then(|| format!("/strata/{name}.json")).into_iter().collect(),
+        workloads: linked.then(|| "flash".into()).into_iter().collect(),
+    };
+    app.catalog[0].result.as_mut().unwrap().strata = vec![
+        variant("atomic-ad427", true, false),
+        variant("unsloth-ud-q4_k_xl", true, true),
+        variant("never-run", false, false),
+    ];
+    let frame = render(&app, 80, 25);
+    for expected in ["Serving     unsloth-ud-q4_k_xl", "Configured  atomic-ad427", "Needs setup never-run", id] {
+        assert!(frame.contains(expected), "{frame}");
+    }
+    app.catalog_query = "atomic".into();
+    assert_eq!(app.catalog_rows().len(), 1);
+    assert!(render(&app, 80, 25).contains("Weights   /models/atomic-ad427.gguf"));
+    app.catalog_query = id.into();
+    assert_eq!(app.catalog_rows().len(), 2);
+    app.hosts[0] = stale_snapshot("workstation", status.clone());
+    assert!(!render(&app, 80, 25).contains("Serving     unsloth"));
+    status.workloads[0].served_model_verified = false;
+    app.hosts[0] = snapshot("workstation", status, true);
+    assert!(!render(&app, 80, 25).contains("Serving     unsloth"));
 }

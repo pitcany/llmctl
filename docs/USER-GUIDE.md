@@ -427,6 +427,20 @@ its host, service and current state. Inspection sends no operation.
 Use **/** to search the fleet when the model is absent from Serving.
 Press **Esc** to return. **d** opens the separate host and service controls.
 
+### Browse local Strata variants
+
+Press **m** to open **Catalog**. Press **/**, type `strata`, and press **Enter**.
+Each host lists its local variants, including weights you have never run.
+To compare the workstation's Atomic and Unsloth variants, search for
+`qwen3.8-flash-next-strata`. Select a row to see its weight path and model ID.
+
+- **Serving** means the linked service reports ready and verifies that exact ID.
+- **Configured** means a local Strata launch config points to the weights.
+- **Needs setup** means Catalog found local weights without a usable launch config.
+
+Catalog reads the host's Strata install directories, model libraries and
+declared model stores. Browsing sends no service operation.
+
 ### Take one llama.cpp model offline
 
 Open **Hosts** with **d**. Select **llama.cpp** on the intended host and press

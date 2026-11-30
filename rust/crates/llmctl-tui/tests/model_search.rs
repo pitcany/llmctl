@@ -209,6 +209,7 @@ fn slash_starts_a_new_search_and_empty_catalog_has_no_record_action() {
     press(&mut app, KeyCode::Char('m'));
     app.catalog = vec![llmctl_tui::app::HostResult {
         host: "workstation".into(), result: Ok(llmctl_client::catalog::CatalogListResponse {
+            strata: vec![],
             host: "workstation".into(), host_names: vec![], revision: 1, models: vec![], disabled_hidden: 0,
             unmapped: 0, profiles: 0,
         }),

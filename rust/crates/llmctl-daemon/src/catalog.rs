@@ -130,6 +130,7 @@ pub async fn list(state: &AppState, all: bool) -> Result<CatalogListResponse, Ca
     let total = store.models.len();
     let models: Vec<CatalogModel> = store.models.into_iter().filter(|m| all || m.enabled).collect();
     Ok(CatalogListResponse {
+        strata: Vec::new(),
         host: host_id(state),
         host_names: store.host_names,
         revision: store.revision,

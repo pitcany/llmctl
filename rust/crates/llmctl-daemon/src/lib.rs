@@ -22,6 +22,7 @@ pub mod api;
 pub mod api_m5c;
 pub mod audit;
 pub mod catalog;
+mod strata_catalog;
 pub mod app;
 mod control_socket;
 pub mod coord;

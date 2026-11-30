@@ -240,7 +240,7 @@ impl Worker {
             Request::RefreshCatalog { hosts } => {
                 let res = self
                     .per_host(hosts, |api, limit| async move {
-                        bounded(limit, api.catalog_models(true)).await
+                        bounded(limit, api.browse_catalog()).await
                     })
                     .await;
                 self.send(Msg::Catalog(res));

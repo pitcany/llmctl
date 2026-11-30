@@ -212,9 +212,13 @@ pub fn run_key(row: &RunRow<'_>) -> (String, bool, String) {
     }
 }
 
-pub fn catalog_key(row: &CatalogRow<'_>) -> (String, bool, String) {
+pub(crate) fn catalog_key(row: &CatalogRow<'_>) -> (String, u8, Vec<String>) {
     match row {
-        CatalogRow::Model { host, model, .. } => (host.to_string(), false, model.id.clone()),
-        CatalogRow::Found { host, found, .. } => (host.to_string(), true, found.path.clone()),
+        CatalogRow::Model { host, model, .. } => (host.to_string(), 0, vec![model.id.clone()]),
+        CatalogRow::Found { host, found, .. } => (host.to_string(), 1, vec![found.path.clone()]),
+        CatalogRow::Strata { host, variant, .. } => (
+            host.to_string(), 2, vec![variant.weights.clone(), variant.pack.clone().unwrap_or_default(),
+                variant.served_name.clone().unwrap_or_default()],
+        ),
     }
 }

@@ -567,6 +567,7 @@ impl AgentApi for Fake {
     }
     fn catalog_models(&self, all: bool) -> BoxFut<'_, CatalogListResponse> {
         fake!(self, format!("catalog all={all}"), Ok(CatalogListResponse {
+            strata: vec![],
             host: self.host.clone(),
             host_names: vec![self.host.clone()],
             revision: 1,

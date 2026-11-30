@@ -155,6 +155,8 @@ impl From<CatalogError> for M5cError {
 struct ListQuery {
     #[serde(default)]
     all: Option<String>,
+    #[serde(default)]
+    strata: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -167,7 +169,13 @@ async fn catalog_list(
     Query(q): Query<ListQuery>,
 ) -> Result<Json<cat::CatalogListResponse>, M5cError> {
     let all = q.all.as_deref().is_some_and(|v| v != "0" && v != "false");
-    Ok(Json(crate::catalog::list(&state, all).await?))
+    let mut result = crate::catalog::list(&state, all).await?;
+    if q.strata {
+        let inventory = state.ops.inventory().await;
+        result.strata = tokio::task::spawn_blocking(move || crate::strata_catalog::discover(&inventory))
+            .await.map_err(|err| CatalogError::Io(err.to_string()))?;
+    }
+    Ok(Json(result))
 }
 
 async fn catalog_show(

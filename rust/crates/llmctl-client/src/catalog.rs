@@ -242,7 +242,20 @@ impl ControlClient {
 pub use llmctl_core::catalog::{CatalogModel, RowOutcome, RowReport};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrataVariant {
+    /// Local weights and optional companion pack identify the variant on this host.
+    pub weights: String,
+    pub pack: Option<String>,
+    pub served_name: Option<String>,
+    pub configs: Vec<String>,
+    /// Services whose launch command explicitly names one of these configs.
+    pub workloads: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogListResponse {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strata: Vec<StrataVariant>,
     pub host: String,
     /// Names the registry knows this host by (from imports).
     pub host_names: Vec<String>,
@@ -446,6 +459,10 @@ pub struct ScanResponse {
 impl ControlClient {
     pub async fn catalog_models(&self, all: bool) -> Result<CatalogListResponse, ClientError> {
         self.get_json(if all { "/v1/catalog/models?all=1" } else { "/v1/catalog/models" }).await
+    }
+
+    pub async fn browse_catalog(&self) -> Result<CatalogListResponse, ClientError> {
+        self.get_json("/v1/catalog/models?all=1&strata=true").await
     }
 
     pub async fn catalog_model(&self, model: &str) -> Result<CatalogModel, ClientError> {

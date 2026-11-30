@@ -1115,6 +1115,20 @@ fn wrapped_height(lines: &[Line<'_>], width: u16) -> usize {
 
 // ---- Catalog ------------------------------------------------------------
 
+fn strata_label(variant: &llmctl_client::catalog::StrataVariant) -> String {
+    let path = std::path::Path::new(variant.pack.as_ref().unwrap_or(&variant.weights));
+    let mut name = path.file_name().and_then(|s| s.to_str()).unwrap_or(&variant.weights);
+    if name == "pack" {
+        name = path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or(name);
+    }
+    let stem = name.strip_suffix(".gguf").unwrap_or(name);
+    let short = stem.rsplit_once("-00001-of-").map_or(stem, |(base, _)| base);
+    match &variant.served_name {
+        Some(id) => format!("{short} · {id}"),
+        None => short.to_owned(),
+    }
+}
+
 fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
     let parts = Layout::default()
         .direction(Direction::Vertical)
@@ -1131,7 +1145,11 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
         match &h.result {
             Err(e) => items.push(ListItem::new(Line::styled(format!("{}: {e}", h.host), STALE))),
             Ok(c) => {
-                let mut tail = format!("rev {} · {} models", c.revision, c.models.len());
+                let mut tail = if c.strata.is_empty() {
+                    format!("rev {} · {} models", c.revision, c.models.len())
+                } else {
+                    format!("{} saved · {} Strata variants", c.models.len(), c.strata.len())
+                };
                 if c.disabled_hidden > 0 {
                     tail.push_str(&format!(" · {} disabled", c.disabled_hidden));
                 }
@@ -1142,6 +1160,19 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
                     Span::styled(format!("{:<12}", h.host), BOLD),
                     Span::styled(format!(" {tail}"), line_style),
                 ])));
+                let variants = rows.iter().filter_map(|row| match row {
+                    CatalogRow::Strata { host, variant, state } if *host == h.host => Some((variant, state)),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                if !variants.is_empty() {
+                    items.push(ListItem::new(Line::styled(format!("  [Strata · {} local variants]", variants.len()), BOLD)));
+                }
+                for (variant, state) in variants {
+                    let label = strata_label(variant);
+                    let style = if *state == "Serving" { GOOD } else { line_style };
+                    selectable.push(items.len());
+                    items.push(ListItem::new(Line::styled(format!("    {state:<11} {label}"), style)));
+                }
                 let mut last_store: Option<String> = None;
                 for m in &c.models {
                     if !rows.iter().any(
@@ -1204,8 +1235,13 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
         items.push(ListItem::new(Line::styled(format!(" {title}"), BOLD)));
         items.extend(lines.into_iter().map(ListItem::new));
     }
+    let section = if app.catalog.iter().any(|h| h.result.as_ref().is_ok_and(|c| !c.strata.is_empty())) {
+        "local models"
+    } else {
+        "stored models"
+    };
     let title = format!(
-        " Catalog · stored models ({}){} · / Search [{}] ",
+        " Catalog · {section} ({}){} · / Search [{}] ",
         rows.len(),
         stale_note(app),
         app.catalog_query
@@ -1256,6 +1292,25 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
                 out.push(Line::styled(format!("{k}: {v}"), DIM));
             }
             out
+        }
+        Some(CatalogRow::Strata { host, variant, state }) => {
+            let mut detail = vec![
+                Line::styled(format!("{host} · Strata · {state}"), BOLD),
+                Line::raw(match &variant.served_name {
+                    Some(id) => format!("Model ID  {id}"),
+                    None => "Local weights · add a Strata launch config to serve this variant".into(),
+                }),
+            ];
+            if !variant.workloads.is_empty() {
+                detail.push(Line::raw(format!("Service   {}", variant.workloads.join(", "))));
+            }
+            detail.push(Line::raw(format!("Weights   {}", variant.weights)));
+            match variant.configs.as_slice() {
+                [path] => detail.push(Line::raw(format!("Config    {path}"))),
+                configs if configs.len() > 1 => detail.push(Line::raw(format!("{} launch configs for these weights and model ID", configs.len()))),
+                _ => {}
+            }
+            detail
         }
         Some(CatalogRow::Found { host, found, .. }) => vec![
             Line::styled(format!("{host} · scanned weight"), BOLD),

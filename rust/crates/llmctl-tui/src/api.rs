@@ -117,6 +117,9 @@ pub trait AgentApi: Send + Sync {
     fn preset_run(&self, req: PresetRunRequest) -> BoxFut<'_, PresetRunResponse>;
     /// This host's catalog records (every one with `all`).
     fn catalog_models(&self, all: bool) -> BoxFut<'_, CatalogListResponse>;
+    fn browse_catalog(&self) -> BoxFut<'_, CatalogListResponse> {
+        self.catalog_models(true)
+    }
     /// Enable or disable one record.
     fn model_enable(&self, req: ModelEnableRequest) -> BoxFut<'_, ModelWriteResponse>;
     /// Record one weight the scan found.
@@ -223,6 +226,9 @@ impl AgentApi for ClientApi {
     }
     fn catalog_models(&self, all: bool) -> BoxFut<'_, CatalogListResponse> {
         call!(self.0.catalog_models(all))
+    }
+    fn browse_catalog(&self) -> BoxFut<'_, CatalogListResponse> {
+        call!(self.0.browse_catalog())
     }
     fn model_enable(&self, req: ModelEnableRequest) -> BoxFut<'_, ModelWriteResponse> {
         call!(self.0.model_enable(&req))
