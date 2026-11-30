@@ -343,9 +343,21 @@ fn env_matches(active: &str, rendered: &str) -> bool {
     pl::diff_env(active, rendered).is_empty()
 }
 
-/// The render of `p` for `def` (port = the workload's port).
+/// Render a preset with the selected workload's port and assigned GPUs.
 pub fn render_for(p: &Preset, def: &WorkloadDefinition) -> Result<String, PresetsError> {
-    let defaults = vllm_defaults()?;
+    let mut defaults = vllm_defaults()?;
+    if !def.gpus.is_empty() {
+        let tp = p.tensor_parallel_size as usize;
+        if tp > def.gpus.len() {
+            return Err(PresetsError::Refused(format!(
+                "preset {} requests {tp} GPUs but {} has only {} GPU(s) assigned",
+                p.alias, def.name, def.gpus.len(),
+            )));
+        }
+        defaults.gpus = Some(
+            def.gpus.iter().take(tp).map(|gpu| gpu.index.to_string()).collect::<Vec<_>>().join(","),
+        );
+    }
     let spec = pl::launch_spec(p, &defaults, Some(i64::from(def.port)));
     pl::render_vllm_env(&spec, &launcher_env(Some(def))).map_err(PresetsError::Refused)
 }
@@ -786,6 +798,43 @@ pub async fn settle(state: &AppState, req: &PresetSettleRequest) -> Result<Prese
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render_gpu_fixture(cards: &[u32], tp: i64) -> Result<String, PresetsError> {
+        let preset = serde_json::from_value(serde_json::json!({
+            "alias": "awq", "served_name": "awq", "model_id": "/models/awq",
+            "quantization": "awq", "vllm_quantization_flag": "compressed-tensors",
+            "tensor_parallel_size": tp, "max_model_len": 131072, "python_root": "/opt/vllm",
+        })).unwrap();
+        let gpus: Vec<_> = cards.iter()
+            .map(|index| serde_json::json!({"host": "workstation", "index": index}))
+            .collect();
+        let workload = serde_json::from_value(serde_json::json!({
+            "name": "vllm-engine2", "engine": "systemd", "engine_kind": "vllm",
+            "model": "awq", "gpus": gpus, "port": 8010,
+            "unit": {"scope": "user", "name": "vllm-engine2.service"},
+            "authority": {"kind": "systemd_unit", "scope": "user", "unit": "vllm-engine2.service"},
+        })).unwrap();
+        render_for(&preset, &workload)
+    }
+
+    #[test]
+    fn preset_render_uses_workload_gpu_order() {
+        for (cards, tp, expected) in [
+            (&[1][..], 1, "CUDA_VISIBLE_DEVICES=1"),
+            (&[0, 1][..], 2, "CUDA_VISIBLE_DEVICES=0,1"),
+            (&[3, 1][..], 2, "CUDA_VISIBLE_DEVICES=3,1"),
+            (&[3, 1][..], 1, "CUDA_VISIBLE_DEVICES=3"),
+        ] {
+            let rendered = render_gpu_fixture(cards, tp).unwrap();
+            assert!(rendered.lines().any(|line| line == expected), "expected {expected}");
+        }
+    }
+
+    #[test]
+    fn preset_render_refuses_tensor_parallelism_above_the_workload_gpu_count() {
+        let error = render_gpu_fixture(&[1], 2).unwrap_err();
+        assert!(error.to_string().contains("only 1 GPU"));
+    }
 
     #[test]
     fn profile_names_skip_working_files() {
