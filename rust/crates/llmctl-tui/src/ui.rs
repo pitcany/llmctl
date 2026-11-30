@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
+use crate::app::serving::ServingRow;
 use crate::app::hosts::{HostRow, engine_label, model_server};
 use crate::app::{op_active, short, App, CatalogRow, Modal, PreviewPlan, Progress, RunRow, Screen, WatchStatus};
 
@@ -124,7 +125,9 @@ fn action_hints(app: &App) -> &'static str {
     use crate::search::Browse;
     match app.screen {
         _ if app.editing => "Type to filter · Backspace erase · Enter finish",
-        Screen::Serving => "/ Find a model · d browse engines and services · ↑↓ scroll · r refresh",
+        Screen::Serving if matches!(app.serving_rows().iter().filter(|r| r.key().is_some()).nth(app.serving_sel), Some(ServingRow::Model { .. })) =>
+            "↑↓ select · Enter inspect model · / Find a model · d services · r refresh",
+        Screen::Serving => "↑↓ browse · / Find a model · d services · r refresh",
         Screen::Run if app.browse == Browse::Models => {
             "/ search · ↑↓ variant · Enter choose host · b service controls"
         }
@@ -275,49 +278,37 @@ fn host_header(app: &App, h: &crate::fleet::HostSnapshot) -> Line<'static> {
 }
 
 fn draw_serving(f: &mut Frame, app: &App, area: Rect) {
+    let width = area.width.saturating_sub(2);
+    let height = area.height.saturating_sub(2);
     let mut lines = Vec::new();
-    if app.hosts.is_empty() {
-        lines.push(Line::styled("Contacting fleet agents…", DIM));
-    }
-    for host in &app.hosts {
-        lines.push(Line::styled(host.name.clone(), BOLD));
-        if host.is_stale() {
-            lines.push(Line::styled("  Host offline · current models unknown", STALE));
-            continue;
-        }
-        let mut count = 0;
-        for w in host.shown().into_iter().flat_map(|s| &s.workloads) {
-            if w.process.eq_ignore_ascii_case("stopped") && !w.observation_unknown { continue; }
-            let kind = crate::app::hosts::engine_kind(w);
-            let service = &w.name;
-            if w.observation_unknown || !w.process.eq_ignore_ascii_case("running") {
-                lines.push(Line::styled(format!("  {service} · service state unknown"), DIM));
-            } else if model_server(kind) {
-                let reports = app.service_models.get(&host.name);
-                let loaded = reports.and_then(|r| r.get(service)).and_then(|r| r.loaded.as_ref());
-                match loaded {
-                    Some(ids) if ids.is_empty() => continue,
-                    Some(ids) => for id in ids {
-                        lines.push(Line::raw(format!("  {id} · loaded · {service}")));
-                    },
-                    None => {
-                        let state = if reports.is_some() { "load state unavailable" } else { "checking loaded models…" };
-                        lines.push(Line::styled(format!("  {service} · {state}"), DIM));
-                    }
-                }
-            } else if let Some(id) = crate::search::verified_model(w) {
-                lines.push(Line::raw(format!("  {id} · verified ready · {service}")));
-            } else {
-                lines.push(Line::styled(format!("  {service} · {} · served model unverified", w.readiness), DIM));
+    let mut entry_index = 0;
+    let mut line_offset = 0u16;
+    let mut selected_line = None;
+    for row in app.serving_rows() {
+        let selected = row.key().is_some() && entry_index == app.serving_sel;
+        if row.key().is_some() { entry_index += 1; }
+        if selected { selected_line = Some(line_offset); }
+        let marker = if selected { "→ " } else { "  " };
+        let line = match row {
+            ServingRow::Host(host) => Line::styled(host, BOLD),
+            ServingRow::Notice { text, .. } => Line::styled(format!("{marker}{text}"), if selected { SEL } else { DIM }),
+            ServingRow::Model { id, state, service, .. } => {
+                Line::styled(format!("{marker}{id} · {state} · {service}"), if selected { SEL } else { Style::default() })
             }
-            count += 1;
-        }
-        if count == 0 { lines.push(Line::styled("  No models reported serving", DIM)); }
+        };
+        let wrapped = Paragraph::new(line.clone()).wrap(Wrap { trim: false }).line_count(width);
+        line_offset = line_offset.saturating_add(wrapped.min(u16::MAX as usize) as u16);
+        lines.push(line);
     }
+    if lines.is_empty() { lines.push(Line::styled("Contacting fleet agents…", DIM)); }
+    let max_scroll = line_offset.saturating_sub(height);
+    let mut scroll = app.serving_scroll.get().min(max_scroll);
+    if let Some(y) = selected_line {
+        scroll = scroll.clamp(y.saturating_sub(height.saturating_sub(1)), y);
+    }
+    app.serving_scroll.set(scroll);
     let body = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let max = body.line_count(area.width.saturating_sub(2)).saturating_sub(area.height.saturating_sub(2) as usize);
-    app.serving_max.set(max.min(u16::MAX as usize) as u16);
-    f.render_widget(body.block(boxed(" Serving models by host ".into())).scroll((app.serving_scroll.min(app.serving_max.get()), 0)), area);
+    f.render_widget(body.block(boxed(" Serving models by host ".into())).scroll((scroll, 0)), area);
 }
 
 fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
@@ -1388,11 +1379,8 @@ pub fn plan_lines(p: &PlanResponse, host: &str) -> Vec<Line<'static>> {
 fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
     let (title, lines): (String, Vec<Line>) = match m {
         Modal::ModelInfo { model, host, service } => {
-            let target = app.variant_hosts(model).into_iter().find(|t| t.inspect && t.host == *host && t.workload.as_deref() == Some(service));
-            let state = match target {
-                Some(t) if !t.stale => t.state,
-                _ => "Current model state unavailable".into(),
-            };
+            let state = app.inspected_state(host, service, model)
+                .unwrap_or_else(|| "Current model state unavailable".into());
             (" Model information · read only ".into(), vec![
                 Line::styled(model.clone(), BOLD), Line::raw(format!("Host  {host}")),
                 Line::raw(format!("Service  {service}")), Line::raw(format!("State  {state}")),
@@ -1487,17 +1475,19 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                                     service, (!ids.is_empty()).then_some(ids.as_slice()),
                                 ))));
                             }
-                            l.push(Line::raw("Wait asks new routed requests to retry and waits for zero active."));
-                            l.push(Line::raw("If counts are unavailable, Wait holds. Interrupt can cut requests."));
-                            l.push(Line::raw("Direct requests bypass the gate and may be cut."));
+                            let observed = match impact.routed_requests {
+                                Some(0) => "The router sees no active requests.".to_owned(),
+                                Some(1) => "The router sees 1 active request.".to_owned(),
+                                Some(n) => format!("The router sees {n} active requests."),
+                                None => "The active request count is unknown. Wait holds until it is known.".to_owned(),
+                            };
+                            l.push(Line::styled(observed, BOLD));
+                            l.push(Line::raw("Wait lets requests through the router finish before switching."));
+                            l.push(Line::raw("New routed requests to affected services must retry."));
+                            l.push(Line::raw("The router cannot see requests sent straight to the service."));
+                            l.push(Line::raw("Even with Wait, those direct requests can be interrupted."));
+                            l.push(Line::raw("Interrupt can also cut off active routed requests."));
                         }
-                        l.push(Line::raw(format!(
-                            "Active requests: {} routed · direct traffic unknown",
-                            impact
-                                .routed_requests
-                                .map(|n| n.to_string())
-                                .unwrap_or_else(|| "unknown".into())
-                        )));
                         let eta = match (
                             impact.recent_seconds.iter().min(),
                             impact.recent_seconds.iter().max(),

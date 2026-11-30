@@ -335,6 +335,7 @@ def scenario(root: Path, stack: ExitStack) -> None:
     def tm(*args):
         return subprocess.check_output([*tmux, *args], text=True, env=env)
 
+    tui_command = "exec " + shlex.join([str(BIN), "--data-dir", str(root), "tui"])
     tm(
         "new-session",
         "-d",
@@ -344,7 +345,7 @@ def scenario(root: Path, stack: ExitStack) -> None:
         "80",
         "-y",
         "25",
-        "exec " + shlex.join([str(BIN), "--data-dir", str(root), "tui"]),
+        tui_command,
     )
     stack.callback(subprocess.run, [*tmux, "kill-server"], stderr=subprocess.DEVNULL)
 
@@ -462,7 +463,7 @@ def scenario(root: Path, stack: ExitStack) -> None:
     for field in (
         "Going offline",
         "Starting on",
-        "Active requests",
+        "The router sees no active requests.",
         "Until verified ready",
         "Wait and switch",
     ):
@@ -674,7 +675,7 @@ def scenario(root: Path, stack: ExitStack) -> None:
     keys("d")
     stop_preview()
     keys("Escape")
-    see("stop vendor: not admitted")
+    see("Stop canceled. No operation was sent.")
     assert operations() == before
     for model in old_models:
         running_on("vendor", model)
@@ -708,6 +709,25 @@ def scenario(root: Path, stack: ExitStack) -> None:
         sibling_pid = starting_state()
         before = operations()
         stream = begin_stream("vendor-route")
+        # The fixture changed outside the TUI. Start each operator session
+        # after the reset so its first inventory reflects this scenario.
+        tm("respawn-pane", "-k", "-t", "fleet", tui_command)
+        see("model-a · loaded · vendor")
+        if not fail_readiness:
+            see("model-b · loaded · vendor")
+            keys("Home")
+            see("→ model-a · loaded · vendor")
+            keys("Down")
+            see("→ model-b · loaded · vendor")
+            keys("Enter")
+            see("Model information · read only")
+            see("│model-b ")
+            see("Host  workstation")
+            see("Service  vendor")
+            see("State  Loaded")
+            keys("Escape")
+            see("→ model-b · loaded · vendor")
+            assert operations() == before and stream.is_alive()
         keys("w", "/", "R", "e", "p", "l", "a", "c", "e", "m", "e", "n", "t", "Enter")
         see("Replacement/Chat")
         keys("Enter")
@@ -715,15 +735,27 @@ def scenario(root: Path, stack: ExitStack) -> None:
         keys("Enter")
         see("Starting on workstation: Replacement/Chat")
         see("vendor · model-a, model-b")
-        see("Active requests: 1 routed")
+        see("The router sees 1 active request.")
+        see("Wait lets requests through the router finish before switching.")
+        see("The router cannot see requests sent straight to the service.")
+        see("Even with Wait, those direct requests can be interrupted.")
         see("vendor-side · side-model")
         see("agent attempts rollback")
+        assert tm("display-message", "-p", "-t", "fleet", "#{pane_width}x#{pane_height}").strip() == "80x25"
         assert "record intent" not in screen() and "Enter preview" not in screen()
         keys("d")
         see("Execution details")
         see("STOP TARGETS")
         keys("d")
         see("Expected to stay available")
+        if not fail_readiness:
+            keys("Escape")
+            see("Switch canceled. No operation was sent.")
+            assert operations() == before and stream.is_alive()
+            assert request("vendor-route").is_success
+            sibling_still_running(sibling_pid)
+            keys("Enter")
+            see("The router sees 1 active request.")
         if fail_readiness:
             # The target times out after 1s. The rollback gets 5s to start
             # the old service, so the same delay only fails the target.

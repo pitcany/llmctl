@@ -293,3 +293,32 @@ fn a_late_manager_report_is_searchable_and_its_loss_cannot_arm_another_service()
     press(&mut app, KeyCode::Down);
     assert!(matches!(press(&mut app, KeyCode::Enter).as_slice(), [Request::Plan { host, workload, .. }] if host == "workstation" && workload == "dedicated"));
 }
+
+#[test]
+fn serving_inspection_tracks_the_exact_service_across_refreshes() {
+    let mut app = App::new(vec!["workstation".into()], false);
+    // Both services report the same verified ID. An old Run filter must not
+    // affect inspection from Serving.
+    app.query = "unrelated".into();
+    let update = |services: &[&str]| {
+        let mut status = workstation_status();
+        status.workloads = services.iter().map(|s| {
+            workload(s, "Running", "Ready", "running", Some("Shared/Chat"))
+        }).collect();
+        Msg::Hosts(vec![snapshot("workstation", status, true)])
+    };
+    app.on_msg(update(&["first", "second"]), Instant::now());
+    press(&mut app, KeyCode::Down);
+    app.on_msg(update(&["second", "first"]), Instant::now());
+    assert!(render(&app, 80, 25).contains("→ Shared/Chat · verified ready · second"));
+    assert!(press(&mut app, KeyCode::Enter).is_empty());
+    let info = render(&app, 80, 25);
+    for text in ["Model information · read only", "Service  second", "State  Running · Ready"] {
+        assert!(info.contains(text), "{info}");
+    }
+    app.on_msg(update(&["first"]), Instant::now());
+    assert!(render(&app, 80, 25).contains("Current model state unavailable"));
+    press(&mut app, KeyCode::Esc);
+    assert!(press(&mut app, KeyCode::Enter).is_empty());
+    assert!(app.modal.is_none());
+}

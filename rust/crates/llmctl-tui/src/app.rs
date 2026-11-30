@@ -25,6 +25,9 @@ use crate::search::{catalog_key, run_key, Browse};
 #[path = "hosts.rs"]
 pub mod hosts;
 
+#[path = "serving.rs"]
+pub(crate) mod serving;
+
 #[path = "navigation.rs"]
 mod navigation;
 
@@ -439,8 +442,8 @@ pub struct App {
     pub host_order: Vec<String>,
     pub hosts: Vec<HostSnapshot>,
     pub hosts_sel: usize,
-    pub serving_scroll: u16,
-    pub serving_max: std::cell::Cell<u16>,
+    pub serving_sel: usize,
+    pub serving_scroll: std::cell::Cell<u16>,
     pub service_models: BTreeMap<String, BTreeMap<String, hosts::ModelList>>,
     pub open_engine: Option<(String, String)>,
     engine_generation: u64,
@@ -504,8 +507,8 @@ impl App {
             host_order,
             hosts: Vec::new(),
             hosts_sel: 0,
-            serving_scroll: 0,
-            serving_max: Default::default(),
+            serving_sel: 0,
+            serving_scroll: Default::default(),
             service_models: BTreeMap::new(),
             open_engine: None,
             engine_generation: 0,
@@ -927,16 +930,7 @@ impl App {
         );
         match self.screen {
             Screen::Serving => {
-                self.serving_scroll = self.serving_scroll.min(self.serving_max.get());
-                self.serving_scroll = match key.code {
-                    KeyCode::Home => 0,
-                    KeyCode::End => self.serving_max.get(),
-                    KeyCode::PageDown => self.serving_scroll.saturating_add(10),
-                    KeyCode::PageUp => self.serving_scroll.saturating_sub(10),
-                    _ if down => self.serving_scroll.saturating_add(1),
-                    _ if up => self.serving_scroll.saturating_sub(1),
-                    _ => self.serving_scroll,
-                };
+                self.serving_key(key.code);
                 Vec::new()
             }
             Screen::Hosts => self.host_key(key.code, now),
@@ -1419,10 +1413,13 @@ impl App {
                         vec![req]
                     }
                     (_, _, true) => {
-                        self.message = Some(match &alias {
-                            Some(a) => format!("preset {a}: not admitted"),
-                            None => format!("{kind} {workload}: not admitted"),
-                        });
+                        let action = match kind {
+                            OpKind::Run => "Switch",
+                            OpKind::Stop => "Stop",
+                            OpKind::Restart => "Restart",
+                            _ => "Preview",
+                        };
+                        self.message = Some(format!("{action} canceled. No operation was sent."));
                         Vec::new()
                     }
                     _ => {
@@ -1512,10 +1509,25 @@ impl App {
                 .map(|m| (String::new(), false, m, false))
                 .collect(),
         };
+        let serving = |app: &Self| app.serving_rows().iter().filter_map(|r| {
+            r.key().map(|(h, s, m)| (h.to_owned(), s.map(str::to_owned), m.map(str::to_owned)))
+        }).collect::<Vec<_>>();
+        let old_serving = serving(self);
         let old = (hosts(self), runs(self), cats(self), models(self));
         let sels = (self.hosts_sel, self.run_sel, self.catalog_sel, self.model_sel);
         let initial_models = self.engine_initial_selection && matches!(&msg, Msg::EngineModels { generation, .. } if *generation == self.engine_generation);
         let requests = self.apply_msg(msg, now);
+        let new_serving = serving(self);
+        let selected_was_notice = old_serving.get(self.serving_sel).is_some_and(|k| k.2.is_none());
+        let first_model = new_serving.iter().position(|k| k.2.is_some());
+        let restored = restore(&old_serving, self.serving_sel, &new_serving);
+        self.serving_sel = if self.serving_sel != usize::MAX && old_serving.iter().all(|k| k.2.is_none()) {
+            first_model.unwrap_or(restored.min(new_serving.len().saturating_sub(1)))
+        } else if restored == usize::MAX && selected_was_notice {
+            first_model.unwrap_or(0)
+        } else {
+            restored
+        };
         self.hosts_sel = restore(&old.0, sels.0, &hosts(self));
         if initial_models {
             self.hosts_sel = 0;
@@ -1525,6 +1537,7 @@ impl App {
         self.catalog_sel = restore(&old.2, sels.2, &cats(self));
         self.model_sel = restore(&old.3, sels.3, &models(self));
         let lost = match self.screen {
+            Screen::Serving => self.serving_sel == usize::MAX,
             Screen::Hosts => self.hosts_sel == usize::MAX,
             Screen::Run if self.browse == Browse::Workloads => self.run_sel == usize::MAX,
             Screen::Run => self.model_sel == usize::MAX,

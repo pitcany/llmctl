@@ -422,10 +422,9 @@ not shown after a reload; an API client can still read it by job id
 ### Find a loaded model
 
 Open `llmctl-next tui`. **Serving** groups verified and loaded model IDs by host.
-Press **/**, type `mimo9b-m5`, and press **Enter** to finish the search.
-Select the exact ID and press **Enter** to see its hosts. If m5 reports it
-loaded, its row shows **m5 · service llama-swap · Loaded · Inspect**.
-Press **Enter** to inspect the model. This sends no service operation.
+Under **m5**, select `mimo9b-m5` with **↑/↓** and press **Enter** to inspect
+its host, service and current state. Inspection sends no operation.
+Use **/** to search the fleet when the model is absent from Serving.
 Press **Esc** to return. **d** opens the separate host and service controls.
 
 ### Switch to an exact fleet model
@@ -440,8 +439,8 @@ finishes. Use a writable connection to the workstation agent.
    Select **workstation** and press **Enter** to preview the switch.
 2. Read **Starting on**, **Going offline**, and **Expected to stay available**.
    A service can serve multiple model IDs. Review the rollback. Press **d** for execution details and **PgUp/PgDn**
-   to scroll. Press **d** again to return to the impact. **Esc** closes the preview without
-   submitting an operation.
+   to scroll. Press **d** again to return to the impact. **Esc** closes the preview
+   and shows **Switch canceled. No operation was sent.**
 3. Press **y** for **Wait and switch**. The router asks new requests to those
    endpoints to retry and the agent waits for the active routed count to reach
    zero. If that count is unavailable, the switch waits for a usable count or

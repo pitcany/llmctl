@@ -108,6 +108,15 @@ impl App {
             .find(|w| w.name == service)
     }
 
+    pub(crate) fn inspected_state(&self, host: &str, service: &str, model: &str) -> Option<String> {
+        let workload = self.workload_on(host, service)?;
+        if self.host_stale(host) { return None; }
+        self.workload_targets(&WorkloadRow { host, workload, stale: false })
+            .into_iter()
+            .find(|(target, _)| target.inspect && target.model == model)
+            .map(|(target, _)| target.state)
+    }
+
     fn workload_targets(&self, row: &WorkloadRow<'_>) -> Vec<(Target, String)> {
         let w = row.workload;
         let target = |model: &str, state: &str, inspect| {

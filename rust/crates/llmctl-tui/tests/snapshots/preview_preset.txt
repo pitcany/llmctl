@@ -2,16 +2,16 @@
                   │Starting on workstation: qwen3.8-27b                                                          │
                   │Going offline on workstation                                                                  │
                   │  ollama-gpu1 (model IDs unverified)                                                          │
-                  │Wait asks new routed requests to retry and waits for zero active.                             │
-                  │If counts are unavailable, Wait holds. Interrupt can cut requests.                            │
-                  │Direct requests bypass the gate and may be cut.                                               │
-                  │Active requests: unknown routed · direct traffic unknown                                      │
+                  │The active request count is unknown. Wait holds until it is known.                            │
+                  │Wait lets requests through the router finish before switching.                                │
+                  │New routed requests to affected services must retry.                                          │
+                  │The router cannot see requests sent straight to the service.                                  │
+                  │Even with Wait, those direct requests can be interrupted.                                     │
+                  │Interrupt can also cut off active routed requests.                                            │
                   │Until verified ready: No estimate yet                                                         │
                   │Expected to stay available: unverified by agent                                               │
                   │On failure: agent attempts rollback. Check the result for recovery.                           │
                   │preset qwen27b: switch vllm-engine to vllm-engine.env.qwen27b (serves qwen3.8-27b)            │
-                  │                                                                                              │
-                  │                                                                                              │
                   │                                                                                              │
                   │                                                                                              │
                   │                                                                                              │
