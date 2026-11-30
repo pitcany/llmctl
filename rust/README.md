@@ -66,6 +66,24 @@ failed restoration → needs_attention + blocking + ack, phase-boundary
 cancellation, manual-stop intent persistence, and CLI exit codes
 (0 ok · 1 failed · 3 no daemon · 4 conflict · 5 unknown · 6 invalid).
 
+### Isolated fleet regression at 80×25
+
+From `rust/`, build the debug binary and run the fixture with the llm-router
+checkout's Python environment. That environment needs the router's runtime
+and test dependencies. The test also needs `tmux`.
+
+```sh
+cargo build --locked -p llmctl-cli
+LLMCTL_ROUTER_CHECKOUT=/path/to/llm-router \
+  /path/to/llm-router/.venv/bin/python tests/fleet_switch_e2e.py
+```
+
+The test uses the real TUI, agent and router admission code. It starts a
+private tmux server, a temporary agent, and simulated inference endpoints on
+ephemeral loopback ports. It checks preview cancellation, the two-model
+service stop, the original routed stream, exact-ID replacement, readiness
+timeout and rollback, and inference on the sibling service throughout.
+
 ## Fake-engine fault hooks (`faults.json`)
 
 ```json

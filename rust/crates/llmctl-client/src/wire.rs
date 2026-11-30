@@ -391,6 +391,10 @@ pub struct AuditResponse {
 /// at admission.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanResponse {
+    /// Ready workloads outside the plan, keyed by service. Missing means the
+    /// agent did not report them. A null model list means unverified IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unaffected: Option<std::collections::BTreeMap<String, Option<Vec<String>>>>,
     /// Currently loaded model IDs for a standalone Stop. None means unverified
     /// (also used by older agents). An empty list is a verified observation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -595,6 +599,9 @@ pub struct AdmitRequest {
     /// footprint differs, admission returns a revised plan instead of
     /// executing an obsolete confirmation.
     pub expected_stop_targets: Option<Vec<String>>,
+    /// Verified IDs shown in a standalone Stop preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_stop_models: Option<Vec<String>>,
     /// Stop serving workloads even while llm-router has requests in flight
     /// on them (M4c request safety). Without it the agent waits a bounded
     /// time, then refuses with `requests_in_flight`.

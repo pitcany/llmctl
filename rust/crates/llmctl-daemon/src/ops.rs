@@ -480,7 +480,7 @@ impl OpManager {
         inv: &HostInventory,
         def: &llmctl_core::WorkloadDefinition,
         plan: &Plan,
-    ) -> Result<(), OpsError> {
+    ) -> Result<&'static str, OpsError> {
         use crate::inflight;
         let mut stopping: Vec<(String, u16)> = Vec::new();
         for step in &plan.steps {
@@ -498,10 +498,10 @@ impl OpManager {
             }
         }
         if stopping.is_empty() {
-            return Ok(());
+            return Ok("no_affected_endpoint");
         }
         let Some(router) = inflight::router_port(&inv.platform, def) else {
-            return Ok(());
+            return Ok("unobserved");
         };
         let budget = inflight::wait_budget();
         let deadline = tokio::time::Instant::now() + budget;
@@ -509,10 +509,10 @@ impl OpManager {
             use inflight::DrainDecision;
             let counts = inflight::in_flight(router, std::time::Duration::from_secs(3)).await;
             match DrainDecision::observe(counts.as_ref(), &stopping, tokio::time::Instant::now() >= deadline) {
-                DrainDecision::Clear => return Ok(()),
+                DrainDecision::Clear => return Ok("checked"),
                 DrainDecision::Unavailable => {
                     tracing::debug!(router, "router gave no in-flight counts");
-                    return Ok(());
+                    return Ok("unobserved");
                 }
                 DrainDecision::Refuse(busy) => return Err(OpsError::RequestsInFlight {
                     workload: def.name.to_string(),
@@ -1177,9 +1177,33 @@ impl OpManager {
         } else {
             None
         };
-        if drain.is_none() && !params.force && params.kind != OpKind::Unload {
-            self.wait_for_requests(&inv, def, &plan).await?;
-        }
+        let request_outcome = if drain.is_none() && !params.force && params.kind != OpKind::Unload {
+            self.wait_for_requests(&inv, def, &plan).await?
+        } else if params.force {
+            "interrupted"
+        } else {
+            "no_affected_endpoint"
+        };
+        let initial_result = if let Some(d) = &drain {
+            Some(if d.waiting() { d.progress(None) } else { d.impact(request_outcome) })
+        } else if params.kind == OpKind::Stop {
+            let mut outgoing = std::collections::BTreeMap::new();
+            if !stop_targets.is_empty() {
+                let models = self.service_models(def).await;
+                if let Some(expected) = params.request_payload.as_ref().and_then(|v| v.get("stop_models")) {
+                    if expected != &json!(models) {
+                        return Err(OpsError::StalePlan {
+                            reason: "model IDs on the service changed or could not be verified".into(),
+                            revised: Box::new(plan),
+                        });
+                    }
+                }
+                outgoing.insert(name.to_string(), models);
+            }
+            Some(json!({"outgoing":outgoing,"request_outcome":request_outcome}))
+        } else {
+            None
+        };
 
         let now = Utc::now();
         let row = OpRow {
@@ -1201,7 +1225,7 @@ impl OpManager {
                     detail: None,
                 })
                 .collect(),
-            result: drain.as_ref().filter(|d| d.waiting()).map(|d| d.progress(None)),
+            result: initial_result,
             recovery: None,
             acknowledged: false,
             created_at: now,
@@ -1222,6 +1246,7 @@ impl OpManager {
             // (rollback included), then released by the drop.
             let _hold = hold;
             let result = async {
+                let mut drained = None;
                 if let Some(d) = &drain {
                     if d.waiting() {
                         let ready = manager.wait_switch(&op_id, d, params.profile.as_ref()).await;
@@ -1230,12 +1255,13 @@ impl OpManager {
                             *pending = None;
                         }
                         drop(pending);
-                        if !ready? {
+                        let Some(forced) = ready? else {
                             return Ok(());
-                        }
+                        };
+                        drained = Some(if forced { "interrupted" } else { "drained" });
                     }
                 }
-                manager.execute(op_id).await
+                manager.execute(op_id, drained).await
             }
             .await;
             drop(drain);
@@ -1329,7 +1355,7 @@ impl OpManager {
 
     // ---- execution ---------------------------------------------------------
 
-    async fn execute(&self, id: OperationId) -> Result<(), OpsError> {
+    async fn execute(&self, id: OperationId, drained: Option<&str>) -> Result<(), OpsError> {
         let mut row = self
             .db
             .get_op(id.as_str())
@@ -1341,7 +1367,15 @@ impl OpManager {
             return Ok(());
         }
         let started = std::time::Instant::now();
-        row.result = None;
+        if let Some(outcome) = drained {
+            if let Some(result) = &mut row.result {
+                result["request_outcome"] = json!(outcome);
+                if let Some(obj) = result.as_object_mut() {
+                    obj.remove("draining");
+                    obj.remove("requests");
+                }
+            }
+        }
         row.status = OpStatus::Executing;
         self.persist(&mut row).await?;
 
@@ -1418,7 +1452,7 @@ impl OpManager {
             result["verified_model"] = json!(row.plan.expected_model);
             result["ready_seconds"] = json!(ready_seconds);
         }
-        row.result = Some(result);
+        self.record_lifecycle_result(&mut row, result).await;
         crate::audit::record_effects(self, &mut row).await;
         self.persist(&mut row).await?;
         Ok(())
@@ -2026,8 +2060,7 @@ impl OpManager {
             };
             let mut result = self.recovery_result(row, cause, applied);
             result["rollback"] = json!("none");
-            row.result = Some(result);
-            self.record_usable(row).await;
+            self.record_lifecycle_result(row, result).await;
             crate::audit::record_effects(self, row).await;
             self.persist(row).await?;
             return Ok(());
@@ -2304,8 +2337,8 @@ impl OpManager {
                 "steps": recovery_steps,
             }));
         }
-        row.result = Some(self.recovery_result(row, cause, applied));
-        self.record_usable(row).await;
+        let result = self.recovery_result(row, cause, applied);
+        self.record_lifecycle_result(row, result).await;
         crate::audit::record_effects(self, row).await;
         self.persist(row).await?;
         Ok(())
@@ -2370,12 +2403,16 @@ impl OpManager {
                 .await;
         }
         row.status = OpStatus::Canceled;
-        row.result = Some(json!({
+        let mut result = json!({
             "outcome": "canceled",
             "why": why,
             "at_phase": from_phase,
             "canceled_at": Utc::now().to_rfc3339(),
-        }));
+        });
+        if matches!(row.kind, OpKind::Run | OpKind::Stop) && !effects_began {
+            result["request_outcome"] = json!("no_change");
+        }
+        self.record_lifecycle_result(row, result).await;
         crate::audit::record_effects(self, row).await;
         self.persist(row).await?;
         Ok(())

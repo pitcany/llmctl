@@ -67,6 +67,10 @@ impl Drain {
         json!({"draining":true,"requests":count,"outgoing":self.outgoing})
     }
 
+    pub(super) fn impact(&self, request_outcome: &str) -> serde_json::Value {
+        json!({"outgoing":self.outgoing,"request_outcome":request_outcome})
+    }
+
     async fn count(&self) -> Option<u64> {
         let body = inflight::snapshot(self.router?, "/activity", Duration::from_secs(2)).await?;
         let gated = body.get("llmctl_draining_ports")?.as_array()?;
@@ -237,7 +241,7 @@ impl OpManager {
         id: &OperationId,
         drain: &Drain,
         profile: Option<&llmctl_client::wire::ProfileRequest>,
-    ) -> Result<bool, OpsError> {
+    ) -> Result<Option<bool>, OpsError> {
         loop {
             let count = drain.count().await;
             {
@@ -250,7 +254,7 @@ impl OpManager {
                 if row.status == OpStatus::CancelRequested {
                     self.finish_canceled(&mut row, 0, "canceled while draining", &[])
                         .await?;
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let forced = self
                     .pending_switch
@@ -275,12 +279,13 @@ impl OpManager {
                     };
                     if let Some(reason) = problem {
                         row.status = OpStatus::Failed;
-                        row.result = Some(json!({"error":reason}));
-                        self.record_usable(&mut row).await;
+                        self.record_lifecycle_result(
+                            &mut row, json!({"error":reason,"request_outcome":"no_change"}),
+                        ).await;
                         self.persist(&mut row).await?;
-                        return Ok(false);
+                        return Ok(None);
                     }
-                    return Ok(true);
+                    return Ok(Some(forced));
                 }
                 let progress = drain.progress(count);
                 if row.result.as_ref() != Some(&progress) {
@@ -292,20 +297,38 @@ impl OpManager {
         }
     }
 
-    pub(super) async fn record_usable(&self, row: &mut OpRow) {
-        if row.kind != OpKind::Run {
-            return;
-        }
+    pub(crate) async fn unaffected_services(
+        &self,
+        plan: &Plan,
+    ) -> Result<BTreeMap<String, Option<Vec<String>>>, OpsError> {
         let inv = self.inventory().await;
-        let mut usable = BTreeSet::new();
+        if inv.revision != plan.revision {
+            return Err(OpsError::InvalidState("inventory changed; preview again".into()));
+        }
+        // Exclude aliases for an affected endpoint or unit as well as the
+        // named workloads. Sharing an engine alone does not imply impact.
+        let touched = affected(plan).chain(std::iter::once(&plan.target))
+            .filter_map(|name| inv.workload(name)).collect::<Vec<_>>();
+        let candidates = inv.workloads.iter().filter(|def| {
+            !touched.iter().any(|other| def.unit == other.unit || def.port == other.port)
+        });
+        Ok(self.ready_services(candidates).await.0)
+    }
+
+    async fn ready_services<'a>(
+        &self,
+        workloads: impl Iterator<Item = &'a llmctl_core::WorkloadDefinition>,
+    ) -> (BTreeMap<String, Option<Vec<String>>>, Vec<String>) {
+        let mut ready = BTreeMap::new();
         let mut errors = Vec::new();
-        for def in &inv.workloads {
+        for def in workloads {
             match self.engine.probe(&def.unit).await {
                 Ok(p) if p.process == ProcessState::Running && p.readiness == Readiness::Ready => {
-                    match self.service_models(def).await {
-                        Some(models) => usable.extend(models),
-                        None => errors.push(format!("{}: served model list unverified", def.name)),
+                    let models = self.service_models(def).await;
+                    if models.is_none() {
+                        errors.push(format!("{}: served model list unverified", def.name));
                     }
+                    ready.insert(def.name.to_string(), models);
                 }
                 Ok(p) if p.process == ProcessState::Unknown || p.readiness == Readiness::Unknown => {
                     errors.push(format!("{}: endpoint status unknown", def.name))
@@ -314,9 +337,50 @@ impl OpManager {
                 _ => {}
             }
         }
-        if let Some(r) = &mut row.result {
-            r["usable"] = json!(usable);
-            r["probe_errors"] = json!(errors);
+        (ready, errors)
+    }
+
+    pub(super) async fn record_lifecycle_result(&self, row: &mut OpRow, mut result: serde_json::Value) {
+        if matches!(row.kind, OpKind::Run | OpKind::Stop) {
+            if let Some(previous) = &row.result {
+                if result.get("request_outcome").is_none() {
+                    result["request_outcome"] = previous["request_outcome"].clone();
+                }
+                if let Some(outgoing) = previous["outgoing"].as_object() {
+                    let mut stopped = BTreeMap::<String, Option<Vec<String>>>::new();
+                    for (step, phase) in row.plan.steps.iter().zip(&row.phases) {
+                        if phase.status != PhaseStatus::Done {
+                            continue;
+                        }
+                        match step {
+                            PlanStep::StopUnit { workload, .. } => {
+                                if let Some(models) = outgoing.get(workload.as_str()) {
+                                    let models = serde_json::from_value::<Vec<String>>(models.clone()).ok()
+                                        .filter(|ids| row.kind == OpKind::Stop || !ids.is_empty());
+                                    stopped.insert(workload.to_string(), models);
+                                }
+                            }
+                            PlanStep::UnloadModel { workload, model, .. }
+                            | PlanStep::UnloadRouterModel { workload, model, .. } => {
+                                stopped.entry(workload.to_string()).or_default()
+                                    .get_or_insert_with(Vec::new).push(model.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                    result["stopped"] = json!(stopped);
+                }
+            }
+            let inv = self.inventory().await;
+            if row.kind == OpKind::Run {
+                result["requested_model"] = json!(row.plan.expected_model);
+            }
+            let (ready, errors) = self.ready_services(inv.workloads.iter()).await;
+            let usable: BTreeSet<_> = ready.values().flatten().flatten().collect();
+            result["usable"] = json!(usable);
+            result["ready_services"] = json!(ready);
+            result["probe_errors"] = json!(errors);
         }
+        row.result = Some(result);
     }
 }

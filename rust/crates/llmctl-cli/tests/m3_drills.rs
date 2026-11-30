@@ -376,6 +376,7 @@ async fn drill_lost_ack_resolves_by_key_without_duplicate_effect() {
         workload: "drill".into(),
         expected_revision: Some(plan.revision),
         expected_stop_targets: Some(plan.stop_targets.clone()),
+        expected_stop_models: None,
         force: false,
         profile: None,
     })
@@ -418,6 +419,7 @@ async fn drill_lost_ack_resolves_by_key_without_duplicate_effect() {
                     workload: "drill".into(),
                     expected_revision: Some(plan.revision),
                     expected_stop_targets: Some(plan.stop_targets.clone()),
+                    expected_stop_models: None,
                     force: false,
                     profile: None,
                 })
@@ -439,6 +441,7 @@ async fn drill_lost_ack_resolves_by_key_without_duplicate_effect() {
             workload: "drill".into(),
             expected_revision: Some(plan.revision),
             expected_stop_targets: Some(plan.stop_targets.clone()),
+            expected_stop_models: None,
             force: false,
             profile: None,
         })
@@ -525,6 +528,7 @@ async fn drill_stale_plan_and_protocol_mismatch_refused() {
             workload: "drill".into(),
             expected_revision: Some(0),
             expected_stop_targets: None,
+            expected_stop_models: None,
             force: false,
             profile: None,
         })
@@ -545,6 +549,7 @@ async fn drill_stale_plan_and_protocol_mismatch_refused() {
             workload: "drill".into(),
             expected_revision: Some(status.inventory_revision),
             expected_stop_targets: None,
+            expected_stop_models: None,
             force: false,
             profile: None,
         })

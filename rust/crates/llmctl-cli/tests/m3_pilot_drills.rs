@@ -128,6 +128,7 @@ async fn pilot_lost_ack_restart_resolves_by_key_once() {
         workload: p.workload.clone(),
         expected_revision: Some(plan.revision),
         expected_stop_targets: Some(plan.stop_targets.clone()),
+        expected_stop_models: None,
         force: false,
         profile: None,
     };
@@ -270,6 +271,7 @@ async fn pilot_stale_plan_and_protocol_mismatch_refused() {
             workload: p.workload.clone(),
             expected_revision: Some(0),
             expected_stop_targets: None,
+            expected_stop_models: None,
             force: false,
             profile: None,
         })
@@ -284,6 +286,7 @@ async fn pilot_stale_plan_and_protocol_mismatch_refused() {
             workload: p.workload.clone(),
             expected_revision: Some(status.inventory_revision),
             expected_stop_targets: None,
+            expected_stop_models: None,
             force: false,
             profile: None,
         })

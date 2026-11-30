@@ -147,6 +147,7 @@ fn admit_req(kind: OpKind, workload: &str, key: &str) -> AdmitRequest {
         workload: workload.into(),
         expected_revision: None,
         expected_stop_targets: None,
+        expected_stop_models: None,
         force: false,
         profile: None,
     }
@@ -563,6 +564,7 @@ async fn stale_destructive_footprint_returns_revised_plan() {
             workload: "big".into(),
             expected_revision: Some(plan.revision),
             expected_stop_targets: Some(plan.stop_targets.clone()),
+            expected_stop_models: None,
             force: false,
             profile: None,
         })

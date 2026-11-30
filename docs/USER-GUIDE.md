@@ -8,6 +8,7 @@ install + first command, see [QUICKSTART.md](./QUICKSTART.md).
 1. [Concepts](#concepts)
 2. [CLI reference](#cli-reference)
 3. [TUI reference](#tui-reference)
+   - [Switch to an exact fleet model](#switch-to-an-exact-fleet-model)
 4. [Configuration](#configuration)
 5. [Integrations](#integrations)
 6. [Presets](#presets)
@@ -417,6 +418,36 @@ not shown after a reload; an API client can still read it by job id
 ---
 
 ## TUI reference
+
+### Switch to an exact fleet model
+
+Someone is using the workstation's current model. Switch to
+`qwen3.8-flash-next-strata` on `workstation` after their routed request
+finishes. Use a writable connection to the workstation agent.
+
+1. Open `llmctl-next tui`. Press **w** for Run and **/** to search for
+   `qwen3.8-flash-next-strata`. Press **Enter** to apply the search.
+   Select that exact ID and press **Enter** again.
+   Select **workstation** and press **Enter** to preview the switch.
+2. Read **Starting on**, **Going offline**, and **Expected to stay available**.
+   A service can serve multiple model IDs. Review the rollback and use
+   **PgUp/PgDn** to read the full plan. **Esc** closes the preview without
+   submitting an operation.
+3. Press **y** for **Wait and switch**. The router asks new requests to those
+   endpoints to retry and the agent waits for the active routed count to reach
+   zero. If that count is unavailable, the switch waits for a usable count or
+   an operator decision. Requests sent directly to the engine can be cut.
+   **I** can also interrupt routed requests.
+4. Send your request after **Result** shows **Verified at endpoint on
+   workstation** with `qwen3.8-flash-next-strata`. A drained count reports
+   what the router observed. Check the original client for delivery of the
+   full response.
+5. If startup fails, read the failed phase, the rollback outcome, and
+   **Still usable on workstation**. Use the exact IDs listed by the endpoint
+   checks. A restarted service can have an empty model list. Press **o**
+   after closing the result to review the operation again.
+
+### Original llmctl TUI
 
 ```bash
 llmctl tui

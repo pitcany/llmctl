@@ -640,6 +640,7 @@ async fn a_lost_retry_ack_recovers_by_key_and_only_continuous_outage_ends_the_wa
         kind: OpKind::Run,
         revision: 42,
         stop_targets: vec!["ollama-gpu1".into()],
+        stop_models: None,
         profile: None,
     });
     assert!(matches!(rx.recv().await, Some(Msg::Admitted { result: Ok((_, true)), .. })));

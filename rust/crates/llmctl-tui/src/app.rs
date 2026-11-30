@@ -139,6 +139,7 @@ pub enum Request {
         workload: String,
         revision: u64,
         stop_targets: Vec<String>,
+        stop_models: Option<Vec<String>>,
         switch: Option<(String, BTreeMap<String, Vec<String>>)>,
         force: bool,
         profile: Option<ProfileRequest>,
@@ -1282,7 +1283,7 @@ impl App {
     }
 
     fn modal_key(&mut self, key: KeyEvent) -> Vec<Request> {
-        if matches!(self.modal, Some(Modal::Preview { .. } | Modal::AuditDetail { .. })) {
+        if matches!(self.modal, Some(Modal::Preview { .. } | Modal::AuditDetail { .. } | Modal::Progress { .. })) {
             match key.code {
                 KeyCode::PageDown => { self.preview_scroll = self.preview_scroll.saturating_add(8).min(self.preview_max.get()); return Vec::new(); }
                 KeyCode::PageUp => { self.preview_scroll = self.preview_scroll.min(self.preview_max.get()).saturating_sub(8); return Vec::new(); }
@@ -1348,6 +1349,7 @@ impl App {
                             return Vec::new();
                         }
                         self.last_admit_attempt += 1;
+                        self.preview_scroll = 0;
                         let attempt = self.last_admit_attempt;
                         let req = Request::Admit {
                             attempt,
@@ -1356,6 +1358,7 @@ impl App {
                             workload: workload.clone(),
                             revision: p.revision,
                             stop_targets: p.stop_targets.clone(),
+                            stop_models: p.stop_models.clone(),
                             switch: p
                                 .switch
                                 .as_ref()
@@ -1613,6 +1616,7 @@ impl App {
                     plan: fresh.into(),
                     refused: Some(reason),
                 });
+                self.preview_scroll = 0;
                 Vec::new()
             }
             Msg::Admitted { attempt, host, result } => {
@@ -1662,6 +1666,9 @@ impl App {
                 self.upsert_op(&host, &op);
                 if let Some(Modal::Progress { host: shown, state: Progress::Observed { op: last, watch }, .. }) = &mut self.modal {
                     if *shown == host && last.id == op.id {
+                        if !last.status.is_terminal() && op.status.is_terminal() {
+                            self.preview_scroll = 0;
+                        }
                         *last = op.clone();
                         *watch = WatchStatus::Current;
                     }

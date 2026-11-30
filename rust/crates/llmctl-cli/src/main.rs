@@ -1537,6 +1537,7 @@ async fn cmd_mutate(
         workload: name.to_string(),
         expected_revision: Some(plan_resp.revision),
         expected_stop_targets: Some(plan_resp.stop_targets.clone()),
+        expected_stop_models: plan_resp.stop_models.clone(),
         force,
         profile,
     });

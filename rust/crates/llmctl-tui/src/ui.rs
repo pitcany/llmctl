@@ -527,6 +527,33 @@ fn op_line(app: &App, host: &str, op: &OperationView) -> Line<'static> {
     ])
 }
 
+fn service_line(service: &str, models: Option<&[&str]>) -> String {
+    match models {
+        None => format!("{service} (model IDs unverified)"),
+        Some([]) => format!("{service} (no loaded models reported)"),
+        Some(models) => format!("{service} · {}", models.join(", ")),
+    }
+}
+
+fn result_services(
+    lines: &mut Vec<Line<'static>>,
+    label: String,
+    services: &serde_json::Map<String, serde_json::Value>,
+    empty: &str,
+) {
+    if services.is_empty() {
+        lines.push(Line::raw(format!("{label}: {empty}")));
+        return;
+    }
+    lines.push(Line::styled(label, BOLD));
+    for (service, ids) in services {
+        let models = ids.as_array().map(|ids| {
+            ids.iter().filter_map(|id| id.as_str()).collect::<Vec<_>>()
+        });
+        lines.push(Line::raw(format!("  {}", service_line(service, models.as_deref()))));
+    }
+}
+
 fn op_detail(app: &App, host: &str, op: &OperationView) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::raw(format!(
@@ -575,7 +602,35 @@ fn op_detail(app: &App, host: &str, op: &OperationView) -> Vec<Line<'static>> {
                 GOOD,
             ));
         }
-        if let Some(usable) = r["usable"].as_array() {
+        if op.status.is_terminal() && r["verified_model"].is_null()
+            && op.kind == llmctl_core::OpKind::Run
+        {
+            let model = r["requested_model"].as_str().unwrap_or("requested model");
+            summary.push(Line::styled(format!("Readiness unverified on {host}: {model}"), BAD));
+        }
+        if let Some(stopped) = r["stopped"].as_object() {
+            result_services(&mut summary, "Confirmed stops during operation".into(), stopped, "none");
+        }
+        let requests = match r["request_outcome"].as_str() {
+            Some("drained") => Some("Routed requests finished draining. Client delivery unverified."),
+            Some("interrupted") => Some("Proceeding could interrupt requests. Client delivery unverified."),
+            Some("checked") => Some("Router reported zero active at admission. Client delivery unverified."),
+            Some("unobserved") => Some("Routed request count unavailable. Client delivery unverified."),
+            Some("no_change") => Some("No service effects. Client delivery unverified."),
+            Some("no_affected_endpoint") => Some("No affected request endpoints."),
+            _ => None,
+        };
+        if let Some(requests) = requests {
+            summary.push(Line::raw(format!("Requests: {requests}")));
+        }
+        match op.recovery.as_ref().and_then(|v| v["outcome"].as_str()) {
+            Some("restored") => summary.push(Line::styled("Rollback completed. See endpoint checks below.", GOOD)),
+            Some("restoration_failed") => summary.push(Line::styled("Rollback failed. Check logs before retrying.", BAD)),
+            _ => {}
+        }
+        if let Some(ready) = r["ready_services"].as_object() {
+            result_services(&mut summary, format!("Still usable on {host} (endpoint check)"), ready, "none verified");
+        } else if let Some(usable) = r["usable"].as_array() {
             let names = usable.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>();
             summary.push(Line::styled(
                 format!(
@@ -588,26 +643,22 @@ fn op_detail(app: &App, host: &str, op: &OperationView) -> Vec<Line<'static>> {
                 ),
                 BOLD,
             ));
+        }
+        if let Some(error) = r["error"].as_str() {
             let step = r["failed_phase"]
                 .as_u64()
                 .and_then(|i| op.phases.get(i as usize))
-                .map(|p| p.label.as_str())
-                .unwrap_or("switch");
+                .map(|p| format!("{} · ", p.label))
+                .unwrap_or_default();
             summary.push(Line::styled(
                 format!(
-                    "Why the switch failed: {step} · {}",
-                    r["error"].as_str().unwrap_or("see phases")
+                    "Why it failed: {step}{error}",
                 ),
                 BAD,
             ));
-            for e in r["probe_errors"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str())
-            {
-                summary.push(Line::raw(format!("Endpoint check: {e}")));
-            }
+        }
+        for e in r["probe_errors"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+            summary.push(Line::raw(format!("Endpoint check: {e}")));
         }
         summary.append(&mut lines);
         lines = summary;
@@ -1287,6 +1338,7 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                 PreviewPlan::Ready(p) => {
                     if *kind == llmctl_core::OpKind::Stop {
                         l.push(Line::styled(format!("Stop service {workload} on {host}"), BOLD));
+                        l.push(Line::styled("y stop service · Esc cancel · PgUp/PgDn details", BOLD));
                         let impact = if p.stop_targets.is_empty() {
                             "No running service in this plan".to_owned()
                         } else {
@@ -1297,32 +1349,34 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                             }
                         };
                         l.push(Line::raw(format!("Models going offline: {impact}")));
-                        l.push(Line::styled("y stop service · Esc cancel · PgUp/PgDn details", BOLD));
+                        if !p.stop_targets.is_empty() {
+                            l.push(Line::raw("Stop waits briefly for known routed requests, then refuses if busy."));
+                            l.push(Line::raw("New requests can still arrive. Untracked traffic may be cut."));
+                        }
                     }
                     if let Some(impact) = &p.switch {
-                        let outgoing = impact
-                            .outgoing
-                            .iter()
-                            .map(|(w, models)| {
-                                if models.is_empty() {
-                                    format!("{w} (model unknown)")
-                                } else {
-                                    models.join(", ")
-                                }
-                            })
-                            .collect::<Vec<_>>();
-                        l.push(Line::raw(format!(
-                            "Going offline on {host}: {}",
-                            if outgoing.is_empty() {
-                                "None".into()
-                            } else {
-                                outgoing.join(", ")
-                            }
-                        )));
+                        l.push(Line::styled(
+                            "y Wait and switch · I Interrupt and switch now · Esc cancel",
+                            BOLD,
+                        ));
                         l.push(Line::raw(format!(
                             "Starting on {host}: {}",
                             p.plan.expected_model
                         )));
+                        if impact.outgoing.is_empty() {
+                            l.push(Line::raw("Going offline: none"));
+                        } else {
+                            l.push(Line::styled(format!("Going offline on {host}"), BAD));
+                            for (service, models) in &impact.outgoing {
+                                let ids: Vec<_> = models.iter().map(String::as_str).collect();
+                                l.push(Line::raw(format!("  {}", service_line(
+                                    service, (!ids.is_empty()).then_some(ids.as_slice()),
+                                ))));
+                            }
+                            l.push(Line::raw("Wait asks new routed requests to retry and waits for zero active."));
+                            l.push(Line::raw("If counts are unavailable, Wait holds. Interrupt can cut requests."));
+                            l.push(Line::raw("Direct requests bypass the gate and may be cut."));
+                        }
                         l.push(Line::raw(format!(
                             "Active requests: {} routed · direct traffic unknown",
                             impact
@@ -1335,24 +1389,43 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                             impact.recent_seconds.iter().max(),
                         ) {
                             (Some(a), Some(_)) if impact.recent_seconds.len() == 1 => {
-                                format!("last switch {a}s (1 sample)")
+                                format!("last switch {a}s (1 sample), plus any drain time")
                             }
                             (Some(a), Some(b)) => {
-                                format!("{a}–{b}s ({} samples)", impact.recent_seconds.len())
+                                format!("{a}–{b}s ({} samples), plus any drain time", impact.recent_seconds.len())
                             }
                             _ => "No estimate yet".into(),
                         };
-                        l.push(Line::raw(format!("Until verified ready: {eta} + drain time")));
-                        if !impact.outgoing.is_empty() {
-                            l.push(Line::raw(
-                                "Wait lets active requests finish. New routed requests retry.",
-                            ));
-                            l.push(Line::raw("Interrupt can disconnect active requests."));
+                        l.push(Line::raw(format!("Until verified ready: {eta}")));
+                    }
+                    if matches!(kind, llmctl_core::OpKind::Run | llmctl_core::OpKind::Stop) {
+                        let label = "Expected to stay available";
+                        match &p.unaffected {
+                            Some(services) if !services.is_empty() => {
+                                l.push(Line::styled(label, BOLD));
+                                for (service, models) in services {
+                                    let ids = models.as_ref().map(|m| m.iter().map(String::as_str).collect::<Vec<_>>());
+                                    l.push(Line::raw(format!("  {}", service_line(service, ids.as_deref()))));
+                                }
+                            }
+                            Some(_) => l.push(Line::raw(format!("{label}: no other ready services found"))),
+                            None => l.push(Line::raw(format!("{label}: unverified by agent"))),
                         }
-                        l.push(Line::styled(
-                            "y Wait and switch · I Interrupt and switch now · Esc cancel",
-                            BOLD,
-                        ));
+                        if p.plan.rollback.is_empty() {
+                            l.push(Line::raw("On failure: this plan has no automatic rollback."));
+                        } else {
+                            use llmctl_core::PlanStep;
+                            let restarts: std::collections::BTreeSet<_> = p.plan.rollback.iter()
+                                .filter_map(|step| match step {
+                                    PlanStep::StartUnit { workload, .. } => Some(workload.as_str()),
+                                    _ => None,
+                                }).collect();
+                            l.push(Line::raw("On failure: agent attempts rollback. Check the result for recovery."));
+                            if !restarts.is_empty() {
+                                l.push(Line::raw(format!("Rollback restarts: {}", restarts.into_iter().collect::<Vec<_>>().join(", "))));
+                            }
+                        }
+                        l.push(Line::styled("PgUp/PgDn scroll impact and plan details", DIM));
                     }
                     if let (Some(a), Some(pr)) = (alias, profile) {
                         let name = pr.env_source.rsplit('/').next().unwrap_or(&pr.env_source);
@@ -1383,7 +1456,11 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
             (format!(" {what} on {host}: preview "), l)
         }
         Modal::Progress { host, kind, workload, state, .. } => {
+            let terminal = matches!(state, Progress::Observed { op, .. } if op.status.is_terminal());
             let mut l = Vec::new();
+            if terminal {
+                l.push(Line::styled("PgUp/PgDn details · Esc / Enter close", DIM));
+            }
             match state {
                 Progress::Admitting => l.push(Line::styled("admitting…", DIM)),
                 Progress::Refused(e) => {
@@ -1407,7 +1484,8 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                 }
             }
             l.push(Line::styled("esc / enter close", BOLD));
-            (format!(" {kind} {workload} on {host} "), l)
+            let prefix = if terminal { "Result · " } else { "" };
+            (format!(" {prefix}{kind} {workload} on {host} "), l)
         }
     };
     let h = (Paragraph::new(lines.clone())
@@ -1420,7 +1498,7 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
     f.render_widget(Clear, rect);
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     let max_scroll = paragraph.line_count(rect.width.saturating_sub(2)).saturating_sub(rect.height.saturating_sub(2) as usize);
-    let scroll = if matches!(m, Modal::Preview { .. } | Modal::AuditDetail { .. }) {
+    let scroll = if matches!(m, Modal::Preview { .. } | Modal::AuditDetail { .. } | Modal::Progress { .. }) {
         app.preview_max.set(max_scroll.min(u16::MAX as usize) as u16);
         app.preview_scroll.min(app.preview_max.get())
     } else {

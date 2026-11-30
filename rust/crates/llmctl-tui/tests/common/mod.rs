@@ -149,6 +149,7 @@ pub fn plan_response(kind: OpKind, workload: &str, revision: u64, stops: &[&str]
     steps.push(PlanStep::StartUnit { workload: w.clone(), unit: unit.clone() });
     steps.push(PlanStep::AwaitReadiness { workload: w.clone(), unit: unit.clone(), timeout_secs: 600 });
     PlanResponse {
+        unaffected: None,
         stop_models: None,
         switch: (kind == OpKind::Run).then(|| llmctl_client::wire::SwitchPreview {
             outgoing: stops.iter().map(|w| (w.to_string(), vec![])).collect(),

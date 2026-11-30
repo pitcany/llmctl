@@ -1,6 +1,6 @@
 """Cross-repository acceptance test. Run with the llm-router checkout's Python.
 
-LLMCTL_ROUTER_CHECKOUT=/path/to/llm-router python fleet_switch_e2e.py
+LLMCTL_ROUTER_CHECKOUT=/path/to/llm-router python3 fleet_switch_e2e.py
 Requires tmux and a debug build of llmctl-next. Only the upstream generation
 and the service manager are fakes. No installed services or models are used.
 """
@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 from contextlib import ExitStack
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -23,12 +24,14 @@ from uuid import uuid4
 
 import httpx
 import uvicorn
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 sys.path.insert(0, os.environ["LLMCTL_ROUTER_CHECKOUT"])
 from llm_router import proxy
 from llm_router.app import create_app
 from llm_router.idle import IdleRevert
+
 from tests.conftest import make_config
 
 BIN = Path(__file__).resolve().parents[1] / "target/debug/llmctl-next"
@@ -44,24 +47,28 @@ def until(check, label):
     raise AssertionError(f"Timed out waiting for {label}")
 
 
-def write_inventory(root):
+def write_inventory(root: Path, ports: dict[str, int]) -> None:
+    """Write the fake workstation inventory using reserved loopback ports."""
     gpu = {"host": "workstation", "index": 0}
     second_gpu = {"host": "workstation", "index": 1}
     vendor_gpu = {"host": "workstation", "index": 2}
+    sibling_gpu = {"host": "workstation", "index": 3}
     cards = {
         "flash": [gpu, second_gpu],
         "side": [second_gpu],
         "vendor": [vendor_gpu],
         "replacement": [vendor_gpu],
+        "vendor-side": [sibling_gpu],
     }
     workloads = []
-    for name, model, port in [
-        ("old", "Old/Chat", 8100),
-        ("flash", "Flash/Next", 8102),
-        ("lite", "Flash/Lite", 8103),
-        ("side", "Side/Model", 8101),
-        ("vendor", "ModelService", 8104),
-        ("replacement", "Replacement/Chat", 8105),
+    for name, model in [
+        ("old", "Old/Chat"),
+        ("flash", "Flash/Next"),
+        ("lite", "Flash/Lite"),
+        ("side", "Side/Model"),
+        ("vendor", "ModelService"),
+        ("replacement", "Replacement/Chat"),
+        ("vendor-side", "SideService"),
     ]:
         unit = f"fake-{name}.service"
         workloads.append(
@@ -69,8 +76,15 @@ def write_inventory(root):
                 name=name,
                 model=model,
                 engine="fake",
-                engine_kind={"vendor": "ollama", "flash": "strata"}.get(name, "legacy"),
-                port=port,
+                engine_kind=(
+                    "ollama"
+                    if name.startswith("vendor")
+                    else "strata"
+                    if name == "flash"
+                    else "legacy"
+                ),
+                port=ports[name],
+                readiness_timeout_secs=1 if name == "replacement" else 5,
                 gpus=cards.get(name, [gpu]),
                 unit={"scope": "user", "name": unit},
                 authority={"kind": "systemd_unit", "scope": "user", "unit": unit},
@@ -82,7 +96,7 @@ def write_inventory(root):
                 "inventory": dict(
                     host="workstation",
                     platform="linux",
-                    gpus=[gpu, second_gpu, vendor_gpu],
+                    gpus=[gpu, second_gpu, vendor_gpu, sibling_gpu],
                     workloads=workloads,
                     revision=1,
                 )
@@ -91,19 +105,90 @@ def write_inventory(root):
     )
 
 
-def scenario(root, stack):
-    write_inventory(root)
+def listener(stack: ExitStack) -> socket.socket:
+    """Reserve an ephemeral loopback port for a fixture server."""
+    sock = stack.enter_context(socket.socket())
+    sock.bind(("127.0.0.1", 0))
+    return sock
+
+
+def serve(stack: ExitStack, app: FastAPI, sockets: list[socket.socket]) -> None:
+    """Start an ASGI fixture server and register its shutdown."""
+    server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="error"))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": sockets}, daemon=True)
+    thread.start()
+
+    def stop():
+        server.should_exit = True
+        thread.join(5)
+
+    stack.callback(stop)
+    until(lambda: server.started, "fixture HTTP server")
+
+
+def scenario(root: Path, stack: ExitStack) -> None:
+    """Exercise fleet workflows against the temporary agent and router."""
     release = threading.Event()
     captured = threading.Event()
     counters = threading.Event()
     counters.set()
+    names = ("old", "side", "flash", "lite", "vendor", "replacement", "vendor-side")
+    upstream_sockets = {name: listener(stack) for name in names}
+    ports = {name: sock.getsockname()[1] for name, sock in upstream_sockets.items()}
+    upstream_names = {port: name for name, port in ports.items()}
+    write_inventory(root, ports)
+    world_file = root / "world.json"
+    upstream = FastAPI()
+
+    def url(name: str) -> str:
+        return f"http://127.0.0.1:{ports[name]}"
+
+    @upstream.post("/v1/completions")
+    async def infer(request: Request) -> JSONResponse:
+        name = upstream_names[request.scope["server"][1]]
+        unit = json.loads(world_file.read_text())["units"].get(f"user/fake-{name}.service", {})
+        model_id = (await request.json())["model"]
+        ready_at = unit.get("ready_at")
+        if (
+            not unit.get("active")
+            or not ready_at
+            or datetime.fromisoformat(ready_at) > datetime.now(UTC)
+        ):
+            return JSONResponse({"error": "service offline or loading"}, status_code=503)
+        available = unit["loaded"] if name.startswith("vendor") else [unit["model"]]
+        if model_id not in available:
+            return JSONResponse({"error": "model unavailable"}, status_code=404)
+        return JSONResponse({"model": model_id, "host": "workstation", "service": name})
+
+    serve(stack, upstream, list(upstream_sockets.values()))
+    direct = stack.enter_context(httpx.Client(timeout=3, trust_env=False))
+
+    def inference(name: str, model_id: str) -> httpx.Response:
+        return direct.post(f"{url(name)}/v1/completions", json={"model": model_id})
+
     config = make_config(root)
     model, other = config.backends
     config = config.model_copy(
         update={
             "backends": (
-                model.model_copy(update={"upstream": "http://127.0.0.1:8100"}),
-                other.model_copy(update={"upstream": "http://127.0.0.1:8101"}),
+                model.model_copy(update={"upstream": url("old")}),
+                other.model_copy(update={"upstream": url("side")}),
+                other.model_copy(
+                    update={
+                        "name": "vendor-route",
+                        "aliases": ("vendor-route",),
+                        "served_model": "model-a",
+                        "upstream": url("vendor"),
+                    }
+                ),
+                other.model_copy(
+                    update={
+                        "name": "vendor-side-route",
+                        "aliases": ("vendor-side-route",),
+                        "served_model": "side-model",
+                        "upstream": url("vendor-side"),
+                    }
+                ),
             )
         }
     )
@@ -119,13 +204,26 @@ def scenario(root, stack):
         if body.get("stream"):
 
             async def chunks():
+                name = upstream_names[int(backend.upstream.rsplit(":", 1)[1])]
+                first = await asyncio.to_thread(
+                    inference, name, backend.served_model if name == "vendor" else "Old/Chat"
+                )
+                assert first.is_success, first.text
                 yield b"started\n"
                 captured.set()
                 while not release.is_set():
                     await asyncio.sleep(0.01)
-                yield b"finished\n"
+                last = await asyncio.to_thread(
+                    inference, name, backend.served_model if name == "vendor" else "Old/Chat"
+                )
+                if last.is_success:
+                    yield b"finished\n"
 
             return StreamingResponse(chunks())
+        if backend.name.startswith("vendor-"):
+            name = upstream_names[int(backend.upstream.rsplit(":", 1)[1])]
+            response = await asyncio.to_thread(inference, name, backend.served_model)
+            return JSONResponse(response.json(), status_code=response.status_code)
         return JSONResponse({"model": backend.name})
 
     stack.enter_context(patch.object(proxy, "forward", forward))
@@ -143,20 +241,10 @@ def scenario(root, stack):
     stack.enter_context(
         patch.object(idle, "in_flight", lambda: original_counts() if counters.is_set() else None)
     )
-    listener = stack.enter_context(socket.socket())
-    listener.bind(("127.0.0.1", 0))
-    port = listener.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="error"))
-    thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
-    thread.start()
-
-    def stop_router():
-        release.set()
-        server.should_exit = True
-        thread.join(5)
-
-    stack.callback(stop_router)
-    until(lambda: server.started, "fixture router")
+    router_socket = listener(stack)
+    port = router_socket.getsockname()[1]
+    serve(stack, app, [router_socket])
+    stack.callback(release.set)
     router = stack.enter_context(
         httpx.Client(
             base_url=f"http://127.0.0.1:{port}",
@@ -271,7 +359,6 @@ def scenario(root, stack):
     assert agent.get("/v1/operations").json()["operations"] == initial_ops
 
     assert terminal(switch("vendor"))["status"] == "succeeded"
-    world_file = root / "world.json"
     world = json.loads(world_file.read_text())
     world["units"]["user/fake-vendor.service"]["loaded"] = ["model-a", "model-b"]
     world_file.write_text(json.dumps(world))
@@ -280,13 +367,22 @@ def scenario(root, stack):
     replacement = post("/v1/plans", {"kind": "run", "workload": "replacement"})
     assert replacement["switch"]["outgoing"] == {"vendor": ["model-a", "model-b"]}
     before = agent.get("/v1/operations").json()["operations"]
-    stale = agent.post("/v1/switches", json={
-        "admission": dict(protocol=1, kind="run", workload="replacement",
-                          idempotency_key=str(uuid4()), expected_revision=replacement["revision"],
-                          expected_stop_targets=replacement["stop_targets"], force=True),
-        "expected_model": replacement["plan"]["expected_model"],
-        "outgoing": {"vendor": ["model-a"]},
-    })
+    stale = agent.post(
+        "/v1/switches",
+        json={
+            "admission": dict(
+                protocol=1,
+                kind="run",
+                workload="replacement",
+                idempotency_key=str(uuid4()),
+                expected_revision=replacement["revision"],
+                expected_stop_targets=replacement["stop_targets"],
+                force=True,
+            ),
+            "expected_model": replacement["plan"]["expected_model"],
+            "outgoing": {"vendor": ["model-a"]},
+        },
+    )
     assert stale.status_code == 409 and stale.json()["error"]["code"] == "stale_plan", stale.text
     assert agent.get("/v1/operations").json()["operations"] == before
 
@@ -327,13 +423,17 @@ def scenario(root, stack):
     keys("s")
     see("Models going offline: model-a, model-b")
     keys("y")
-    stop = until(lambda: next((o for o in agent.get("/v1/operations").json()["operations"]
-                               if o["kind"] == "stop"), None), "standalone stop")
+    stop = until(
+        lambda: next(
+            (o for o in agent.get("/v1/operations").json()["operations"] if o["kind"] == "stop"),
+            None,
+        ),
+        "standalone stop",
+    )
     assert stop["workload"] == "vendor" and terminal(stop)["status"] == "succeeded"
     assert agent.get("/v1/status").json()["workloads"][0]["served_model"] == "Old/Chat"
     keys("Escape", "Escape")
-    print("PASS grouped service stop, all loaded models, compact/wide preview, cancel and exact admission")
-
+    print("PASS grouped service stop, loaded IDs, compact/wide preview, cancellation and admission")
 
     keys("w", "/", "F", "l", "a", "s", "h", "Enter")
     see("Flash/Lite")
@@ -357,11 +457,11 @@ def scenario(root, stack):
 
     responses = []
 
-    def begin_stream():
+    def begin_stream(route="qwen"):
         release.clear()
         captured.clear()
         worker = threading.Thread(
-            target=lambda: responses.append(request("qwen", True)), daemon=True
+            target=lambda: responses.append(request(route, True)), daemon=True
         )
         worker.start()
         assert captured.wait(3)
@@ -383,6 +483,9 @@ def scenario(root, stack):
     stream.join(3)
     assert responses[-1].text == "started\nfinished\n"
     see("Verified at endpoint on workstation: Flash/Next")
+    see("Routed requests finished draining")
+    assert inference("flash", "Flash/Next").json()["model"] == "Flash/Next"
+    assert inference("old", "Old/Chat").status_code == 503
     ops = agent.get("/v1/operations").json()["operations"]
     assert len([o for o in ops if o["workload"] == "flash"]) == 1
     assert request("qwen").status_code == 200
@@ -390,9 +493,7 @@ def scenario(root, stack):
     tm("resize-window", "-t", "fleet", "-x", "132", "-y", "42")
     keys("g")
     see("GPUs / memory")
-    print(
-        "PASS terminal search, variant, host, logs, compact preview, unknown count, drain, retry, unrelated route, verified switch"
-    )
+    print("PASS search, variant, host, logs, compact preview, drain, retry and exact switch")
     assert terminal(switch("old"))["status"] == "succeeded"
     # Override the pending operation, once with a stream still held and once
     # racing its completion. The late override may legitimately see terminal.
@@ -447,8 +548,13 @@ def scenario(root, stack):
         keys("Enter")
         see("Wait and switch")
         keys("I")  # The separate immediate action in the preview.
-        see("Still usable on workstation: " + ("none verified" if rollback_fails else "Old/Chat"))
-        see("Why the switch failed")
+        see(
+            "Still usable on workstation (endpoint check)"
+            + (": none verified" if rollback_fails else "")
+        )
+        if not rollback_fails:
+            see("old · Old/Chat")
+        see("Why it failed")
         keys("Escape")
         row = next(
             o for o in agent.get("/v1/operations").json()["operations"] if o["workload"] == "flash"
@@ -465,6 +571,162 @@ def scenario(root, stack):
         and "expected Flash/Next" in wrong["result"]["error"]
     ), wrong
     print("PASS exact-model mismatch")
+
+    # Run the daily task from the same service and endpoint state each time.
+    faults = root / "faults.json"
+    faults.write_text("{}")
+    assert terminal(switch("vendor-side"))["status"] == "succeeded"
+    old_models = ("model-a", "model-b")
+
+    def running_on(service, model, available=True):
+        response = inference(service, model)
+        if available:
+            assert response.is_success, response.text
+            assert response.json() == {"host": "workstation", "service": service, "model": model}
+        else:
+            assert response.status_code in (404, 503), response.text
+
+    def starting_state():
+        faults.write_text("{}")
+        assert terminal(switch("vendor"))["status"] == "succeeded"
+        units = json.loads(world_file.read_text())
+        units["units"]["user/fake-vendor.service"]["loaded"] = list(old_models)
+        units["units"]["user/fake-vendor-side.service"]["loaded"] = ["side-model"]
+        world_file.write_text(json.dumps(units))
+        for model in old_models:
+            running_on("vendor", model)
+        running_on("vendor-side", "side-model")
+        running_on("replacement", "Replacement/Chat", available=False)
+        return units["units"]["user/fake-vendor-side.service"]["pid"]
+
+    def sibling_still_running(pid):
+        running_on("vendor-side", "side-model")
+        assert request("vendor-side-route").status_code == 200
+        assert (
+            json.loads(world_file.read_text())["units"]["user/fake-vendor-side.service"]["pid"]
+            == pid
+        )
+
+    def operations():
+        return agent.get("/v1/operations").json()["operations"]
+
+    def new_operation(before, kind, workload):
+        prior = {op["id"] for op in before}
+        seen = until(lambda: [op for op in operations() if op["id"] not in prior], workload)
+        assert [(op["kind"], op["workload"]) for op in seen] == [(kind, workload)], seen
+        return seen[0]
+
+    def stop_preview():
+        keys("s")
+        see("Stop service vendor on workstation")
+        see("Models going offline: model-a, model-b")
+        see("Expected to stay available")
+        see("vendor-side · side-model")
+        see("no automatic rollback")
+        see("Untracked traffic may be cut")
+
+    sibling_pid = starting_state()
+    keys("d")
+    until(lambda: "Hosts" in screen(), "Hosts screen")
+    if "workstation / Ollama · Models" not in screen():
+        see("Enter show models")
+        for _ in range(8):
+            if "Hosts · workstation / Ollama " in screen():
+                break
+            keys("Down")
+            time.sleep(0.1)
+        see("Hosts · workstation / Ollama ")
+        keys("Enter")
+    see("workstation / Ollama · Models")
+    before = operations()
+    stop_preview()
+    keys("Escape")
+    see("stop vendor: not admitted")
+    assert operations() == before
+    for model in old_models:
+        running_on("vendor", model)
+    sibling_still_running(sibling_pid)
+    stop_preview()
+    changed = json.loads(world_file.read_text())
+    changed["units"]["user/fake-vendor.service"]["loaded"] = ["model-a", "model-c"]
+    world_file.write_text(json.dumps(changed))
+    keys("y")
+    see("REFUSED: the plan changed")
+    see("Models going offline: model-a, model-c")
+    assert operations() == before
+    keys("Escape")
+    changed["units"]["user/fake-vendor.service"]["loaded"] = list(old_models)
+    world_file.write_text(json.dumps(changed))
+    stop_preview()
+    keys("y")
+    stop = terminal(new_operation(before, "stop", "vendor"))
+    assert stop["status"] == "succeeded", stop
+    assert stop["result"]["stopped"] == {"vendor": list(old_models)}
+    see("Result · stop vendor on workstation")
+    see("vendor · model-a, model-b")
+    see("vendor-side · side-model")
+    for model in old_models:
+        running_on("vendor", model, available=False)
+    sibling_still_running(sibling_pid)
+    keys("Escape", "Escape")
+    print("PASS 80x25 Stop and Cancel, stale confirmation, exact inference and same-engine sibling")
+
+    for fail_readiness in (False, True):
+        sibling_pid = starting_state()
+        before = operations()
+        stream = begin_stream("vendor-route")
+        keys("w", "/", "R", "e", "p", "l", "a", "c", "e", "m", "e", "n", "t", "Enter")
+        see("Replacement/Chat")
+        keys("Enter")
+        see("Choose a host for Replacement/Chat")
+        keys("Enter")
+        see("Starting on workstation: Replacement/Chat")
+        see("vendor · model-a, model-b")
+        see("Active requests: 1 routed")
+        see("vendor-side · side-model")
+        see("agent attempts rollback")
+        if fail_readiness:
+            # The target times out after 1s. The rollback gets 5s to start
+            # the old service, so the same delay only fails the target.
+            faults.write_text('{"readiness_delay_ms": 2500}')
+        keys("y")
+        see("Draining on workstation · active routed requests: 1")
+        sibling_still_running(sibling_pid)
+        for model in old_models:
+            running_on("vendor", model)
+        assert request("vendor-route").status_code == 503
+        release.set()
+        stream.join(3)
+        assert not stream.is_alive() and responses[-1].text == "started\nfinished\n"
+        result = terminal(new_operation(before, "run", "replacement"))
+        assert result["result"]["request_outcome"] == "drained", result
+        assert result["result"]["stopped"] == {"vendor": list(old_models)}, result
+        assert result["result"]["ready_services"]["vendor-side"] == ["side-model"], result
+        see("Result · run replacement on workstation")
+        see("Routed requests finished draining")
+        see("vendor-side · side-model")
+        sibling_still_running(sibling_pid)
+        if fail_readiness:
+            assert result["status"] == "failed", result
+            phase = result["phases"][result["result"]["failed_phase"]]
+            assert phase["label"] == "wait for replacement readiness", phase
+            assert result["recovery"]["outcome"] == "restored", result
+            # Restarting this fake vendor restores its service, with no
+            # models loaded. The result must reflect that endpoint state.
+            assert result["result"]["ready_services"]["vendor"] == [], result
+            see("Rollback completed")
+            see("Readiness unverified on workstation: Replacement/Chat")
+            see("vendor (no loaded models reported)")
+            running_on("replacement", "Replacement/Chat", available=False)
+        else:
+            assert result["status"] == "succeeded", result
+            assert result["result"]["verified_model"] == "Replacement/Chat", result
+            see("Verified at endpoint on workstation: Replacement/Chat")
+            running_on("replacement", "Replacement/Chat")
+        for model in old_models:
+            running_on("vendor", model, available=False)
+        keys("Escape")
+    print("PASS exact 80x25 replacement, readiness timeout, original stream and endpoint results")
 
 
 if __name__ == "__main__":

@@ -533,7 +533,13 @@ async fn create_plan(
     } else {
         None
     };
+    let unaffected = if matches!(req.kind, llmctl_core::OpKind::Run | llmctl_core::OpKind::Stop) {
+        Some(state.ops.unaffected_services(&plan).await?)
+    } else {
+        None
+    };
     Ok(Json(PlanResponse {
+        unaffected,
         stop_models,
         switch,
         revision,
@@ -585,7 +591,12 @@ async fn admit_operation(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AdmitRequest>,
 ) -> Result<Response, ApiError> {
-    admit(state, req, None).await
+    let payload = if req.kind == llmctl_core::OpKind::Stop {
+        req.expected_stop_models.as_ref().map(|models| json!({"stop_models":models}))
+    } else {
+        None
+    };
+    admit(state, req, payload).await
 }
 
 async fn admit_switch(

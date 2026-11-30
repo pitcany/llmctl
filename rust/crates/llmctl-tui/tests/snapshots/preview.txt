@@ -1,16 +1,18 @@
  llmctl-next  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
 ┌ Run by host · b models · p launch configurations · l logs ───────────────────────────────────────────────────────────────────────┐
-│ Launch configurations · presets on workstation                                                                                   │
-│  qwen27b                qwen-qwen27b           tp 2  ctx 262144 serving                                                          │
-│  qwen38-unc             qwen3.8-27b            tp 2  ctx 262144 drift                                                            │
-│ workloads on wor┌ run vllm-engine on workstation: preview ─────────────────────────────────────────────────────┐                 │
-│  vllm-engine    │Going offline on workstation: ollama-gpu1 (model unknown)                                     │                 │
-│  llama-router   │Starting on workstation: qwen3.8-27b                                                          │                 │
-│  ollama-gpu1    │Active requests: unknown routed · direct traffic unknown                                      │                 │
-│ workloads on m5 │Until verified ready: No estimate yet + drain time                                            │                 │
-│  llama-swap     │Wait lets active requests finish. New routed requests retry.                                  │                 │
-│ workloads on mbp│Interrupt can disconnect active requests.                                                     │                 │
-│  llama-swap     │y Wait and switch · I Interrupt and switch now · Esc cancel                                   │ [stale]         │
+│ Launch configura┌ run vllm-engine on workstation: preview ─────────────────────────────────────────────────────┐                 │
+│  qwen27b        │y Wait and switch · I Interrupt and switch now · Esc cancel                                   │                 │
+│  qwen38-unc     │Starting on workstation: qwen3.8-27b                                                          │                 │
+│ workloads on wor│Going offline on workstation                                                                  │                 │
+│  vllm-engine    │  ollama-gpu1 (model IDs unverified)                                                          │                 │
+│  llama-router   │Wait asks new routed requests to retry and waits for zero active.                             │                 │
+│  ollama-gpu1    │If counts are unavailable, Wait holds. Interrupt can cut requests.                            │                 │
+│ workloads on m5 │Direct requests bypass the gate and may be cut.                                               │                 │
+│  llama-swap     │Active requests: unknown routed · direct traffic unknown                                      │                 │
+│ workloads on mbp│Until verified ready: No estimate yet                                                         │                 │
+│  llama-swap     │Expected to stay available: unverified by agent                                               │ [stale]         │
+│                 │On failure: agent attempts rollback. Check the result for recovery.                           │                 │
+│                 │PgUp/PgDn scroll impact and plan details                                                      │                 │
 │                 │plan: run vllm-engine on workstation @ inventory revision 42                                  │                 │
 │                 │expected model: qwen3.8-27b  gpus: workstation/gpu/0                                          │                 │
 │                 │STOP TARGETS: ollama-gpu1                                                                     │                 │
@@ -23,8 +25,6 @@
 │                 │note: fits: 2 cards free                                                                      │                 │
 │                 │                                                                                              │                 │
 │                 └──────────────────────────────────────────────────────────────────────────────────────────────┘                 │
-│                                                                                                                                  │
-│                                                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
 s stop service · enter run preset · ↑↓ select · q quit

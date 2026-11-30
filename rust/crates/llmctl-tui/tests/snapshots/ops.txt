@@ -15,6 +15,8 @@
 │                                                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌ Details ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│Readiness unverified on workstation: requested model                                                                              │
+│Why it failed: readiness timeout after 600 s                                                                                      │
 │workstation · run vllm-engine — needs_attention  (updated 30 s ago)                                                               │
 │  ✓  1. stop ollama-gpu1                                                                                                          │
 │  ✗  2. start vllm-engine                                                                                                         │
@@ -23,8 +25,6 @@
 │not acknowledged: A acknowledges (after a look)                                                                                   │
 │Operation ID: 0b5f2c9e-aaaa                                                                                                       │
 │Request deduplication key: run-vllm-engine-r42-1                                                                                  │
-│                                                                                                                                  │
-│                                                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
 ↑↓ operation · l service logs · PgUp/PgDn details · A acknowledge · r refresh
