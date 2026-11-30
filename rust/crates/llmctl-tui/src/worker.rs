@@ -3,6 +3,8 @@
 //! whose expiry counts as "outcome unknown" and goes through the CLI's
 //! lost-ACK check, never as "failed".
 
+mod unload;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +20,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::{AgentApi, ApiErr, ApiResult};
-use crate::app::hosts::{canonical_kind, EngineInventory, ModelList};
+use crate::app::hosts::{canonical_kind, engine_family, EngineInventory, ModelList};
 use crate::app::{HostGpu, HostResult, LaneHost, LogPage, LogTarget, Msg, PresetResolved, Request, WatchStatus};
 use crate::fleet::{fetch_one, HostTarget};
 
@@ -198,6 +200,9 @@ impl Worker {
                     force,
                 )
                 .await;
+            }
+            Request::Unload { attempt, host, workload, model, dry_run } => {
+                self.unload(attempt, host, workload, model, dry_run).await;
             }
             Request::InterruptSwitch { host, id } => {
                 let result = match self.api(&host) {
@@ -503,6 +508,10 @@ impl Worker {
                 Err(e) => break Err(e),
             }
         };
+        self.follow_admission(api, attempt, host, landed).await;
+    }
+
+    async fn follow_admission(&self, api: Arc<dyn AgentApi>, attempt: u64, host: String, landed: ApiResult<(OperationView, bool)>) {
         let op_id = landed.as_ref().ok().filter(|(op, _)| !op.status.is_terminal()).map(|(op, _)| op.id.clone());
         self.send(Msg::Admitted { attempt, host: host.clone(), result: landed });
         if let Some(id) = op_id {
@@ -612,7 +621,7 @@ async fn engine_inventory(api: Arc<dyn AgentApi>, kind: &str, services: Vec<Stri
     match bounded(limit, api.catalog_models(false)).await {
         Ok(catalog) => {
             inventory.catalog = catalog.models.into_iter()
-                .filter(|m| m.enabled && canonical_kind(&m.engine) == kind)
+                .filter(|m| m.enabled && engine_family(canonical_kind(&m.engine)) == kind)
                 .map(|m| m.registry_key().1).collect();
             inventory.catalog.sort();
             inventory.catalog.dedup();

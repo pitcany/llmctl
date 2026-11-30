@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 
 use crate::app::serving::ServingRow;
-use crate::app::hosts::{HostRow, engine_label, model_server};
+use crate::app::hosts::{HostRow, engine_kind, engine_label, model_server};
 use crate::app::{op_active, short, App, CatalogRow, Modal, PreviewPlan, Progress, RunRow, Screen, WatchStatus};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -36,12 +36,13 @@ pub fn draw(f: &mut Frame, app: &App) {
         Screen::Audit => draw_audit(f, app, rows[1]),
     }
     if let Some(m) = &app.modal {
-        if let Modal::Preview { kind, plan: PreviewPlan::Ready(p), .. } = m {
+        if let Modal::Preview { host, workload, kind, plan: PreviewPlan::Ready(p), .. } = m {
             f.render_widget(Clear, area);
             draw_modal(f, app, m, Rect { height: area.height.saturating_sub(2), ..area });
             let action = match kind {
                 llmctl_core::OpKind::Run if p.switch.is_some() => "y Wait and switch · I Interrupt and switch now · Esc cancel",
                 llmctl_core::OpKind::Run => "Esc close · Agent upgrade needed for model switching",
+                llmctl_core::OpKind::Stop if app.is_llama_router(host, workload) => "y Stop router · Esc cancel",
                 llmctl_core::OpKind::Stop => "y stop service · Esc cancel",
                 _ => "y admit this plan · Esc cancel",
             };
@@ -55,6 +56,8 @@ pub fn draw(f: &mut Frame, app: &App) {
             draw_modal(f, app, m, Rect { height: area.height.saturating_sub(1), ..area });
             let hint = match m {
                 Modal::Help => "Any key closes help",
+                Modal::Unload { host, plan: Some(Ok(p)), .. } if !app.host_stale(host) && !app.read_only && p.decision == "unload" =>
+                    "y Unload model · PgUp/PgDn scroll · Esc cancel",
                 Modal::Confirm { .. } => "y confirm · Esc cancel",
                 Modal::Progress { state: Progress::Observed { .. }, .. } => "v execution details / summary · PgUp/PgDn scroll · Esc close",
                 Modal::AuditDetail { .. } => "PgUp/PgDn scroll · Esc back",
@@ -155,6 +158,13 @@ fn action_hints(app: &App) -> &'static str {
             Some(HostRow::Model { owner: None, .. }) => "↑↓ select model · Esc engines · r refresh",
             Some(HostRow::Model { owner: Some(row), .. } | HostRow::Service(row)) if row.stale => "↑↓ select · Esc back · r refresh · ? help",
             Some(HostRow::Service(_) | HostRow::Model { .. }) if app.read_only => "Enter logs · ↑↓ select · Esc back · r refresh · ? help",
+            Some(HostRow::Service(row)) if engine_kind(row.workload) == "llama_cpp_router" =>
+                "s Stop router · Enter logs · ↑↓ select · Esc back",
+            Some(HostRow::Service(row)) if engine_kind(row.workload) == "llama_cpp" =>
+                "s Stop service · Enter logs · ↑↓ select · Esc back",
+            Some(HostRow::Model { owner: Some(row), state, .. }) if engine_kind(row.workload) == "llama_cpp_router" =>
+                if *state == "Loaded" { "u Unload model · Enter logs · ↑↓ select · Esc back" }
+                else { "Enter logs · ↑↓ select · Esc back" },
             Some(HostRow::Service(_) | HostRow::Model { .. }) => "s stop service · Enter logs · ↑↓ select · Esc back · ? help",
             None => "↑↓ select · Esc back · r refresh · ? help",
         },
@@ -315,6 +325,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
     let rows = app.host_rows();
     let selected = rows.get(app.hosts_sel);
     let title = match (&app.open_engine, selected) {
+        (Some((host, kind)), _) if kind == "llama_cpp" => format!(" Hosts · {host} / llama.cpp · Services and models "),
         (Some((host, kind)), _) => format!(" Hosts · {host} / {} · Models ", engine_label(kind)),
 
         (_, Some(HostRow::Engine { host, kind, .. })) => format!(" Hosts · {host} / {} · Selected engine ", engine_label(kind)),
@@ -341,14 +352,22 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                     items.push(ListItem::new(format!("{marker} {}   {services} {noun} · {running} {state}", engine_label(kind))));
                 }
                 HostRow::Model { id, state, owner, .. } => {
-                    let suffix = owner.as_ref().map(|r| format!(" · service {}", r.workload.name)).unwrap_or_default();
-                    items.push(ListItem::new(vec![
-                        Line::raw(format!("  {id}")), Line::styled(format!("    {state}{suffix}"), DIM)
-                    ]));
+                    if owner.as_ref().is_some_and(|row| engine_kind(row.workload) == "llama_cpp_router") {
+                        items.push(ListItem::new(format!("    {id} · {state}")));
+                    } else {
+                        let suffix = owner.as_ref().map(|r| format!(" · service {}", r.workload.name)).unwrap_or_default();
+                        items.push(ListItem::new(vec![
+                            Line::raw(format!("  {id}")), Line::styled(format!("    {state}{suffix}"), DIM)
+                        ]));
+                    }
                 }
                 HostRow::Service(w) => {
-                    let kind = app.open_engine.as_ref().map(|(_, k)| k.as_str()).unwrap_or("");
-                    let model = if model_server(kind) {
+                    let kind = engine_kind(w.workload);
+                    let model = if kind == "llama_cpp_router" {
+                        format!("Multi-model · {}", w.workload.name)
+                    } else if kind == "llama_cpp" {
+                        format!("Dedicated · {}", w.workload.served_model.as_deref().unwrap_or(&w.workload.model))
+                    } else if model_server(kind) {
                         let reason = if w.stale { "Host offline" }
                             else if w.workload.process.eq_ignore_ascii_case("stopped") { "Service stopped" }
                             else if app.engine_inventory.is_none() { "Checking available models…" }
@@ -359,10 +378,20 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                         w.workload.served_model.as_deref().unwrap_or(&w.workload.model).to_string()
                     };
                     let freshness = if w.stale { "STALE · " } else { "" };
-                    items.push(ListItem::new(vec![
-                        Line::raw(format!("  {model}")),
-                        Line::styled(format!("    {freshness}{} · {} · service {}", w.workload.process, w.workload.readiness, w.workload.name), DIM),
-                    ]));
+                    let mut status = format!("    {freshness}{} · {}", w.workload.process, w.workload.readiness);
+                    if kind == "llama_cpp_router" && !w.stale && w.workload.process.eq_ignore_ascii_case("running") {
+                        match &app.engine_inventory {
+                            None => status.push_str(" · Checking models…"),
+                            Some(inv) => match inv.services.get(&w.workload.name) {
+                                None => status.push_str(" · Model inventory unavailable"),
+                                Some(list) if list.available.is_empty() => status.push_str(" · No models reported"),
+                                _ => {}
+                            },
+                        }
+                    } else if kind != "llama_cpp_router" {
+                        status.push_str(&format!(" · service {}", w.workload.name));
+                    }
+                    items.push(ListItem::new(vec![Line::raw(format!("  {model}")), Line::styled(status, DIM)]));
                 }
             }
         }
@@ -389,7 +418,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                 None => (w.model.as_str(), "Configured"),
             };
             let mut identity = format!("{} / {} · {} · {}\n{label} model  {model}", row.host, w.name, w.process, w.readiness);
-            if app.open_engine.as_ref().is_some_and(|(_, kind)| model_server(kind)) {
+            if model_server(engine_kind(w)) {
                 identity = format!("{} / {} · {} · {}", row.host, w.name, w.process, w.readiness);
             } else if observed.is_some() && w.model != model && !w.model.is_empty() && w.model != "-" {
                 identity.push_str(&format!("\nConfigured model  {}", w.model));
@@ -753,6 +782,11 @@ fn op_detail(app: &App, host: &str, op: &OperationView, technical: bool) -> Vec<
     }
 
     if !technical {
+        if op.kind == llmctl_core::OpKind::RouterModel {
+            for phase in op.phases.iter().filter(|p| p.status == PhaseStatus::Done) {
+                lines.push(Line::raw(phase.detail.as_deref().unwrap_or(&phase.label).to_owned()));
+            }
+        }
         if let Some(phase) = op.phases.iter().find(|p| matches!(p.status, PhaseStatus::Failed | PhaseStatus::Running | PhaseStatus::EffectPending)) {
             lines.push(Line::raw(format!("{} {}", phase_mark(phase.status), phase.label)));
         }
@@ -1407,6 +1441,27 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                 Line::raw("r refresh · q quit · any key closes help"),
             ],
         ),
+        Modal::Unload { host, workload, model, plan, .. } => {
+            let mut lines = vec![Line::styled(format!("Unload model {model}"), BOLD),
+                Line::raw(format!("Multi-model service  {workload} on {host}"))];
+            match plan {
+                None => lines.push(Line::styled("Checking the router…", DIM)),
+                Some(Err(e)) => lines.push(Line::styled(e.to_string(), BAD)),
+                Some(Ok(p)) if p.decision == "unload" => {
+                    lines.push(Line::raw("The router keeps running. Only this model is unloaded."));
+                    let others: Vec<_> = p.loaded_now.iter().filter(|id| *id != model).map(String::as_str).collect();
+                    if !others.is_empty() {
+                        lines.push(Line::raw(format!("Other loaded models: {}", others.join(", "))));
+                    }
+                    for hook in &p.hooks {
+                        lines.push(Line::raw(format!("Hook: {hook}")));
+                    }
+                    if app.host_stale(host) { lines.push(Line::styled("Host offline · unload unavailable", STALE)); }
+                }
+                Some(Ok(p)) => lines.push(Line::raw(p.reason.clone())),
+            }
+            (" Unload model · preview ".into(), lines)
+        }
         Modal::Confirm { title, lines, .. } => {
             let mut l: Vec<Line> = lines.iter().map(|s| Line::raw(s.clone())).collect();
             l.push(Line::raw(""));
@@ -1444,7 +1499,12 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                         return draw_modal_body(f, app, m, area, format!(" {what} on {host} · Execution details "), l);
                     }
                     if *kind == llmctl_core::OpKind::Stop {
-                        l.push(Line::styled(format!("Stop service {workload} on {host}"), BOLD));
+                        if app.is_llama_router(host, workload) {
+                            l.push(Line::styled(format!("Stop router {workload} on {host}"), BOLD));
+                            l.push(Line::raw("Every model loaded on this router goes offline."));
+                        } else {
+                            l.push(Line::styled(format!("Stop service {workload} on {host}"), BOLD));
+                        }
                         let impact = if p.stop_targets.is_empty() {
                             "No running service in this plan".to_owned()
                         } else {
@@ -1601,7 +1661,7 @@ fn draw_modal_body(f: &mut Frame, app: &App, m: &Modal, area: Rect, title: Strin
     f.render_widget(Clear, rect);
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     let max_scroll = paragraph.line_count(rect.width.saturating_sub(2)).saturating_sub(rect.height.saturating_sub(2) as usize);
-    let scroll = if matches!(m, Modal::Preview { .. } | Modal::AuditDetail { .. } | Modal::Progress { .. }) {
+    let scroll = if matches!(m, Modal::Unload { .. } | Modal::Preview { .. } | Modal::AuditDetail { .. } | Modal::Progress { .. }) {
         app.preview_max.set(max_scroll.min(u16::MAX as usize) as u16);
         app.preview_scroll.min(app.preview_max.get())
     } else {

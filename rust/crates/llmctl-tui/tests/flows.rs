@@ -355,7 +355,7 @@ async fn gpu_screen_gathers_lanes_and_engine_models_and_hosts_show_them_as_rows(
     r.step(key('d')).unwrap();
     assert!(!screen_text(&r).contains("gpt-oss-120b"), "overview contains only engines");
     for (host, engine, available, loaded) in [
-        ("workstation", "llama_cpp_router", "another-model", "gpt-oss-120b"),
+        ("workstation", "llama_cpp", "another-model", "gpt-oss-120b"),
         ("m5", "llama_swap", "gemma-27b", "qwen3-30b"),
     ] {
         r.app.hosts_sel = r.app.host_rows().iter().position(|row| matches!(row,
@@ -668,4 +668,64 @@ async fn a_lost_retry_ack_recovers_by_key_and_only_continuous_outage_ends_the_wa
     fake.poll_offline.store(true, Ordering::SeqCst);
     tokio::time::advance(WATCH_OFFLINE_BUDGET).await;
     assert!(matches!(rx.recv().await, Some(Msg::WatchInterrupted { status: WatchStatus::Expired, .. })));
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn llama_cpp_service_and_model_controls_have_distinct_scopes_at_80x25() {
+    let mut status = workstation_status();
+    status.workloads.truncate(2);
+    status.workloads[0].engine_kind = Some("llama_cpp".into());
+    status.workloads[1].engine_kind = Some("llama_cpp_router".into());
+    let fake = Arc::new(Fake::new("workstation", status));
+    fake.engines.lock().unwrap().push(llmctl_client::wire::EngineReport {
+        workload: "llama-router".into(), engine_kind: "llama_cpp_router".into(), protocol: "llamacpp-router".into(),
+        state: "ready".into(), servable: vec!["a".into(), "b".into()], loaded: Some(vec!["a".into(), "b".into()]),
+        supports_unload: true, supports_load: true,
+    });
+    let mut r = Runner::new(vec![target(fake.clone(), true)], &Options { read_only: false, timeout: T },
+        Terminal::new(TestBackend::new(80, 25)).unwrap());
+    settle(&mut r, T, "host inventory", |r| !r.app.hosts.is_empty()).await;
+    r.step(key('d')).unwrap();
+    assert_eq!(r.app.host_rows().len(), 1);
+    assert!(screen_text(&r).contains("llama.cpp   2 services · 2 running"));
+    r.step(code(KeyCode::Enter)).unwrap();
+    settle(&mut r, T, "two router models", |r| r.app.host_rows().len() == 4).await;
+    let frame = screen_text(&r);
+    for label in ["Dedicated · qwen3.8-27b", "Multi-model · llama-router", "s Stop service"] {
+        assert!(frame.contains(label), "{frame}");
+    }
+    r.step(key('s')).unwrap();
+    settle(&mut r, T, "dedicated service preview", |r| screen_text(r).contains("Stop service vllm-engine on workstation")).await;
+    r.step(code(KeyCode::Esc)).unwrap();
+    r.step(code(KeyCode::Down)).unwrap();
+    assert!(screen_text(&r).contains("s Stop router"));
+    r.step(key('s')).unwrap();
+    settle(&mut r, T, "router stop preview", |r| screen_text(r).contains("Every model loaded on this router goes offline.")).await;
+    r.step(code(KeyCode::Esc)).unwrap();
+    r.step(code(KeyCode::Down)).unwrap();
+    assert!(screen_text(&r).contains("u Unload model"));
+    r.step(key('s')).unwrap();
+    assert!(r.app.modal.is_none());
+    r.step(key('u')).unwrap();
+    settle(&mut r, T, "unload preview", |r| screen_text(r).contains("Other loaded models: b")).await;
+    assert!(screen_text(&r).contains("Unload model a"));
+    r.step(code(KeyCode::Esc)).unwrap();
+    assert!(screen_text(&r).contains("Unload canceled. No operation was sent."));
+    assert!(fake.ops.lock().unwrap().is_empty());
+    r.app.read_only = true;
+    r.step(key('u')).unwrap();
+    assert!(r.app.modal.is_none() && !screen_text(&r).contains("u Unload model"));
+    r.app.read_only = false;
+    r.step(key('u')).unwrap();
+    settle(&mut r, T, "confirmable unload", |r| screen_text(r).contains("y Unload model")).await;
+    r.step(key('y')).unwrap();
+    settle(&mut r, T, "observed unload", |r| matches!(&r.app.modal,
+        Some(Modal::Progress { state: Progress::Observed { op, .. }, .. }) if op.status.is_terminal())).await;
+    assert_eq!(fake.ops.lock().unwrap().len(), 1);
+    assert_eq!(fake.engines.lock().unwrap()[0].loaded.as_deref().unwrap(), &["b"]);
+    r.step(code(KeyCode::Esc)).unwrap();
+    settle(&mut r, T, "refreshed model state", |r| screen_text(r).contains("Available · not loaded")).await;
+    r.step(key('u')).unwrap();
+    assert!(r.app.modal.is_none());
 }

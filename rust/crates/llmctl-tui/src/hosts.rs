@@ -27,6 +27,7 @@ pub fn canonical_kind(kind: &str) -> &str {
         "lmstudio" | "lm-studio" => "lm_studio",
         "llama-swap" => "llama_swap",
         "llama.cpp" => "llama_cpp",
+        "llamacpp-router" | "llama.cpp router" => "llama_cpp_router",
         _ => kind,
     }
 }
@@ -44,6 +45,14 @@ pub fn engine_kind(workload: &WorkloadView) -> &str {
             "lm-studio" => "lm_studio",
             _ => "unspecified",
         })
+}
+
+/// Hosts groups services by engine family. Operations still use the service's own kind.
+pub fn engine_family(kind: &str) -> &str {
+    match kind {
+        "llama_cpp_router" => "llama_cpp",
+        _ => kind,
+    }
 }
 
 pub fn model_server(kind: &str) -> bool {
@@ -112,6 +121,10 @@ pub fn engine_label(kind: &str) -> &str {
 }
 
 impl App {
+    pub(crate) fn is_llama_router(&self, host: &str, service: &str) -> bool {
+        self.workload_on(host, service).is_some_and(|w| engine_kind(w) == "llama_cpp_router")
+    }
+
     pub fn host_rows(&self) -> Vec<HostRow<'_>> {
         if let Some((host, kind)) = &self.open_engine {
             return self.engine_model_rows(host, kind);
@@ -120,7 +133,7 @@ impl App {
         let mut groups = BTreeMap::new();
         for row in self.workload_rows() {
             let host = row.host;
-            let kind = engine_kind(row.workload);
+            let kind = engine_family(engine_kind(row.workload));
             let index = *groups.entry((host, kind)).or_insert_with(|| {
                 rows.push(HostRow::Engine {
                     host,
@@ -148,10 +161,11 @@ impl App {
         for row in self
             .workload_rows()
             .into_iter()
-            .filter(|r| r.host == host && engine_kind(r.workload) == kind)
+            .filter(|r| r.host == host && engine_family(engine_kind(r.workload)) == kind)
         {
             let w = row.workload;
-            if !model_server(kind) {
+            let service_kind = engine_kind(w);
+            if !model_server(service_kind) {
                 listed.insert(w.model.as_str());
                 listed.extend(w.served_model.as_deref());
                 rows.push(HostRow::Service(row));
@@ -161,8 +175,15 @@ impl App {
                 .engine_inventory
                 .as_ref()
                 .and_then(|inv| inv.services.get(&w.name));
+            // The router has its own selectable row. Its models only expose
+            // model-scoped actions, even when the router serves a single ID.
+            if service_kind == "llama_cpp_router" {
+                rows.push(HostRow::Service(row.clone()));
+            }
             let Some(models) = models.filter(|m| !m.available.is_empty()) else {
-                unavailable.push(HostRow::Service(row));
+                if service_kind != "llama_cpp_router" {
+                    unavailable.push(HostRow::Service(row));
+                }
                 continue;
             };
             for id in &models.available {
@@ -220,9 +241,10 @@ impl App {
             .workload_rows()
             .into_iter()
             .filter(|w| {
+                let service_kind = engine_kind(w.workload);
                 w.host == host
-                    && engine_kind(w.workload) == kind
-                    && model_server(kind)
+                    && engine_family(service_kind) == kind
+                    && model_server(service_kind)
                     && (kind == "llama_swap" || w.workload.process.eq_ignore_ascii_case("running"))
             })
             .map(|w| w.workload.name.clone())
@@ -264,6 +286,14 @@ impl App {
                 self.engine_initial_selection = true;
                 return self.request_engine_models(now);
             }
+            (KeyCode::Char('u'), Some(HostRow::Model { owner: Some(row), id, state: "Loaded", .. }))
+                if engine_kind(row.workload) == "llama_cpp_router" && !row.stale && !self.read_only =>
+            {
+                let (host, service, model) = (row.host.to_owned(), row.workload.name.clone(), id.to_string());
+                return self.preview_unload(host, service, model);
+            }
+            (KeyCode::Char('s' | 'S'), Some(HostRow::Model { owner: Some(row), .. }))
+                if engine_kind(row.workload) == "llama_cpp_router" => None,
             (
                 KeyCode::Enter | KeyCode::Char('s' | 'S'),
                 Some(

@@ -427,6 +427,17 @@ its host, service and current state. Inspection sends no operation.
 Use **/** to search the fleet when the model is absent from Serving.
 Press **Esc** to return. **d** opens the separate host and service controls.
 
+### Take one llama.cpp model offline
+
+Open **Hosts** with **d**. Select **llama.cpp** on the intended host and press
+**Enter**. A **Dedicated** service serves one model. On its row, **s** previews
+**Stop service**. A **Multi-model** service lists its models underneath it.
+Select a **Loaded** model and press **u** to preview **Unload model**. The router
+keeps running and its other loaded models stay available. To take the entire
+router offline, select its **Multi-model** service row and press **s** for
+**Stop router**. Read the affected model IDs. Press **y** to confirm or **Esc**
+to cancel.
+
 ### Switch to an exact fleet model
 
 Someone is using the workstation's current model. Switch to

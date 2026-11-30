@@ -11,6 +11,7 @@ use llmctl_client::catalog::{
     CatalogListResponse, ModelAddRequest, ModelEnableRequest, ModelWriteResponse,
     PresetListResponse, PresetRunRequest, PresetRunResponse, ScanRequest, ScanResponse,
 };
+use llmctl_client::llamacpp::{RouterLoadRequest, RouterLoadResponse};
 use llmctl_client::wire::{
     AdmitRequest, AdmitResponse, AuditResponse, EngineReport, HealthResponse, LaneLogsRequest,
     LaneLogsResponse, LaneMemoryRequest, LaneMemoryResponse, LaneStatusResponse,
@@ -100,6 +101,7 @@ pub trait AgentApi: Send + Sync {
     /// `running`.
     fn lanes_running(&self, workload: String, lane: String) -> BoxFut<'_, Vec<String>>;
     fn engine_report(&self, workload: String) -> BoxFut<'_, EngineReport>;
+    fn router_model(&self, req: RouterLoadRequest) -> BoxFut<'_, RouterLoadResponse>;
     fn plan(&self, req: PlanRequest) -> BoxFut<'_, PlanResponse>;
     fn admit(&self, req: AdmitRequest) -> BoxFut<'_, AdmitResponse>;
     fn switch(&self, req: llmctl_client::wire::SwitchRequest) -> BoxFut<'_, AdmitResponse>;
@@ -195,6 +197,9 @@ impl AgentApi for ClientApi {
     fn plan(&self, req: PlanRequest) -> BoxFut<'_, PlanResponse> {
         call!(self.0.plan(req))
     }
+    fn router_model(&self, req: RouterLoadRequest) -> BoxFut<'_, RouterLoadResponse> {
+        call!(self.0.llamacpp_load(&req))
+    }
     fn admit(&self, req: AdmitRequest) -> BoxFut<'_, AdmitResponse> {
         call!(self.0.admit(req))
     }
@@ -259,6 +264,7 @@ impl AgentApi for Unreachable {
         lanes_memory(workload: String) -> LaneMemoryResponse;
         lanes_running(workload: String, lane: String) -> Vec<String>;
         engine_report(workload: String) -> EngineReport;
+        router_model(req: RouterLoadRequest) -> RouterLoadResponse;
         plan(req: PlanRequest) -> PlanResponse;
         admit(req: AdmitRequest) -> AdmitResponse;
         switch(req: llmctl_client::wire::SwitchRequest) -> AdmitResponse;

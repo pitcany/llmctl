@@ -124,6 +124,7 @@ impl LogTarget {
 /// Work for the worker. Every variant is one bounded agent conversation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
+    Unload { attempt: u64, host: String, workload: String, model: String, dry_run: bool },
     EngineModels { generation: u64, host: String, kind: String, services: Vec<String> },
     /// The bounded multi-host status call; `skip` = unreachable hosts not
     /// due for another try (their snapshot stays as it is).
@@ -221,6 +222,8 @@ pub enum LogPage {
 /// Answers from the worker.
 #[derive(Debug, Clone)]
 pub enum Msg {
+    UnloadPlanned { attempt: u64, result: Result<llmctl_client::llamacpp::RouterLoadResponse, ApiErr> },
+    UnloadSkipped { attempt: u64, reason: String },
     EngineModels { generation: u64, inventory: hosts::EngineInventory },
     /// Snapshots as they land: one host's answer (or timeout) at a time, so
     /// a sleeping host never holds back the others.
@@ -305,6 +308,7 @@ impl From<Result<PlanResponse, ApiErr>> for PreviewPlan {
 
 #[derive(Debug, Clone)]
 pub enum Modal {
+    Unload { attempt: u64, host: String, workload: String, model: String, plan: Option<Result<llmctl_client::llamacpp::RouterLoadResponse, ApiErr>> },
     ModelInfo { model: String, host: String, service: String },
     Help,
     AuditDetail { host: String, event: AuditFinding },
@@ -1146,6 +1150,15 @@ impl App {
         vec![self.logs_request(now, target)]
     }
 
+    fn preview_unload(&mut self, host: String, workload: String, model: String) -> Vec<Request> {
+        self.last_admit_attempt += 1;
+        let attempt = self.last_admit_attempt;
+        self.preview_scroll = 0;
+        self.preview_details = false;
+        self.modal = Some(Modal::Unload { attempt, host: host.clone(), workload: workload.clone(), model: model.clone(), plan: None });
+        vec![Request::Unload { attempt, host, workload, model, dry_run: true }]
+    }
+
     fn start_preview(&mut self, kind: OpKind, host: String, workload: String, stale: bool) -> Vec<Request> {
         if self.read_only {
             self.message = Some("read-only (--read-only): writes are off".into());
@@ -1319,7 +1332,7 @@ impl App {
             self.preview_scroll = 0;
             return Vec::new();
         }
-        if matches!(self.modal, Some(Modal::Preview { .. } | Modal::AuditDetail { .. } | Modal::Progress { .. })) {
+        if matches!(self.modal, Some(Modal::Unload { .. } | Modal::Preview { .. } | Modal::AuditDetail { .. } | Modal::Progress { .. })) {
             match key.code {
                 KeyCode::PageDown => { self.preview_scroll = self.preview_scroll.saturating_add(8).min(self.preview_max.get()); return Vec::new(); }
                 KeyCode::PageUp => { self.preview_scroll = self.preview_scroll.min(self.preview_max.get()).saturating_sub(8); return Vec::new(); }
@@ -1330,6 +1343,20 @@ impl App {
         let no = matches!(key.code, KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q'));
         match self.modal.take() {
             None => Vec::new(),
+            Some(Modal::Unload { attempt, host, workload, model, plan }) => {
+                if no {
+                    self.message = Some("Unload canceled. No operation was sent.".into());
+                } else if yes && !self.read_only && !self.host_stale(&host)
+                    && matches!(&plan, Some(Ok(p)) if p.decision == "unload" && p.unload && p.model == model && p.workload == workload)
+                {
+                    self.modal = Some(Modal::Progress { attempt, host: host.clone(), kind: OpKind::RouterModel,
+                        workload: workload.clone(), alias: None, profile: None, state: Progress::Admitting });
+                    return vec![Request::Unload { attempt, host, workload, model, dry_run: false }];
+                } else {
+                    self.modal = Some(Modal::Unload { attempt, host, workload, model, plan });
+                }
+                Vec::new()
+            }
             Some(m @ Modal::ModelInfo { .. }) => {
                 if !(no || key.code == KeyCode::Enter) { self.modal = Some(m); }
                 Vec::new()
@@ -1701,6 +1728,19 @@ impl App {
                 self.preview_scroll = 0;
                 Vec::new()
             }
+            Msg::UnloadPlanned { attempt, result } => {
+                if let Some(Modal::Unload { attempt: shown, plan, .. }) = &mut self.modal {
+                    if *shown == attempt { *plan = Some(result); }
+                }
+                Vec::new()
+            }
+            Msg::UnloadSkipped { attempt, reason } => {
+                if matches!(self.modal, Some(Modal::Progress { attempt: shown, .. }) if shown == attempt) {
+                    self.modal = None;
+                }
+                self.message = Some(reason);
+                self.request_engine_models(now)
+            }
             Msg::Admitted { attempt, host, result } => {
                 match result {
                     Ok((op, replayed)) => {
@@ -1757,6 +1797,9 @@ impl App {
                 }
                 if op.status.is_terminal() {
                     self.message = Some(format!("{} {} on {host}: {}", op.kind, op.workload, op.status));
+                    if op.kind == OpKind::RouterModel && self.screen == Screen::Hosts {
+                        return self.request_engine_models(now);
+                    }
                 }
                 Vec::new()
             }
