@@ -17,6 +17,7 @@ import sys
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from llmctl.config import ManagedUnitConfig, Settings, load_settings
@@ -47,6 +48,7 @@ def probe_openai_v1_models(
     base_url: str,
     timeout: float = _PROBE_TIMEOUT_S,
     http_get: Callable[[str, float], Any] | None = None,
+    *, router: bool = False,
 ) -> list[str] | None:
     """Probe ``<base_url>/v1/models`` and return served model ids.
 
@@ -55,6 +57,9 @@ def probe_openai_v1_models(
     treated the same so the caller has a single "is this endpoint
     useful?" signal. Used by the doctor/dashboard probe path *and* by
     the adopt flow that tracks externally-managed endpoints.
+
+    A llama.cpp router lists its whole preset and gives each row a status:
+    rows it does not hold loaded are left out, so ``[]`` is an idle router.
     """
     http_get = http_get or _default_http_get
     url = f"{base_url.rstrip('/')}/v1/models"
@@ -64,13 +69,33 @@ def probe_openai_v1_models(
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
         return None
     ids: list[str] = []
-    for m in payload.get("data", []):
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return None
+    for m in rows:
         if not isinstance(m, dict):
             continue
         mid = m.get("id")
-        if isinstance(mid, str):
+        if isinstance(mid, str) and is_loaded(m, router=router):
             ids.append(mid)
     return ids
+
+
+#: The states a llama.cpp router gives a listed model that it does not serve.
+#: ``sleeping`` is one: waking takes VRAM, which needs a fit check first.
+_NOT_LOADED = frozenset({"unloaded", "loading", "downloading", "sleeping"})
+
+
+def is_loaded(row: dict[str, Any], *, router: bool = False) -> bool:
+    """False when a /v1/models row says its model is not loaded.
+
+    Only a router-mode status says so; a row of any other engine counts as loaded.
+    """
+    status = row.get("status")
+    if router:
+        return isinstance(status, dict) and status.get("value") == "loaded"
+    value = status.get("value") if isinstance(status, dict) else None
+    return not (isinstance(value, str) and value in _NOT_LOADED)
 
 
 def probe_ollama_loaded(
@@ -129,6 +154,7 @@ def probe_llama_swap_running(
 #: Runtime id -> probe for what its server holds in memory, for servers whose
 #: ``/v1/models`` lists everything they could serve.
 LOADED_PROBES: dict[str, Callable[[str], list[str] | None]] = {
+    "llama_cpp_router": partial(probe_openai_v1_models, router=True),
     "ollama": probe_ollama_loaded,
     "llama_swap": probe_llama_swap_running,
 }

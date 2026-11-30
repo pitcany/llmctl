@@ -27,9 +27,10 @@ import subprocess
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 
 from llmctl.services.lanes import Lane, record_load, share_start_cmd
-from llmctl.services.op_lock import gpu_operation_lock
+from llmctl.services.op_lock import gpu_operation_lock, handed_off
 
 #: Extra seconds the start script may run past the lane's health budget; the
 #: scripts wait for readiness themselves, then print a status block.
@@ -55,10 +56,10 @@ def _run_quiet(argv: Sequence[str]) -> int:
         return 1
 
 
-def _default_probe(upstream: str) -> list[str] | None:
+def _default_probe(upstream: str, *, router: bool = False) -> list[str] | None:
     from llmctl.services.backends import probe_openai_v1_models
 
-    return probe_openai_v1_models(upstream, timeout=3.0)
+    return probe_openai_v1_models(upstream, timeout=3.0, router=router)
 
 
 def _remember_vram(key: str, lane: Lane) -> object:
@@ -81,6 +82,7 @@ class LaneSwapDeps:
     #: Measure and remember a lane's per-card VRAM once it serves.
     remember_vram: Callable[[str, Lane], object] = _remember_vram
     poll_interval_s: float = 3.0
+    probe_router: Callable[[str], list[str] | None] = partial(_default_probe, router=True)
 
 
 @dataclass
@@ -153,8 +155,29 @@ def _cutover_lane_start(target: Lane, delegation, deps: LaneSwapDeps) -> LaneSwa
     return result
 
 
+def stop_lane(lane: Lane, deps: LaneSwapDeps) -> bool:
+    """Stop ``lane``: its unit, or for a router model the unload through llmctl-next.
+
+    The agent takes the GPU operation lock itself, so a hold is handed to it.
+    """
+    if lane.unit is not None:
+        return stop_user_unit(lane.unit, deps)
+    with handed_off():
+        return deps.run_quiet(list(lane.stop_cmd)) == 0
+
+
+def run_start(lane: Lane, argv: Sequence[str], deps: LaneSwapDeps) -> int:
+    """Run ``lane``'s start command; a router model's hands the lock to the agent."""
+    timeout = lane.health_timeout_s + _SCRIPT_GRACE_S
+    if lane.unit is None and lane.routed:
+        with handed_off():
+            return deps.run_script(argv, timeout)
+    return deps.run_script(argv, timeout)
+
+
 def wait_ready(
-    upstream: str, model: str, timeout_s: float, deps: LaneSwapDeps, *, restoring: bool = False,
+    upstream: str, model: str, timeout_s: float, deps: LaneSwapDeps, *,
+    restoring: bool = False, router: bool = False,
 ) -> bool:
     """Poll ``upstream/v1/models`` until ``model`` is listed or time runs out."""
     from llmctl.services.operations import OperationPhase, mark_phase
@@ -163,8 +186,9 @@ def wait_ready(
         mark_phase(OperationPhase.CHECKING_READINESS)
     deadline = deps.clock() + timeout_s
     last_note = deps.clock()
+    probe = deps.probe_router if router else deps.probe
     while True:
-        ids = deps.probe(upstream)
+        ids = probe(upstream)
         if ids and model in ids:
             return True
         now = deps.clock()
@@ -210,11 +234,12 @@ def restore_previous(
                 (result.restored if ok else result.restore_failed).append(label)
                 continue
             deps.log(f"  rollback: restarting {lane.name} ({' '.join(lane.start_cmd)})")
-            rc = deps.run_script(lane.start_cmd, lane.health_timeout_s + _SCRIPT_GRACE_S)
+            rc = run_start(lane, lane.start_cmd, deps)
             # A failed start script cannot become ready: do not sit out the
             # whole health timeout before reporting it.
             ready = rc == 0 and wait_ready(
-                lane.upstream, lane.served_model, lane.health_timeout_s, deps, restoring=True,
+                lane.upstream, lane.served_model, lane.health_timeout_s, deps,
+                restoring=True, router=lane.routed,
             )
             if ready:
                 result.restored.append(label)
@@ -254,27 +279,33 @@ def swap_to_lane(
         result = LaneSwapResult(ok=False)
         started = deps.clock()
         start_cmd = share_start_cmd(target.start_cmd) if share_gpus else target.start_cmd
-        if share_gpus:
+        if share_gpus or (target.unit is None and target.routed):
+            # A router load that fails is rolled back by llmctl-next, which
+            # also started again what it had evicted.
             vllm_active = False
 
         for lane in other_active:
-            if lane.unit is None:
+            if lane.unit is None and not lane.routed:
                 continue
-            deps.log(f"stopping {lane.unit} ...")
-            if stop_user_unit(lane.unit, deps):
-                result.stopped_units.append(lane.unit)
+            label = lane.unit or lane.name
+            deps.log(f"stopping {label} ...")
+            if stop_lane(lane, deps):
+                result.stopped_units.append(label)
             else:
-                result.error = f"could not stop {lane.unit}"
+                result.error = f"could not stop {label}"
                 break
 
         if result.error is None:
             deps.log(f"starting {target.name}: {' '.join(start_cmd)}")
-            rc = deps.run_script(start_cmd, target.health_timeout_s + _SCRIPT_GRACE_S)
+            rc = run_start(target, start_cmd, deps)
             if rc != 0:
                 result.error = f"start script exited {rc}"
             else:
                 deps.log(f"waiting for {target.served_model} on {target.upstream} ...")
-                if wait_ready(target.upstream, target.served_model, target.health_timeout_s, deps):
+                if wait_ready(
+                    target.upstream, target.served_model, target.health_timeout_s, deps,
+                    router=target.routed,
+                ):
                     result.ok = True
                 else:
                     result.error = (
@@ -292,7 +323,9 @@ def swap_to_lane(
         if target.unit is not None:
             stop_user_unit(target.unit, deps)
             deps.log(f"  rollback: stopped {target.unit}")
-        stopped = [lane for lane in other_active if lane.unit in result.stopped_units]
+        stopped = [
+            lane for lane in other_active if (lane.unit or lane.name) in result.stopped_units
+        ]
         restore_previous(
             stopped,
             restart_vllm=vllm_active,
@@ -349,14 +382,15 @@ def swap_to_vllm(
             return start(), lanes
         stopped: list[Lane] = []
         for lane in active_lanes:
-            if lane.unit is None:
+            if lane.unit is None and not lane.routed:
                 continue
-            if stop_user_unit(lane.unit, deps):
+            label = lane.unit or lane.name
+            if stop_lane(lane, deps):
                 stopped.append(lane)
-                lanes.stopped_units.append(lane.unit)
+                lanes.stopped_units.append(label)
             else:
                 lanes.ok = False
-                lanes.error = f"could not stop {lane.unit}"
+                lanes.error = f"could not stop {label}"
                 restore_previous(stopped, restart_vllm=False, vllm_unit="", deps=deps, result=lanes)
                 return None, lanes
         result = start()

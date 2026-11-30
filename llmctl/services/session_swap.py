@@ -35,7 +35,7 @@ from llmctl.services.lane_swap import (
     LaneSwapResult,
     cutover_delegation,
     restore_previous,
-    stop_user_unit,
+    stop_lane,
     unit_write,
 )
 from llmctl.services.lanes import Gpus, Lane, gpus_overlap
@@ -230,14 +230,15 @@ def swap_to_session(
         stopped_lanes: list[Lane] = []
         if error is None:
             for lane in active_lanes:
-                if lane.unit is None:
+                if lane.unit is None and not lane.routed:
                     continue
-                deps.log(f"stopping {lane.unit} ...")
-                if not stop_user_unit(lane.unit, deps):
-                    error = f"could not stop {lane.unit}"
+                label = lane.unit or lane.name
+                deps.log(f"stopping {label} ...")
+                if not stop_lane(lane, deps):
+                    error = f"could not stop {label}"
                     break
                 stopped_lanes.append(lane)
-                result.stopped.append(lane.unit)
+                result.stopped.append(label)
         stopped_vllm = False
         if error is None and vllm_active:
             deps.log(f"stopping {vllm_unit} ...")

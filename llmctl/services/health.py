@@ -15,7 +15,7 @@ from typing import Any
 from llmctl._asyncutil import run_sync
 from llmctl.config import Settings, load_settings
 from llmctl.schemas import HealthState
-from llmctl.services.backends import probe_ollama_loaded
+from llmctl.services.backends import is_loaded, probe_ollama_loaded
 from llmctl.services.engines import ENGINE_NAMES
 from llmctl.services.lanes import Lane, load_lanes
 from llmctl.services.router import RuntimeRouter
@@ -33,7 +33,8 @@ async def _default_lane_probe(lane: Lane) -> bool:
 
     Ollama lanes answer only while their model is loaded (``/api/ps``): its
     ``/v1/models`` lists every installed model, so it cannot tell lanes apart.
-    Other lanes answer when ``GET /v1/models`` returns HTTP 200.
+    Other lanes answer when ``GET /v1/models`` returns HTTP 200, unless it
+    says the lane's model is not loaded (a llama.cpp router lists those too).
     """
     if lane.runtime == "ollama":
         try:
@@ -48,7 +49,22 @@ async def _default_lane_probe(lane: Lane) -> bool:
 
         async with httpx.AsyncClient(timeout=LANE_PROBE_TIMEOUT_S) as client:
             response = await client.get(f"{lane.upstream}/v1/models")
-        return response.status_code == 200
+        if response.status_code != 200:
+            return False
+        try:
+            rows = response.json().get("data") or []
+        except Exception:  # noqa: BLE001 - no readable listing: answering, as before
+            return not lane.routed
+        if lane.routed:
+            return any(
+                isinstance(row, dict) and row.get("id") == lane.served_model
+                and is_loaded(row, router=True)
+                for row in rows
+            )
+        return not any(
+            isinstance(row, dict) and row.get("id") == lane.served_model and not is_loaded(row)
+            for row in rows
+        )
     except Exception:  # noqa: BLE001 - an unreachable lane is simply not answering
         return False
 

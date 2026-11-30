@@ -10,12 +10,13 @@ Ollama and LM Studio models are left alone: their servers unload on their own.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
 from llmctl.db import SessionStatus
 from llmctl.services.lanes import Gpus, format_gpus
-from llmctl.services.op_lock import gpu_operation_lock
+from llmctl.services.op_lock import gpu_operation_lock, handed_off
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,8 @@ class Serving:
     gpus: Gpus = None
     #: A lane without a unit is stopped by running this (its ``stop_cmd``).
     cmd: tuple[str, ...] = ()
+    #: ``cmd`` is llmctl-next, which takes the GPU operation lock itself.
+    handoff: bool = False
 
 
 def preview_line(item: Serving) -> str:
@@ -66,7 +69,8 @@ def serving_now(state: Any) -> list[Serving]:
             )
         )
     for lane in state.active_lanes():
-        assert lane.unit is not None
+        if lane.unit is None:
+            continue  # a router model: listed below, stopped by its stop_cmd
         items.append(
             Serving(
                 kind="lane",
@@ -90,6 +94,7 @@ def serving_now(state: Any) -> list[Serving]:
                 ref=lane.name,
                 gpus=lane.gpus,
                 cmd=lane.stop_cmd,
+                handoff=lane.routed,
             )
         )
     for session in state.gpu_sessions:
@@ -160,7 +165,11 @@ def stop_items(
                 item.kind
             ]
             try:
-                ok = bool(deps.run_cmd(item.cmd) if item.cmd else fn(item.ref))
+                if item.cmd:
+                    with handed_off() if item.handoff else nullcontext():
+                        ok = bool(deps.run_cmd(item.cmd))
+                else:
+                    ok = bool(fn(item.ref))
             except Exception:  # noqa: BLE001 - reported as not stopped
                 ok = False
             results.append((item, ok))

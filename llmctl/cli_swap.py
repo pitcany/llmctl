@@ -25,6 +25,7 @@ from llmctl.services.lane_swap import (
     LaneSwapDeps,
     LaneSwapResult,
     restore_previous,
+    stop_lane,
     stop_user_unit,
     swap_to_lane,
 )
@@ -240,12 +241,20 @@ def stop_lanes_for_vllm(
             raise typer.Exit(1)
     deps = LaneSwapDeps()
     for lane in state.lanes_in_the_way(vllm_row):
-        assert lane.unit is not None
-        console.print(f"stopping {escape(lane.unit)} ...")
-        if stop_user_unit(lane.unit, deps):
+        if lane.unit is not None:
+            label = lane.unit
+            console.print(f"stopping {escape(label)} ...")
+            stopped = stop_user_unit(lane.unit, deps)
+        elif lane.routed:
+            label = lane.name
+            console.print(f"unloading {escape(label)} ...")
+            stopped = stop_lane(lane, deps)
+        else:
+            continue
+        if stopped:
             paused.lanes.append(lane)
             continue
-        console.print(f"[red]Could not stop {escape(lane.unit)}; not starting vLLM.[/red]")
+        console.print(f"[red]Could not stop {escape(label)}; not starting vLLM.[/red]")
         restore_lanes(paused, console)
         raise typer.Exit(1)
     return paused

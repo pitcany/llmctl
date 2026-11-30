@@ -84,11 +84,19 @@ def engine_label(runtime: str | None) -> str:
     """Human name for a runtime id (``llama_cpp`` -> ``llama.cpp``)."""
     if not runtime:
         return "?"
+    if runtime == ROUTER_RUNTIME:
+        runtime = "llama_cpp"
     return _ENGINE_LABELS.get(runtime, runtime)
 
 
 #: A GPU footprint: the card indices a target occupies. ``None`` = every card.
 Gpus = frozenset[int] | None
+
+#: Runtime of a lane that is one model of a llama.cpp router (M5d step 7).
+#: Such a lane has no ``unit``: the router's unit is shared by all its models.
+#: ``start_cmd`` loads the model and ``stop_cmd`` unloads it, both through
+#: llmctl-next, which takes the GPU operation lock itself.
+ROUTER_RUNTIME = "llama_cpp_router"
 
 
 def gpus_overlap(a: Gpus, b: Gpus) -> bool:
@@ -162,6 +170,11 @@ class Lane:
     #: from units and cards.
     #: A fresh closure per load, so it takes no part in lane equality.
     plan: Callable[[], list[str]] | None = field(default=None, compare=False, repr=False)
+
+    @property
+    def routed(self) -> bool:
+        """One model of a llama.cpp router: stopped by ``stop_cmd``, never by a unit."""
+        return self.runtime == ROUTER_RUNTIME and bool(self.stop_cmd)
 
 
 def load_lanes(
@@ -533,13 +546,18 @@ def preview_swap(
     for lane in engine_lanes:
         stops.append(f"{lane.unit} ({lane.served_model})")
     for row in catalog:
-        if row.kind != "lane" or row.lane is None or row.lane.unit is None:
+        if row.kind != "lane" or row.lane is None:
+            continue
+        if row.lane.unit is None and not row.lane.routed:
             continue
         if row.key == target.key or not lane_holds_unit(row, catalog, serving, active_units):
             continue
         if not gpus_overlap(row.gpus, target.gpus):
             continue
-        stops.append(f"{row.lane.unit} ({row.model})")
+        if row.lane.unit is None:
+            stops.append(f"{row.lane.name} ({row.model}, an unload; the router keeps running)")
+        else:
+            stops.append(f"{row.lane.unit} ({row.model})")
     for session in gpu_sessions:
         if target.kind == "session" and session.name == target.key:
             continue
@@ -649,7 +667,10 @@ def lane_holds_unit(
     Lanes can share a unit (``coder1`` and ``gemma1`` are two models on
     ollama-gpu1). While a sibling on the unit is serving, this lane is not
     the one up; with none serving, every lane on it may be loading.
+    A router model has no unit: it is up only while it is loaded.
     """
+    if row.lane is not None and row.lane.routed:
+        return row.key in serving
     if row.lane is None or row.lane.unit not in active_units:
         return False
     if row.key in serving:
