@@ -37,6 +37,7 @@ fn all_host_arrival_orders_preserve_the_first_target_and_removal_disarms_it() {
         ["c", "b", "a"],
     ] {
         let mut app = App::new(["a", "b", "c"].map(String::from).to_vec(), false);
+        press(&mut app, KeyCode::Char('d'));
         for host in order {
             reply(&mut app, host, &[("flash", "Flash/Next")]);
             let row = &app.workload_rows()[app.hosts_sel];
@@ -84,7 +85,7 @@ fn quality_is_searchable_and_the_host_picker_names_the_launch_service() {
     assert!(render(&app, 80, 25).contains(&format!("{id} · Quality")));
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.browse, Browse::Hosts(id.into()));
-    assert!(render(&app, 80, 25).contains("workstation · service flash · NotReady"));
+    assert!(render(&app, 80, 25).contains("workstation · service flash · Stopped · Preview switch"));
     assert!(matches!(press(&mut app, KeyCode::Enter).as_slice(),
         [Request::Plan { host, workload, .. }] if host == "workstation" && workload == "flash"));
 }
@@ -170,6 +171,8 @@ fn hosts_engine_drilldown_preserves_service_identity_and_escape_returns_to_the_g
     ds.engine_kind = flash.engine_kind.clone();
     status.workloads = vec![flash, ds];
     app.on_msg(Msg::Hosts(vec![snapshot("workstation", status.clone(), true)]), Instant::now());
+    assert!(render(&app, 80, 25).contains("qwen3.8-flash-next-strata · verified ready"));
+    press(&mut app, KeyCode::Char('d'));
     let overview = render(&app, 80, 25);
     assert!(overview.contains("Strata") && overview.contains("2 services · 1 running"));
     assert!(press(&mut app, KeyCode::Char('s')).is_empty());
@@ -230,6 +233,7 @@ fn engine_inventory_is_scoped_and_catalog_only_models_cannot_stop_a_service() {
     server.engine_kind = Some("ollama".into());
     status.workloads = vec![server];
     app.on_msg(Msg::Hosts(vec![snapshot("workstation", status, true)]), Instant::now());
+    press(&mut app, KeyCode::Char('d'));
     let open = press(&mut app, KeyCode::Enter);
     let [Request::EngineModels { generation, services, .. }] = open.as_slice() else { panic!("expected inventory") };
     assert_eq!(services, &["ollama"]);
@@ -250,4 +254,42 @@ fn engine_inventory_is_scoped_and_catalog_only_models_cannot_stop_a_service() {
     press(&mut app, KeyCode::Enter);
     app.on_msg(Msg::EngineModels { generation: *generation, inventory: EngineInventory::default() }, Instant::now());
     assert!(app.engine_inventory.is_none());
+}
+
+#[test]
+fn a_late_manager_report_is_searchable_and_its_loss_cannot_arm_another_service() {
+    use llmctl_tui::app::hosts::ModelList;
+    let mut app = App::new(vec!["m5".into(), "workstation".into()], false);
+    let model = "mimo9b-m5";
+    let mut status = workstation_status();
+    let mut manager = workload("llama-swap", "Running", "Ready", "running", None);
+    manager.model = "/Users/operator/bin/llama-swap".into();
+    status.workloads = vec![manager];
+    app.on_msg(Msg::Hosts(vec![snapshot("m5", status, false)]), Instant::now());
+    assert!(app.variants().is_empty());
+    for c in format!("/{model}").chars() { press(&mut app, KeyCode::Char(c)); }
+    press(&mut app, KeyCode::Enter);
+    assert!(render(&app, 80, 25).contains("checking model inventory"));
+    let reply_models = |loaded: &[&str]| Msg::ServiceModels {
+        host: "m5".into(),
+        models: [("llama-swap".into(), ModelList {
+            available: loaded.iter().map(|id| id.to_string()).collect(),
+            loaded: Some(loaded.iter().map(|id| id.to_string()).collect()),
+        })].into(),
+    };
+    app.on_msg(reply_models(&[model, "qwen35b-m5"]), Instant::now());
+    press(&mut app, KeyCode::Enter);
+    assert!(press(&mut app, KeyCode::Enter).is_empty());
+    assert!(render(&app, 80, 25).contains("Model information · read only"));
+    for c in ['y', 'I', 'T', 's'] {
+        assert!(press(&mut app, KeyCode::Char(c)).is_empty());
+    }
+    reply(&mut app, "workstation", &[("dedicated", model)]);
+    app.on_msg(reply_models(&[]), Instant::now());
+    assert!(render(&app, 80, 25).contains("Current model state unavailable"));
+    press(&mut app, KeyCode::Esc);
+    assert!(press(&mut app, KeyCode::Enter).is_empty());
+    assert!(app.modal.is_none());
+    press(&mut app, KeyCode::Down);
+    assert!(matches!(press(&mut app, KeyCode::Enter).as_slice(), [Request::Plan { host, workload, .. }] if host == "workstation" && workload == "dedicated"));
 }

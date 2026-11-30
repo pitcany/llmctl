@@ -1,4 +1,4 @@
- llmctl-next  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
+ llmctl-next  h Serving  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
 ┌ Hosts · workstation / Unspecified engine · Selected engine ──────────────────────────────────────────────────────────────────────┐
 │workstation  agent 0.1.0  linux  seen 2 s ago  revision 42  3 workload(s)                                                         │
 │→ ▸ Unspecified engine   3 services · 2 running                                                                                   │

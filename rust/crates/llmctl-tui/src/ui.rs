@@ -25,6 +25,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         .split(area);
     draw_tabs(f, app, rows[0]);
     match app.screen {
+        Screen::Serving => draw_serving(f, app, rows[1]),
         Screen::Hosts => draw_hosts(f, app, rows[1]),
         Screen::Run => draw_run(f, app, rows[1]),
         Screen::Ops => draw_ops(f, app, rows[1]),
@@ -33,9 +34,35 @@ pub fn draw(f: &mut Frame, app: &App) {
         Screen::Catalog => draw_catalog(f, app, rows[1]),
         Screen::Audit => draw_audit(f, app, rows[1]),
     }
-    draw_footer(f, app, rows[2]);
     if let Some(m) = &app.modal {
-        draw_modal(f, app, m, area);
+        if let Modal::Preview { kind, plan: PreviewPlan::Ready(p), .. } = m {
+            f.render_widget(Clear, area);
+            draw_modal(f, app, m, Rect { height: area.height.saturating_sub(2), ..area });
+            let action = match kind {
+                llmctl_core::OpKind::Run if p.switch.is_some() => "y Wait and switch · I Interrupt and switch now · Esc cancel",
+                llmctl_core::OpKind::Run => "Esc close · Agent upgrade needed for model switching",
+                llmctl_core::OpKind::Stop => "y stop service · Esc cancel",
+                _ => "y admit this plan · Esc cancel",
+            };
+            let view = match kind {
+                llmctl_core::OpKind::Run | llmctl_core::OpKind::Stop if app.preview_details => "d back to impact · PgUp/PgDn scroll",
+                llmctl_core::OpKind::Run | llmctl_core::OpKind::Stop => "d execution details · PgUp/PgDn scroll",
+                _ => "PgUp/PgDn scroll",
+            };
+            f.render_widget(Paragraph::new(vec![Line::styled(action, BOLD), Line::styled(view, DIM)]), rows[2]);
+        } else {
+            draw_modal(f, app, m, Rect { height: area.height.saturating_sub(1), ..area });
+            let hint = match m {
+                Modal::Help => "Any key closes help",
+                Modal::Confirm { .. } => "y confirm · Esc cancel",
+                Modal::Progress { state: Progress::Observed { .. }, .. } => "v execution details / summary · PgUp/PgDn scroll · Esc close",
+                Modal::AuditDetail { .. } => "PgUp/PgDn scroll · Esc back",
+                _ => "Esc back",
+            };
+            f.render_widget(Paragraph::new(Line::styled(hint, DIM)), Rect { y: area.bottom().saturating_sub(1), height: 1, ..area });
+        }
+    } else {
+        draw_footer(f, app, rows[2]);
     }
     scrub(f);
 }
@@ -97,9 +124,12 @@ fn action_hints(app: &App) -> &'static str {
     use crate::search::Browse;
     match app.screen {
         _ if app.editing => "Type to filter · Backspace erase · Enter finish",
+        Screen::Serving => "/ Find a model · d browse engines and services · ↑↓ scroll · r refresh",
         Screen::Run if app.browse == Browse::Models => {
-            "/ search · ↑↓ variant · Enter choose host · b browse by host"
+            "/ search · ↑↓ variant · Enter choose host · b service controls"
         }
+        Screen::Run if matches!(&app.browse, Browse::Hosts(m) if app.variant_hosts(m).get(app.model_sel).is_some_and(|t| t.inspect)) =>
+            "Enter inspect model · l service logs · Esc variants · / search",
         Screen::Run if matches!(app.browse, Browse::Hosts(_)) && app.read_only => {
             "↑↓ host · l workload logs · Esc variants · / search"
         }
@@ -107,7 +137,7 @@ fn action_hints(app: &App) -> &'static str {
             "↑↓ host · Esc variants · / search"
         }
         Screen::Run if matches!(app.browse, Browse::Hosts(_)) => {
-            "↑↓ host · Enter preview · l workload logs · Esc variants · / search"
+            "Enter preview switch · ↑↓ host · l service logs · Esc variants · / search"
         }
         Screen::Catalog if app.catalog_rows().is_empty() && !app.catalog_query.is_empty() =>
             "/ new search or clear filter · s scan · r refresh",
@@ -244,6 +274,52 @@ fn host_header(app: &App, h: &crate::fleet::HostSnapshot) -> Line<'static> {
     }
 }
 
+fn draw_serving(f: &mut Frame, app: &App, area: Rect) {
+    let mut lines = Vec::new();
+    if app.hosts.is_empty() {
+        lines.push(Line::styled("Contacting fleet agents…", DIM));
+    }
+    for host in &app.hosts {
+        lines.push(Line::styled(host.name.clone(), BOLD));
+        if host.is_stale() {
+            lines.push(Line::styled("  Host offline · current models unknown", STALE));
+            continue;
+        }
+        let mut count = 0;
+        for w in host.shown().into_iter().flat_map(|s| &s.workloads) {
+            if w.process.eq_ignore_ascii_case("stopped") && !w.observation_unknown { continue; }
+            let kind = crate::app::hosts::engine_kind(w);
+            let service = &w.name;
+            if w.observation_unknown || !w.process.eq_ignore_ascii_case("running") {
+                lines.push(Line::styled(format!("  {service} · service state unknown"), DIM));
+            } else if model_server(kind) {
+                let reports = app.service_models.get(&host.name);
+                let loaded = reports.and_then(|r| r.get(service)).and_then(|r| r.loaded.as_ref());
+                match loaded {
+                    Some(ids) if ids.is_empty() => continue,
+                    Some(ids) => for id in ids {
+                        lines.push(Line::raw(format!("  {id} · loaded · {service}")));
+                    },
+                    None => {
+                        let state = if reports.is_some() { "load state unavailable" } else { "checking loaded models…" };
+                        lines.push(Line::styled(format!("  {service} · {state}"), DIM));
+                    }
+                }
+            } else if let Some(id) = crate::search::verified_model(w) {
+                lines.push(Line::raw(format!("  {id} · verified ready · {service}")));
+            } else {
+                lines.push(Line::styled(format!("  {service} · {} · served model unverified", w.readiness), DIM));
+            }
+            count += 1;
+        }
+        if count == 0 { lines.push(Line::styled("  No models reported serving", DIM)); }
+    }
+    let body = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let max = body.line_count(area.width.saturating_sub(2)).saturating_sub(area.height.saturating_sub(2) as usize);
+    app.serving_max.set(max.min(u16::MAX as usize) as u16);
+    f.render_widget(body.block(boxed(" Serving models by host ".into())).scroll((app.serving_scroll.min(app.serving_max.get()), 0)), area);
+}
+
 fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
     let rows = app.host_rows();
     let selected = rows.get(app.hosts_sel);
@@ -374,6 +450,8 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
                         let service = t.workload?;
                         let state = if t.stale { "STALE" } else { &t.state };
                         let mut row = format!("{} · service {service} · {state}", t.host);
+                        if t.inspect { row.push_str(" · Inspect"); }
+                        else if !t.stale && !app.read_only { row.push_str(" · Preview switch"); }
                         if t.preset {
                             row.push_str(&format!(" · preset {}", t.name));
                         }
@@ -403,7 +481,26 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
             area
         };
         let items = if items.is_empty() {
-            vec![match app.browse { Browse::Hosts(_) => "No configured hosts for this variant", _ => "No matching model variants" }.into()]
+            let mut lines = vec![match app.browse {
+                Browse::Hosts(_) => "No hosts reporting this variant",
+                _ => "No matches in the models reported so far",
+            }.to_owned()];
+            for name in &app.host_order {
+                let Some(host) = app.hosts.iter().find(|h| h.name == *name) else {
+                    lines.push(format!("  {name} · contacting agent…"));
+                    continue;
+                };
+                if host.is_stale() { lines.push(format!("  {name} · host offline")); continue; }
+                for w in host.shown().into_iter().flat_map(|s| &s.workloads) {
+                    if !w.process.eq_ignore_ascii_case("running") || !model_server(crate::app::hosts::engine_kind(w)) { continue; }
+                    match app.service_models.get(name) {
+                        None => lines.push(format!("  {name} / {} · checking model inventory…", w.name)),
+                        Some(known) if !known.contains_key(&w.name) => lines.push(format!("  {name} / {} · model inventory unavailable", w.name)),
+                        _ => {}
+                    }
+                }
+            }
+            lines
         } else {
             items
         };
@@ -480,7 +577,7 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
     let mut state = ListState::default().with_selected(selectable.get(app.run_sel).copied());
     let list = List::new(items)
         .block(boxed(
-            " Run by host · b models · p launch configurations · l logs ".into(),
+            " Service controls by host · b models · p launch configurations · l logs ".into(),
         ))
         .highlight_style(SEL);
     f.render_stateful_widget(list, area, &mut state);
@@ -554,7 +651,7 @@ fn result_services(
     }
 }
 
-fn op_detail(app: &App, host: &str, op: &OperationView) -> Vec<Line<'static>> {
+fn op_detail(app: &App, host: &str, op: &OperationView, technical: bool) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::raw(format!(
             "{host} · {} {} — {}  (updated {})",
@@ -664,6 +761,12 @@ fn op_detail(app: &App, host: &str, op: &OperationView) -> Vec<Line<'static>> {
         lines = summary;
     }
 
+    if !technical {
+        if let Some(phase) = op.phases.iter().find(|p| matches!(p.status, PhaseStatus::Failed | PhaseStatus::Running | PhaseStatus::EffectPending)) {
+            lines.push(Line::raw(format!("{} {}", phase_mark(phase.status), phase.label)));
+        }
+        return lines;
+    }
     for p in &op.phases {
         lines.push(Line::raw(format!(
             "  {} {:>2}. {}{}",
@@ -674,10 +777,10 @@ fn op_detail(app: &App, host: &str, op: &OperationView) -> Vec<Line<'static>> {
         )));
     }
     if let Some(r) = &op.result {
-        lines.push(Line::raw(format!("result: {}", compact(r))));
+        lines.push(Line::raw(format!("result: {r}")));
     }
     if let Some(r) = &op.recovery {
-        lines.push(Line::styled(format!("recovery: {}", compact(r)), STALE));
+        lines.push(Line::styled(format!("recovery: {r}"), STALE));
     }
     if !app.read_only && !op.acknowledged && matches!(op.status.as_str(), "needs_attention" | "interrupted") {
         lines.push(Line::styled("not acknowledged: A acknowledges (after a look)", BAD));
@@ -706,7 +809,7 @@ fn draw_ops(f: &mut Frame, app: &App, area: Rect) {
     let list = List::new(items).block(boxed(title)).highlight_style(SEL);
     f.render_stateful_widget(list, parts[0], &mut state);
     let detail = match app.ops.get(app.ops_sel) {
-        Some((h, o)) => op_detail(app, h, o),
+        Some((h, o)) => op_detail(app, h, o, app.ops_details),
         None if errors > 0 => vec![Line::styled("some hosts did not answer (see above)", STALE)],
         None => vec![Line::styled("nothing selected", DIM)],
     };
@@ -715,7 +818,7 @@ fn draw_ops(f: &mut Frame, app: &App, area: Rect) {
     let max = paragraph.line_count(inner.width).saturating_sub(inner.height as usize).min(u16::MAX as usize) as u16;
     app.ops_max.set(max);
     app.ops_page.set(inner.height.saturating_sub(1));
-    f.render_widget(paragraph.block(boxed(" Details ".into())).scroll((app.ops_scroll.min(max), 0)), parts[1]);
+    f.render_widget(paragraph.block(boxed(if app.ops_details { " Execution details · v summary " } else { " Outcome · v execution details " }.into())).scroll((app.ops_scroll.min(max), 0)), parts[1]);
 }
 
 /// " · m5 STALE, skipped" for screens that ask only reachable hosts.
@@ -1284,6 +1387,18 @@ pub fn plan_lines(p: &PlanResponse, host: &str) -> Vec<Line<'static>> {
 
 fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
     let (title, lines): (String, Vec<Line>) = match m {
+        Modal::ModelInfo { model, host, service } => {
+            let target = app.variant_hosts(model).into_iter().find(|t| t.inspect && t.host == *host && t.workload.as_deref() == Some(service));
+            let state = match target {
+                Some(t) if !t.stale => t.state,
+                _ => "Current model state unavailable".into(),
+            };
+            (" Model information · read only ".into(), vec![
+                Line::styled(model.clone(), BOLD), Line::raw(format!("Host  {host}")),
+                Line::raw(format!("Service  {service}")), Line::raw(format!("State  {state}")),
+                Line::styled("Esc / Enter back", DIM),
+            ])
+        }
         Modal::AuditDetail { host, event } => (
             " Audit event · PgUp/PgDn scroll · Esc back ".into(),
             vec![
@@ -1297,7 +1412,7 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
         Modal::Help => (
             format!(" Help · {} ", app.screen.title()),
             vec![
-                Line::raw("Tab / arrows change screens · d Hosts · w Run · o Operations"),
+                Line::raw("h Serving · / Find a model from Serving · d Hosts · w Run · o Operations"),
                 Line::raw("l Logs · g GPUs/memory · m Catalog · a Audit"),
                 Line::styled("Available here", BOLD),
                 Line::raw(action_hints(app)),
@@ -1336,9 +1451,12 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                     }
                 }
                 PreviewPlan::Ready(p) => {
+                    if app.preview_details {
+                        l.extend(plan_lines(p, host));
+                        return draw_modal_body(f, app, m, area, format!(" {what} on {host} · Execution details "), l);
+                    }
                     if *kind == llmctl_core::OpKind::Stop {
                         l.push(Line::styled(format!("Stop service {workload} on {host}"), BOLD));
-                        l.push(Line::styled("y stop service · Esc cancel · PgUp/PgDn details", BOLD));
                         let impact = if p.stop_targets.is_empty() {
                             "No running service in this plan".to_owned()
                         } else {
@@ -1355,10 +1473,6 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                         }
                     }
                     if let Some(impact) = &p.switch {
-                        l.push(Line::styled(
-                            "y Wait and switch · I Interrupt and switch now · Esc cancel",
-                            BOLD,
-                        ));
                         l.push(Line::raw(format!(
                             "Starting on {host}: {}",
                             p.plan.expected_model
@@ -1425,7 +1539,6 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                                 l.push(Line::raw(format!("Rollback restarts: {}", restarts.into_iter().collect::<Vec<_>>().join(", "))));
                             }
                         }
-                        l.push(Line::styled("PgUp/PgDn scroll impact and plan details", DIM));
                     }
                     if let (Some(a), Some(pr)) = (alias, profile) {
                         let name = pr.env_source.rsplit('/').next().unwrap_or(&pr.env_source);
@@ -1442,14 +1555,8 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                             DIM,
                         ));
                     }
-                    l.extend(plan_lines(p, host));
-                    l.push(Line::raw(""));
-                    if p.switch.is_none() && *kind != llmctl_core::OpKind::Stop {
-                        l.push(if *kind == llmctl_core::OpKind::Run {
-                            Line::styled("Agent upgrade needed for model switching · Esc close", STALE)
-                        } else {
-                            Line::styled("y admit this plan · n / esc cancel", BOLD)
-                        });
+                    if !matches!(kind, llmctl_core::OpKind::Run | llmctl_core::OpKind::Stop) {
+                        l.extend(plan_lines(p, host));
                     }
                 }
             }
@@ -1480,7 +1587,7 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                             WatchStatus::Expired => Line::styled("Updates paused after 30 min offline. Esc, then o for Operations.", STALE),
                         });
                     }
-                    l.extend(op_detail(app, host, op));
+                    l.extend(op_detail(app, host, op, app.preview_details));
                 }
             }
             l.push(Line::styled("esc / enter close", BOLD));
@@ -1488,13 +1595,19 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
             (format!(" {prefix}{kind} {workload} on {host} "), l)
         }
     };
+    draw_modal_body(f, app, m, area, title, lines);
+}
+
+fn draw_modal_body(f: &mut Frame, app: &App, m: &Modal, area: Rect, title: String, lines: Vec<Line>) {
     let h = (Paragraph::new(lines.clone())
         .wrap(Wrap { trim: false })
         .line_count(area.width.min(96).saturating_sub(2))
         .min(u16::MAX as usize - 2) as u16
         + 2)
     .max(5);
-    let rect = centered(area, 96, h);
+    let rect = if matches!(m, Modal::Preview { plan: PreviewPlan::Ready(_), .. }) {
+        Rect { width: area.width.min(96), x: area.x + area.width.saturating_sub(96) / 2, ..area }
+    } else { centered(area, 96, h) };
     f.render_widget(Clear, rect);
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     let max_scroll = paragraph.line_count(rect.width.saturating_sub(2)).saturating_sub(rect.height.saturating_sub(2) as usize);
@@ -1529,14 +1642,5 @@ fn truncate(s: &str, n: usize) -> String {
         let mut out: String = s.chars().take(n.saturating_sub(1)).collect();
         out.push('…');
         out
-    }
-}
-
-fn compact(v: &serde_json::Value) -> String {
-    let s = v.to_string();
-    if s.len() > 400 {
-        format!("{}…", &s[..s.char_indices().take_while(|(i, _)| *i < 400).last().map(|(i, _)| i).unwrap_or(0)])
-    } else {
-        s
     }
 }

@@ -1,30 +1,30 @@
- llmctl-next  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
-┌ Run by host · b ┌ run vllm-engine on workstation: preview ─────────────────────────────────────────────────────┐─────────────────┐
-│ Launch configura│REFUSED: the plan changed since the preview — nothing ran.                                    │                 │
-│  qwen27b        │  agent: inventory revision moved 42 -> 43: the stop targets changed                          │                 │
-│  qwen38-unc     │Review the fresh plan below and confirm again.                                                │                 │
-│ workloads on wor│                                                                                              │                 │
-│  vllm-engine    │y Wait and switch · I Interrupt and switch now · Esc cancel                                   │                 │
-│  llama-router   │Starting on workstation: qwen3.8-27b                                                          │                 │
-│  ollama-gpu1    │Going offline on workstation                                                                  │                 │
-│ workloads on m5 │  llama-router (model IDs unverified)                                                         │                 │
-│  llama-swap     │  ollama-gpu1 (model IDs unverified)                                                          │                 │
-│ workloads on mbp│Wait asks new routed requests to retry and waits for zero active.                             │                 │
-│  llama-swap     │If counts are unavailable, Wait holds. Interrupt can cut requests.                            │ [stale]         │
-│                 │Direct requests bypass the gate and may be cut.                                               │                 │
-│                 │Active requests: unknown routed · direct traffic unknown                                      │                 │
-│                 │Until verified ready: No estimate yet                                                         │                 │
-│                 │Expected to stay available: unverified by agent                                               │                 │
-│                 │On failure: agent attempts rollback. Check the result for recovery.                           │                 │
-│                 │PgUp/PgDn scroll impact and plan details                                                      │                 │
-│                 │plan: run vllm-engine on workstation @ inventory revision 43                                  │                 │
-│                 │expected model: qwen3.8-27b  gpus: workstation/gpu/0                                          │                 │
-│                 │STOP TARGETS: ollama-gpu1, llama-router                                                       │                 │
-│                 │steps:                                                                                        │                 │
-│                 │   1. stop ollama-gpu1                                                                        │                 │
-│                 │   2. stop llama-router                                                                       │                 │
-│                 │   3. start vllm-engine                                                                       │                 │
-│                 │   4. wait for vllm-engine readiness                                                          │                 │
-└─────────────────│rollback (on failure):                                                                        │─────────────────┘
+                  ┌ run vllm-engine on workstation: preview ─────────────────────────────────────────────────────┐
+                  │REFUSED: the plan changed since the preview — nothing ran.                                    │
+                  │  agent: inventory revision moved 42 -> 43: the stop targets changed                          │
+                  │Review the fresh plan below and confirm again.                                                │
+                  │                                                                                              │
+                  │Starting on workstation: qwen3.8-27b                                                          │
+                  │Going offline on workstation                                                                  │
+                  │  llama-router (model IDs unverified)                                                         │
+                  │  ollama-gpu1 (model IDs unverified)                                                          │
+                  │Wait asks new routed requests to retry and waits for zero active.                             │
+                  │If counts are unavailable, Wait holds. Interrupt can cut requests.                            │
+                  │Direct requests bypass the gate and may be cut.                                               │
+                  │Active requests: unknown routed · direct traffic unknown                                      │
+                  │Until verified ready: No estimate yet                                                         │
+                  │Expected to stay available: unverified by agent                                               │
+                  │On failure: agent attempts rollback. Check the result for recovery.                           │
+                  │                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │
                   └──────────────────────────────────────────────────────────────────────────────────────────────┘
-s stop service · enter run preset · ↑↓ select · q quit
+y Wait and switch · I Interrupt and switch now · Esc cancel
+d execution details · PgUp/PgDn scroll

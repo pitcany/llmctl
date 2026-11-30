@@ -77,7 +77,7 @@ impl Worker {
                 };
                 self.send(Msg::EngineModels { generation, inventory });
             }
-            Request::RefreshHosts { skip } => {
+            Request::RefreshHosts { skip, discover } => {
                 // Concurrently, each bounded; each snapshot is posted as
                 // it lands.
                 let mut tasks = Vec::new();
@@ -88,7 +88,28 @@ impl Worker {
                     let (t, me) = (t.clone(), self.clone());
                     tasks.push(tokio::spawn(async move {
                         let snap = fetch_one(&t, me.timeout).await;
+                        let mut reads = tokio::task::JoinSet::new();
+                        if discover && !snap.is_stale() {
+                            for w in snap.shown().into_iter().flat_map(|s| &s.workloads) {
+                                let kind = crate::app::hosts::engine_kind(w);
+                                if crate::app::hosts::model_server(kind) && !w.observation_unknown && w.process.eq_ignore_ascii_case("running") {
+                                    let (api, name, kind, limit) = (t.api.clone(), w.name.clone(), kind.to_owned(), me.timeout);
+                                    reads.spawn(async move {
+                                        let list = service_models(api, &name, &kind, limit).await?;
+                                        Some((name, list))
+                                    });
+                                }
+                            }
+                        }
+                        let fresh = !snap.is_stale();
                         me.send(Msg::Hosts(vec![snap]));
+                        if discover && fresh {
+                            let mut models = std::collections::BTreeMap::new();
+                            while let Some(read) = reads.join_next().await {
+                                if let Ok(Some((service, list))) = read { models.insert(service, list); }
+                            }
+                            me.send(Msg::ServiceModels { host: t.name, models });
+                        }
                     }));
                 }
                 for t in tasks {
@@ -555,33 +576,35 @@ async fn logs_page(
     }
 }
 
-/// One host's GPU/memory picture: cards and VRAM records, the lane
-/// workloads' budgets and running lanes, and every engine that can say
-/// what it has loaded. A workload without lane records is not a lane
-/// workload (the error is the answer, not a fault).
+/// Read the IDs exposed by one multi-model service without changing its state.
+async fn service_models(api: Arc<dyn AgentApi>, name: &str, kind: &str, limit: Duration) -> Option<ModelList> {
+    let mut list = if kind == "llama_swap" {
+        let status = bounded(limit, api.lanes_status(name.to_owned())).await.ok()?;
+        let available: Vec<_> = status.lanes.into_iter().map(|l| l.id).collect();
+        let loaded = match available.first() {
+            Some(first) => bounded(limit, api.lanes_running(name.to_owned(), first.clone())).await.ok(),
+            None => None,
+        };
+        ModelList { available, loaded }
+    } else {
+        let report = bounded(limit, api.engine_report(name.to_owned())).await.ok()?;
+        if report.state != "ready" { return None; }
+        ModelList { available: report.servable, loaded: report.loaded }
+    };
+    list.available.extend(list.loaded.iter().flatten().cloned());
+    list.available.sort();
+    list.available.dedup();
+    Some(list)
+}
+
 /// Read only the selected host and engine. The catalog also covers stopped engines.
 async fn engine_inventory(api: Arc<dyn AgentApi>, kind: &str, services: Vec<String>, limit: Duration) -> EngineInventory {
     let mut tasks = tokio::task::JoinSet::new();
     for name in services {
         let api = api.clone();
-        let lanes = kind == "llama_swap";
+        let kind = kind.to_owned();
         tasks.spawn(async move {
-            let mut list = if lanes {
-                let status = bounded(limit, api.lanes_status(name.clone())).await.ok()?;
-                let available: Vec<_> = status.lanes.into_iter().map(|l| l.id).collect();
-                let loaded = match available.first() {
-                    Some(first) => bounded(limit, api.lanes_running(name.clone(), first.clone())).await.ok(),
-                    None => Some(Vec::new()),
-                };
-                ModelList { available, loaded }
-            } else {
-                let report = bounded(limit, api.engine_report(name.clone())).await.ok()?;
-                if report.state != "ready" { return None; }
-                ModelList { available: report.servable, loaded: report.loaded }
-            };
-            list.available.extend(list.loaded.iter().flatten().cloned());
-            list.available.sort();
-            list.available.dedup();
+            let list = service_models(api, &name, &kind, limit).await?;
             Some((name, list))
         });
     }

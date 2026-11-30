@@ -31,7 +31,7 @@ pub fn canonical_kind(kind: &str) -> &str {
     }
 }
 
-fn engine_kind(workload: &WorkloadView) -> &str {
+pub fn engine_kind(workload: &WorkloadView) -> &str {
     workload
         .engine_kind
         .as_deref()
@@ -40,6 +40,8 @@ fn engine_kind(workload: &WorkloadView) -> &str {
         .map(canonical_kind)
         .unwrap_or_else(|| match workload.name.as_str() {
             "llama-swap" => "llama_swap",
+            "ollama" => "ollama",
+            "lm-studio" => "lm_studio",
             _ => "unspecified",
         })
 }

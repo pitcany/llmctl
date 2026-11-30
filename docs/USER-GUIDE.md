@@ -419,19 +419,28 @@ not shown after a reload; an API client can still read it by job id
 
 ## TUI reference
 
+### Find a loaded model
+
+Open `llmctl-next tui`. **Serving** groups verified and loaded model IDs by host.
+Press **/**, type `mimo9b-m5`, and press **Enter** to finish the search.
+Select the exact ID and press **Enter** to see its hosts. If m5 reports it
+loaded, its row shows **m5 · service llama-swap · Loaded · Inspect**.
+Press **Enter** to inspect the model. This sends no service operation.
+Press **Esc** to return. **d** opens the separate host and service controls.
+
 ### Switch to an exact fleet model
 
 Someone is using the workstation's current model. Switch to
 `qwen3.8-flash-next-strata` on `workstation` after their routed request
 finishes. Use a writable connection to the workstation agent.
 
-1. Open `llmctl-next tui`. Press **w** for Run and **/** to search for
+1. Open `llmctl-next tui`. Press **/** on Serving to search for
    `qwen3.8-flash-next-strata`. Press **Enter** to apply the search.
    Select that exact ID and press **Enter** again.
    Select **workstation** and press **Enter** to preview the switch.
 2. Read **Starting on**, **Going offline**, and **Expected to stay available**.
-   A service can serve multiple model IDs. Review the rollback and use
-   **PgUp/PgDn** to read the full plan. **Esc** closes the preview without
+   A service can serve multiple model IDs. Review the rollback. Press **d** for execution details and **PgUp/PgDn**
+   to scroll. Press **d** again to return to the impact. **Esc** closes the preview without
    submitting an operation.
 3. Press **y** for **Wait and switch**. The router asks new requests to those
    endpoints to retry and the agent waits for the active routed count to reach
@@ -445,7 +454,8 @@ finishes. Use a writable connection to the workstation agent.
 5. If startup fails, read the failed phase, the rollback outcome, and
    **Still usable on workstation**. Use the exact IDs listed by the endpoint
    checks. A restarted service can have an empty model list. Press **o**
-   after closing the result to review the operation again.
+   after closing the result to review the operation again. Press **v** for
+   execution details.
 
 ### Original llmctl TUI
 

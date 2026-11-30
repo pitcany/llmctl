@@ -47,6 +47,7 @@ pub const LOG_KEEP: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Screen {
+    Serving,
     Hosts,
     Run,
     Ops,
@@ -57,7 +58,8 @@ pub enum Screen {
 }
 
 impl Screen {
-    pub const ALL: [Screen; 7] = [
+    pub const ALL: [Screen; 8] = [
+        Screen::Serving,
         Screen::Hosts,
         Screen::Run,
         Screen::Ops,
@@ -69,6 +71,7 @@ impl Screen {
 
     pub fn key(self) -> char {
         match self {
+            Screen::Serving => 'h',
             Screen::Hosts => 'd',
             Screen::Run => 'w',
             Screen::Ops => 'o',
@@ -81,6 +84,7 @@ impl Screen {
 
     pub fn title(self) -> &'static str {
         match self {
+            Screen::Serving => "Serving",
             Screen::Hosts => "Hosts",
             Screen::Run => "Run",
             Screen::Ops => "Operations",
@@ -120,7 +124,7 @@ pub enum Request {
     EngineModels { generation: u64, host: String, kind: String, services: Vec<String> },
     /// The bounded multi-host status call; `skip` = unreachable hosts not
     /// due for another try (their snapshot stays as it is).
-    RefreshHosts { skip: Vec<String> },
+    RefreshHosts { skip: Vec<String>, discover: bool },
     RefreshOps { hosts: Vec<String> },
     RefreshAudit { hosts: Vec<String> },
     /// Per host: its workload names (lane records and engine reports are
@@ -218,6 +222,7 @@ pub enum Msg {
     /// Snapshots as they land: one host's answer (or timeout) at a time, so
     /// a sleeping host never holds back the others.
     Hosts(Vec<HostSnapshot>),
+    ServiceModels { host: String, models: BTreeMap<String, hosts::ModelList> },
     /// Every host asked in this refresh has answered or timed out.
     HostsDone,
     Ops(Vec<HostResult<Vec<OperationView>>>),
@@ -297,6 +302,7 @@ impl From<Result<PlanResponse, ApiErr>> for PreviewPlan {
 
 #[derive(Debug, Clone)]
 pub enum Modal {
+    ModelInfo { model: String, host: String, service: String },
     Help,
     AuditDetail { host: String, event: AuditFinding },
     /// A yes/no question in front of a write that has no plan (cancel,
@@ -433,6 +439,9 @@ pub struct App {
     pub host_order: Vec<String>,
     pub hosts: Vec<HostSnapshot>,
     pub hosts_sel: usize,
+    pub serving_scroll: u16,
+    pub serving_max: std::cell::Cell<u16>,
+    pub service_models: BTreeMap<String, BTreeMap<String, hosts::ModelList>>,
     pub open_engine: Option<(String, String)>,
     engine_generation: u64,
     engine_initial_selection: bool,
@@ -451,6 +460,7 @@ pub struct App {
     pub ops: Vec<(String, OperationView)>,
     pub ops_errors: Vec<(String, String)>,
     pub ops_sel: usize,
+    pub ops_details: bool,
     pub ops_scroll: u16,
     pub ops_max: std::cell::Cell<u16>,
     pub ops_page: std::cell::Cell<u16>,
@@ -459,6 +469,7 @@ pub struct App {
     pub gpu: Vec<HostGpu>,
     pub logs: LogsView,
     pub modal: Option<Modal>,
+    pub preview_details: bool,
     pub preview_scroll: u16,
     pub preview_max: std::cell::Cell<u16>,
     last_admit_attempt: u64,
@@ -485,7 +496,7 @@ pub struct App {
 impl App {
     pub fn new(host_order: Vec<String>, read_only: bool) -> Self {
         Self {
-            screen: Screen::Hosts,
+            screen: Screen::Serving,
             now: Utc::now(),
             local_time: true,
             read_only,
@@ -493,6 +504,9 @@ impl App {
             host_order,
             hosts: Vec::new(),
             hosts_sel: 0,
+            serving_scroll: 0,
+            serving_max: Default::default(),
+            service_models: BTreeMap::new(),
             open_engine: None,
             engine_generation: 0,
             engine_initial_selection: false,
@@ -511,6 +525,7 @@ impl App {
             ops: Vec::new(),
             ops_errors: Vec::new(),
             ops_sel: 0,
+            ops_details: false,
             ops_scroll: 0,
             ops_max: Default::default(),
             ops_page: Default::default(),
@@ -519,6 +534,7 @@ impl App {
             gpu: Vec::new(),
             logs: LogsView { follow: true, ..LogsView::default() },
             modal: None,
+            preview_details: false,
             preview_scroll: 0,
             preview_max: Default::default(),
             last_admit_attempt: 0,
@@ -762,7 +778,7 @@ impl App {
                 .collect()
         };
         self.first_hosts = false;
-        Request::RefreshHosts { skip }
+        Request::RefreshHosts { skip, discover: matches!(self.screen, Screen::Run | Screen::Serving) }
     }
 
     fn ops_request(&mut self, now: Instant) -> Request {
@@ -910,6 +926,19 @@ impl App {
             matches!(key.code, KeyCode::Down | KeyCode::Char('j')),
         );
         match self.screen {
+            Screen::Serving => {
+                self.serving_scroll = self.serving_scroll.min(self.serving_max.get());
+                self.serving_scroll = match key.code {
+                    KeyCode::Home => 0,
+                    KeyCode::End => self.serving_max.get(),
+                    KeyCode::PageDown => self.serving_scroll.saturating_add(10),
+                    KeyCode::PageUp => self.serving_scroll.saturating_sub(10),
+                    _ if down => self.serving_scroll.saturating_add(1),
+                    _ if up => self.serving_scroll.saturating_sub(1),
+                    _ => self.serving_scroll,
+                };
+                Vec::new()
+            }
             Screen::Hosts => self.host_key(key.code, now),
             Screen::Run => {
                 let n = self.run_rows().len();
@@ -950,9 +979,15 @@ impl App {
                 let previous = self.ops_sel;
                 step(&mut self.ops_sel, self.ops.len(), up, down);
                 if previous != self.ops_sel {
+                    self.ops_details = false;
                     self.ops_scroll = 0;
                 }
                 match key.code {
+                    KeyCode::Char('v') => {
+                        self.ops_details = !self.ops_details;
+                        self.ops_scroll = 0;
+                        Vec::new()
+                    }
                     KeyCode::PageDown | KeyCode::PageUp => {
                         let page = self.ops_page.get().max(1);
                         self.ops_scroll = if key.code == KeyCode::PageDown {
@@ -1134,6 +1169,7 @@ impl App {
             .find(|w| w.host == host && w.workload.name == workload)
             .map(|w| w.workload.model.clone());
         self.preview_generation += 1;
+        self.preview_details = false;
         self.preview_scroll = 0;
         self.modal = Some(Modal::Preview {
             host: host.clone(),
@@ -1167,6 +1203,7 @@ impl App {
             _ => None,
         });
         self.preview_generation += 1;
+        self.preview_details = false;
         self.preview_scroll = 0;
         self.modal = Some(Modal::Preview {
             host: host.clone(),
@@ -1283,6 +1320,11 @@ impl App {
     }
 
     fn modal_key(&mut self, key: KeyEvent) -> Vec<Request> {
+        if key.code == KeyCode::Char('d') && matches!(self.modal, Some(Modal::Preview { plan: PreviewPlan::Ready(_), kind: OpKind::Run | OpKind::Stop, .. })) {
+            self.preview_details = !self.preview_details;
+            self.preview_scroll = 0;
+            return Vec::new();
+        }
         if matches!(self.modal, Some(Modal::Preview { .. } | Modal::AuditDetail { .. } | Modal::Progress { .. })) {
             match key.code {
                 KeyCode::PageDown => { self.preview_scroll = self.preview_scroll.saturating_add(8).min(self.preview_max.get()); return Vec::new(); }
@@ -1294,6 +1336,10 @@ impl App {
         let no = matches!(key.code, KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q'));
         match self.modal.take() {
             None => Vec::new(),
+            Some(m @ Modal::ModelInfo { .. }) => {
+                if !(no || key.code == KeyCode::Enter) { self.modal = Some(m); }
+                Vec::new()
+            }
             Some(Modal::Help) => Vec::new(),
             Some(m @ Modal::AuditDetail { .. }) => {
                 if !(no || key.code == KeyCode::Enter) {
@@ -1349,6 +1395,7 @@ impl App {
                             return Vec::new();
                         }
                         self.last_admit_attempt += 1;
+                        self.preview_details = false;
                         self.preview_scroll = 0;
                         let attempt = self.last_admit_attempt;
                         let req = Request::Admit {
@@ -1393,6 +1440,12 @@ impl App {
                 }
             }
             Some(m @ Modal::Progress { .. }) => {
+                if key.code == KeyCode::Char('v') {
+                    self.preview_details = !self.preview_details;
+                    self.preview_scroll = 0;
+                    self.modal = Some(m);
+                    return Vec::new();
+                }
                 if key.code == KeyCode::Char('I') {
                     if let Modal::Progress {
                         host,
@@ -1440,7 +1493,7 @@ impl App {
     fn refresh_selection(&mut self, msg: Msg, now: Instant) -> Vec<Request> {
         if !matches!(
             msg,
-            Msg::Hosts(_) | Msg::Presets(_) | Msg::Catalog(_) | Msg::ScanDone { .. } | Msg::EngineModels { .. }
+            Msg::Hosts(_) | Msg::Presets(_) | Msg::Catalog(_) | Msg::ScanDone { .. } | Msg::EngineModels { .. } | Msg::ServiceModels { .. }
         ) {
             return self.apply_msg(msg, now);
         }
@@ -1451,12 +1504,12 @@ impl App {
             Browse::Hosts(m) => app
                 .variant_hosts(m)
                 .into_iter()
-                .map(|t| (t.host, t.preset, t.name))
+                .map(|t| (t.host, t.preset, t.name, t.inspect))
                 .collect::<Vec<_>>(),
             _ => app
                 .variants()
                 .into_iter()
-                .map(|m| (String::new(), false, m))
+                .map(|m| (String::new(), false, m, false))
                 .collect(),
         };
         let old = (hosts(self), runs(self), cats(self), models(self));
@@ -1492,12 +1545,27 @@ impl App {
                 }
                 Vec::new()
             }
+            Msg::ServiceModels { host, models } => {
+                if matches!(self.screen, Screen::Run | Screen::Serving) && !self.host_stale(&host) {
+                    self.service_models.insert(host, models);
+                }
+                Vec::new()
+            }
             Msg::HostsDone => {
                 self.hosts_pace.finish();
                 Vec::new()
             }
             Msg::Hosts(snaps) => {
                 for s in snaps {
+                    if s.is_stale() || !matches!(self.screen, Screen::Run | Screen::Serving) {
+                        self.service_models.remove(&s.name);
+                    } else if let Some(known) = self.service_models.get_mut(&s.name) {
+                        let previous = self.hosts.iter().find(|h| h.name == s.name).and_then(HostSnapshot::shown);
+                        known.retain(|service, _| s.shown().into_iter().flat_map(|h| &h.workloads).any(|w| {
+                            w.name == *service && !w.observation_unknown && w.process.eq_ignore_ascii_case("running")
+                                && previous.is_some_and(|old| old.workloads.iter().any(|p| p.name == *service && p.pid == w.pid && hosts::engine_kind(p) == hosts::engine_kind(w)))
+                        }));
+                    }
                     match self.hosts.iter_mut().find(|h| h.name == s.name) {
                         Some(h) => h.replace_with(s),
                         None => self.hosts.push(s),
@@ -1616,6 +1684,7 @@ impl App {
                     plan: fresh.into(),
                     refused: Some(reason),
                 });
+                self.preview_details = false;
                 self.preview_scroll = 0;
                 Vec::new()
             }

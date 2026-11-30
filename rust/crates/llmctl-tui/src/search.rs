@@ -1,6 +1,9 @@
-//! Fleet model discovery. A variant is keyed by its full configured model ID.
+//! Fleet model discovery. A variant is keyed by its exact model ID.
 //! A launch target additionally identifies the host and workload or preset.
-use crate::app::{App, CatalogRow, RunRow};
+use crate::app::{
+    hosts::{engine_kind, model_server},
+    App, CatalogRow, RunRow, WorkloadRow,
+};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Browse {
@@ -16,6 +19,7 @@ pub struct Target {
     pub name: String,
     pub workload: Option<String>,
     pub preset: bool,
+    pub inspect: bool,
     pub stale: bool,
     pub state: String,
 }
@@ -30,53 +34,137 @@ pub(crate) fn variant_label(model: &str) -> Option<&'static str> {
 
 impl App {
     pub fn targets(&self) -> Vec<Target> {
-        let mut targets = Vec::new();
         let query = self.query.to_lowercase();
+        let mut targets = Vec::new();
         for row in self.all_run_rows() {
-            let (t, aliases) = match row {
-                RunRow::Workload(w) => (
-                    Target {
-                        model: w.workload.model.clone(),
-                        host: w.host.into(),
-                        name: w.workload.name.clone(),
-                        workload: Some(w.workload.name.clone()),
-                        preset: false,
-                        stale: w.stale,
-                        state: w.workload.readiness.clone(),
-                    },
-                    String::new(),
-                ),
-                RunRow::Preset { host, preset, stale } => (
-                    Target {
-                        model: preset.served_name.clone(),
-                        host: host.into(),
-                        name: preset.alias.clone(),
-                        workload: preset.link.as_ref().map(|l| l.workload.clone()),
-                        preset: true,
-                        stale,
-                        state: if preset.link.is_some() {
-                            "launch configuration"
-                        } else {
-                            "unlinked configuration"
-                        }
-                        .into(),
-                    },
-                    preset.model_id.clone(),
-                ),
-            };
-            if matches!(self.browse, Browse::Hosts(_))
-                || [
-                    t.model.as_str(),
-                    variant_label(&t.model).unwrap_or(""),
-                    t.name.as_str(),
-                    aliases.as_str(),
-                    t.workload.as_deref().unwrap_or(""),
-                ]
-                .iter()
-                .any(|s| s.to_lowercase().contains(&query))
-            {
-                targets.push(t);
+            match row {
+                RunRow::Workload(row) => targets.extend(self.workload_targets(&row)),
+                RunRow::Preset {
+                    host,
+                    preset,
+                    stale,
+                } => {
+                    let linked = preset
+                        .link
+                        .as_ref()
+                        .and_then(|link| self.workload_on(host, &link.workload));
+                    if linked.is_some_and(|w| model_server(engine_kind(w))) {
+                        continue;
+                    }
+                    let serving = preset.link.as_ref().is_some_and(|link| link.active)
+                        && linked.and_then(verified_model) == Some(preset.served_name.as_str());
+                    targets.push((
+                        Target {
+                            model: preset.served_name.clone(),
+                            host: host.into(),
+                            name: preset.alias.clone(),
+                            workload: preset.link.as_ref().map(|l| l.workload.clone()),
+                            preset: true,
+                            inspect: serving,
+                            stale,
+                            state: if serving {
+                                "Verified ready"
+                            } else if preset.link.is_some() {
+                                "Launch configuration"
+                            } else {
+                                "Unlinked configuration"
+                            }
+                            .into(),
+                        },
+                        preset.model_id.clone(),
+                    ));
+                }
             }
+        }
+        targets
+            .into_iter()
+            .filter_map(|(t, alias)| {
+                (matches!(self.browse, Browse::Hosts(_))
+                    || [
+                        &t.model,
+                        &t.name,
+                        &alias,
+                        variant_label(&t.model).unwrap_or(""),
+                        t.workload.as_deref().unwrap_or(""),
+                    ]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&query)))
+                .then_some(t)
+            })
+            .collect()
+    }
+
+    pub(crate) fn workload_on(
+        &self,
+        host: &str,
+        service: &str,
+    ) -> Option<&llmctl_client::wire::WorkloadView> {
+        self.hosts
+            .iter()
+            .find(|h| h.name == host)?
+            .shown()?
+            .workloads
+            .iter()
+            .find(|w| w.name == service)
+    }
+
+    fn workload_targets(&self, row: &WorkloadRow<'_>) -> Vec<(Target, String)> {
+        let w = row.workload;
+        let target = |model: &str, state: &str, inspect| {
+            (
+                Target {
+                    model: model.into(),
+                    host: row.host.into(),
+                    name: w.name.clone(),
+                    workload: Some(w.name.clone()),
+                    preset: false,
+                    inspect,
+                    stale: row.stale,
+                    state: state.into(),
+                },
+                String::new(),
+            )
+        };
+        if model_server(engine_kind(w)) {
+            return self
+                .service_models
+                .get(row.host)
+                .and_then(|s| s.get(&w.name))
+                .into_iter()
+                .flat_map(|list| {
+                    list.available.iter().map(|id| {
+                        let state = match &list.loaded {
+                            Some(loaded) if loaded.contains(id) => "Loaded",
+                            Some(_) => "Available · not loaded",
+                            None => "Available · load state unknown",
+                        };
+                        target(id, state, true)
+                    })
+                })
+                .collect();
+        }
+        let observed = verified_model(w);
+        let state = if w.observation_unknown {
+            "Observation unavailable".into()
+        } else if w.process.eq_ignore_ascii_case("stopped") {
+            if w.recovery_state == "manager_retrying" {
+                "Stopped · restarting".into()
+            } else {
+                "Stopped".into()
+            }
+        } else if w.readiness.eq_ignore_ascii_case("ready") && observed != Some(w.model.as_str()) {
+            match observed {
+                Some(other) => format!("Serving {other}"),
+                None => "Service ready · model unverified".into(),
+            }
+        } else if w.readiness.eq_ignore_ascii_case("NotReady") {
+            format!("{} · endpoint not ready", w.process)
+        } else {
+            format!("{} · {}", w.process, w.readiness)
+        };
+        let mut targets = vec![target(&w.model, &state, observed == Some(w.model.as_str()))];
+        if let Some(id) = observed.filter(|id| **id != w.model) {
+            targets.push(target(id, "Running · Ready", true));
         }
         targets
     }
@@ -93,6 +181,18 @@ impl App {
             .into_iter()
             .filter(|t| t.model == model && t.workload.is_some())
             .collect()
+    }
+}
+
+pub(crate) fn verified_model(w: &llmctl_client::wire::WorkloadView) -> Option<&str> {
+    if !w.observation_unknown
+        && w.process.eq_ignore_ascii_case("running")
+        && w.readiness.eq_ignore_ascii_case("ready")
+        && w.served_model_verified
+    {
+        w.served_model.as_deref()
+    } else {
+        None
     }
 }
 

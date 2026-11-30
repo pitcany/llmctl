@@ -24,7 +24,9 @@ impl App {
             return Some(Vec::new());
         }
         match key {
-            KeyCode::Char('/') if matches!(self.screen, Screen::Run | Screen::Catalog) => {
+            KeyCode::Char('/') if matches!(self.screen, Screen::Serving | Screen::Run | Screen::Catalog) => {
+                let from_serving = self.screen == Screen::Serving;
+                if from_serving { self.screen = Screen::Run; }
                 if self.screen == Screen::Run {
                     self.show_variants();
                     self.query.clear();
@@ -35,7 +37,7 @@ impl App {
                 }
                 self.message = None;
                 self.editing = true;
-                Some(Vec::new())
+                Some(if from_serving { self.on_enter(now) } else { Vec::new() })
             }
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
                 let i = Screen::ALL.iter().position(|s| *s == self.screen)?;
@@ -133,6 +135,10 @@ impl App {
                         self.message = Some(format!("{} has no configured workload on {}", t.name, t.host));
                         Vec::new()
                     }
+                    Some(t) if t.inspect => {
+                        self.modal = Some(Modal::ModelInfo { model: t.model.clone(), host: t.host.clone(), service: t.workload.clone().expect("configured service") });
+                        Vec::new()
+                    }
                     Some(t) if t.preset => self.start_preset_preview(&t.host, &t.name, t.stale),
                     Some(t) => self.start_preview(OpKind::Run, t.host.clone(), t.name.clone(), t.stale),
                 };
@@ -145,6 +151,7 @@ impl App {
                 };
                 let up = matches!(key, KeyCode::Up | KeyCode::Char('k'));
                 step(&mut self.model_sel, count, up, !up);
+                self.message = None;
                 Some(Vec::new())
             }
             KeyCode::Char('s' | 'S' | 'T') => Some(Vec::new()),
@@ -172,9 +179,12 @@ impl App {
     pub(crate) fn catalog_launch<'a>(&'a self, host: &str, model: &CatalogModel) -> Option<RunRow<'a>> {
         let exact = |id: &str| model.name == id || model.source.as_deref() == Some(id);
         self.all_run_rows().into_iter().find(|row| match row {
-            RunRow::Workload(w) => w.host == host && exact(&w.workload.model),
+            RunRow::Workload(w) => w.host == host && !hosts::model_server(hosts::engine_kind(w.workload)) && exact(&w.workload.model),
             RunRow::Preset { host: h, preset, .. } => {
-                *h == host && preset.link.is_some() && (exact(&preset.model_id) || exact(&preset.served_name))
+                let Some(link) = &preset.link else { return false };
+                let service = self.workload_on(host, &link.workload);
+                *h == host && !service.is_some_and(|w| hosts::model_server(hosts::engine_kind(w)))
+                    && (exact(&preset.model_id) || exact(&preset.served_name))
             }
         })
     }

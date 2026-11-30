@@ -67,6 +67,7 @@ async fn hosts_stop_previews_the_selected_engine_and_waits_for_confirmation() {
     let fake = ws();
     let mut r = runner(vec![target(fake.clone(), true)], false, T);
     settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
+    r.step(key('d')).unwrap();
     r.step(code(KeyCode::Enter)).unwrap();
     r.step(code(KeyCode::Down)).unwrap();
     for stop in ['s', 'S'] {
@@ -170,6 +171,8 @@ async fn run_previews_then_admits_exactly_that_plan_and_follows_it() {
     // Preview, then decline: nothing admitted.
     r.step(code(KeyCode::Enter)).unwrap();
     settle(&mut r, T, "plan", |r| matches!(&r.app.modal, Some(Modal::Preview { plan: PreviewPlan::Ready(_), .. }))).await;
+    assert!(screen_text(&r).contains("Going offline") && !screen_text(&r).contains("STOP TARGETS"));
+    r.step(key('d')).unwrap();
     assert!(screen_text(&r).contains("STOP TARGETS: ollama-gpu1"));
     r.step(key('n')).unwrap();
     assert!(r.app.modal.is_none());
@@ -213,7 +216,9 @@ async fn a_stale_plan_is_refused_and_the_fresh_one_must_be_confirmed_again() {
     settle(&mut r, T, "refused", |r| matches!(&r.app.modal, Some(Modal::Preview { refused: Some(_), plan: PreviewPlan::Ready(_), .. }))).await;
     let text = screen_text(&r);
     assert!(text.contains("REFUSED: the plan changed since the preview"), "{text}");
-    assert!(text.contains("STOP TARGETS: ollama-gpu1, llama-router"), "{text}");
+    assert!(text.contains("Going offline") && text.contains("llama-router"), "{text}");
+    r.step(key('d')).unwrap();
+    assert!(screen_text(&r).contains("STOP TARGETS: ollama-gpu1, llama-router"));
     assert!(fake.ops.lock().unwrap().is_empty(), "nothing may run on a stale confirmation");
     assert_eq!(fake.calls().iter().filter(|c| c.starts_with("admit")).count(), 1);
     // No retry on its own.
@@ -255,6 +260,8 @@ async fn a_sleeping_host_shows_stale_from_the_cache_within_the_timeout() {
     let m5 = r.app.hosts.iter().find(|h| h.name == "m5").unwrap();
     assert!(m5.is_stale());
     assert!(m5.shown().is_some(), "cached observations must be shown");
+    assert!(screen_text(&r).contains("Host offline · current models unknown"));
+    r.step(key('d')).unwrap();
     let text = screen_text(&r);
     assert!(text.contains("STALE"), "{text}");
     assert!(text.contains("last seen running"), "{text}");
@@ -266,7 +273,7 @@ async fn a_sleeping_host_shows_stale_from_the_cache_within_the_timeout() {
     // And the next automatic status refresh does not dial it again (a dial
     // can wake it); `r` does.
     let req = r.app.tick(Instant::now() + Duration::from_secs(6));
-    assert!(req.iter().any(|q| matches!(q, llmctl_tui::app::Request::RefreshHosts { skip } if skip == &vec!["m5".to_string()])), "{req:?}");
+    assert!(req.iter().any(|q| matches!(q, llmctl_tui::app::Request::RefreshHosts { skip, .. } if skip == &vec!["m5".to_string()])), "{req:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -288,6 +295,7 @@ async fn logs_follow_pages_by_cursor_and_lane_logs_come_from_the_lane() {
     fake.logs.lock().unwrap().extend([entry(1, "first"), entry(2, "second")]);
     let mut r = runner(vec![target(fake.clone(), true)], false, T);
     settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
+    r.step(key('d')).unwrap();
     // Enter opens the engine, then the selected workload log.
     r.step(code(KeyCode::Enter)).unwrap();
     r.step(code(KeyCode::Enter)).unwrap();

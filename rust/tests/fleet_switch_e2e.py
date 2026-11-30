@@ -143,6 +143,19 @@ def scenario(root: Path, stack: ExitStack) -> None:
     def url(name: str) -> str:
         return f"http://127.0.0.1:{ports[name]}"
 
+    @upstream.get("/api/version")
+    @upstream.get("/api/tags")
+    @upstream.get("/api/ps")
+    async def ollama_inventory(request: Request) -> JSONResponse:
+        """Report the fixture engine's actual loaded IDs through the Ollama read API."""
+        name = upstream_names[request.scope["server"][1]]
+        unit = json.loads(world_file.read_text())["units"].get(f"user/fake-{name}.service", {})
+        if not name.startswith("vendor") or not unit.get("active"):
+            return JSONResponse({"error": "service offline"}, status_code=503)
+        if request.url.path == "/api/version":
+            return JSONResponse({"version": "fixture"})
+        return JSONResponse({"models": [{"name": model} for model in unit["loaded"]]})
+
     @upstream.post("/v1/completions")
     async def infer(request: Request) -> JSONResponse:
         name = upstream_names[request.scope["server"][1]]
@@ -348,6 +361,9 @@ def scenario(root: Path, stack: ExitStack) -> None:
     def keys(*seq):
         tm("send-keys", "-t", "fleet", *seq)
 
+    see("Serving models by host")
+    see("Old/Chat · verified ready")
+    keys("d")
     see("Unspecified engine")
     keys("Enter")
     see("Old/Chat")
@@ -503,14 +519,16 @@ def scenario(root: Path, stack: ExitStack) -> None:
         if race:
             op = switch("flash")
         else:
-            keys("Enter")
+            see("service flash · Stopped")
+            prior_ids = {o["id"] for o in agent.get("/v1/operations").json()["operations"]}
+            keys("Down", "Enter")
             see("Wait and switch")
             keys("y")
             see("Draining on workstation · active routed requests: 1")
             op = next(
                 o
                 for o in agent.get("/v1/operations").json()["operations"]
-                if o["workload"] == "flash" and o["status"] == "admitted"
+                if o["workload"] == "flash" and o["id"] not in prior_ids
             )
             keys("I")
             see("Verified at endpoint on workstation: Flash/Next")
@@ -545,7 +563,8 @@ def scenario(root: Path, stack: ExitStack) -> None:
         if rollback_fails:
             rules.append(dict(unit="user/fake-old.service", kind="start", mode="before"))
         (root / "faults.json").write_text(json.dumps({"fail_effects": rules}))
-        keys("Enter")
+        see("service flash · Stopped")
+        keys("Down", "Enter")
         see("Wait and switch")
         keys("I")  # The separate immediate action in the preview.
         see(
@@ -639,6 +658,20 @@ def scenario(root: Path, stack: ExitStack) -> None:
         keys("Enter")
     see("workstation / Ollama · Models")
     before = operations()
+    keys("h", "r")
+    see("model-a · loaded · vendor")
+    see("model-b · loaded · vendor")
+    see("side-model · loaded · vendor-side")
+    keys("/", *"model-a", "Enter", "Enter")
+    see("workstation · service vendor · Loaded · Inspect")
+    keys("Enter")
+    see("Model information · read only")
+    keys("y", "I", "s", "T")
+    see("Model information · read only")
+    assert operations() == before
+    keys("Escape")
+    see("Enter inspect model")
+    keys("d")
     stop_preview()
     keys("Escape")
     see("stop vendor: not admitted")
@@ -685,6 +718,12 @@ def scenario(root: Path, stack: ExitStack) -> None:
         see("Active requests: 1 routed")
         see("vendor-side · side-model")
         see("agent attempts rollback")
+        assert "record intent" not in screen() and "Enter preview" not in screen()
+        keys("d")
+        see("Execution details")
+        see("STOP TARGETS")
+        keys("d")
+        see("Expected to stay available")
         if fail_readiness:
             # The target times out after 1s. The rollback gets 5s to start
             # the old service, so the same delay only fails the target.

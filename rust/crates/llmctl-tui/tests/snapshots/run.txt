@@ -1,5 +1,5 @@
- llmctl-next  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
-┌ Run by host · b models · p launch configurations · l logs ───────────────────────────────────────────────────────────────────────┐
+ llmctl-next  h Serving  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
+┌ Service controls by host · b models · p launch configurations · l logs ──────────────────────────────────────────────────────────┐
 │ Launch configurations · presets on workstation                                                                                   │
 │  qwen27b                qwen-qwen27b           tp 2  ctx 262144 serving                                                          │
 │  qwen38-unc             qwen3.8-27b            tp 2  ctx 262144 drift                                                            │

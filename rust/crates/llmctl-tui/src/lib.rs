@@ -75,6 +75,7 @@ fn kind_of_req(r: &Request) -> &'static str {
 fn kind_of_msg(m: &Msg) -> &'static str {
     match m {
         Msg::Hosts(_) => "host",
+        Msg::ServiceModels { .. } => "model discovery",
         Msg::EngineModels { .. } => "engine models",
         Msg::HostsDone => "hosts",
         Msg::Ops(_) => "ops",
