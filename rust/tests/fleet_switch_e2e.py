@@ -48,7 +48,12 @@ def write_inventory(root):
     gpu = {"host": "workstation", "index": 0}
     second_gpu = {"host": "workstation", "index": 1}
     vendor_gpu = {"host": "workstation", "index": 2}
-    cards = {"flash": [gpu, second_gpu], "side": [second_gpu], "vendor": [vendor_gpu]}
+    cards = {
+        "flash": [gpu, second_gpu],
+        "side": [second_gpu],
+        "vendor": [vendor_gpu],
+        "replacement": [vendor_gpu],
+    }
     workloads = []
     for name, model, port in [
         ("old", "Old/Chat", 8100),
@@ -56,6 +61,7 @@ def write_inventory(root):
         ("lite", "Flash/Lite", 8103),
         ("side", "Side/Model", 8101),
         ("vendor", "ModelService", 8104),
+        ("replacement", "Replacement/Chat", 8105),
     ]:
         unit = f"fake-{name}.service"
         workloads.append(
@@ -269,6 +275,37 @@ def scenario(root, stack):
     world = json.loads(world_file.read_text())
     world["units"]["user/fake-vendor.service"]["loaded"] = ["model-a", "model-b"]
     world_file.write_text(json.dumps(world))
+    # A whole-service switch includes both served IDs. A preview that misses
+    # one of them must be refreshed before the agent touches either service.
+    replacement = post("/v1/plans", {"kind": "run", "workload": "replacement"})
+    assert replacement["switch"]["outgoing"] == {"vendor": ["model-a", "model-b"]}
+    before = agent.get("/v1/operations").json()["operations"]
+    stale = agent.post("/v1/switches", json={
+        "admission": dict(protocol=1, kind="run", workload="replacement",
+                          idempotency_key=str(uuid4()), expected_revision=replacement["revision"],
+                          expected_stop_targets=replacement["stop_targets"], force=True),
+        "expected_model": replacement["plan"]["expected_model"],
+        "outgoing": {"vendor": ["model-a"]},
+    })
+    assert stale.status_code == 409 and stale.json()["error"]["code"] == "stale_plan", stale.text
+    assert agent.get("/v1/operations").json()["operations"] == before
+
+    # The service stays active while draining. A changed second model makes
+    # the confirmed list stale even though the stop target is identical.
+    counters.clear()
+    try:
+        pending = switch("replacement")
+        world["units"]["user/fake-vendor.service"]["loaded"] = ["model-a", "model-c"]
+        world_file.write_text(json.dumps(world))
+    finally:
+        counters.set()
+    failed = terminal(pending)
+    assert failed["status"] == "failed" and "plan changed" in failed["result"]["error"], failed
+    assert failed["result"]["usable"] == ["Old/Chat", "model-a", "model-c"], failed
+    assert all(phase["status"] == "pending" for phase in failed["phases"]), failed
+    world["units"]["user/fake-vendor.service"]["loaded"] = ["model-a", "model-b"]
+    world_file.write_text(json.dumps(world))
+    print("PASS whole-service switch preview, stale admission, drain recheck and fresh usable IDs")
     plan = post("/v1/plans", {"kind": "stop", "workload": "vendor"})
     assert plan["stop_targets"] == ["vendor"] and plan["stop_models"] == ["model-a", "model-b"]
     keys("Escape")

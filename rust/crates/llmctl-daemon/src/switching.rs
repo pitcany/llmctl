@@ -14,35 +14,6 @@ fn affected(plan: &Plan) -> impl Iterator<Item = &WorkloadName> {
     })
 }
 
-pub(super) fn outgoing(plan: &Plan, obs: &[ObservationLite]) -> BTreeMap<String, Vec<String>> {
-    let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for step in &plan.steps {
-        match step {
-            PlanStep::StopUnit { workload, .. } => {
-                let models = names.entry(workload.to_string()).or_default();
-                if let Some(o) = obs.iter().find(|o| o.workload == workload.as_str()) {
-                    if let ServedModel::Verified { model } = &o.served_model {
-                        models.insert(model.clone());
-                    }
-                    models.extend(o.loaded_models.iter().flatten().cloned());
-                }
-            }
-            PlanStep::UnloadModel { workload, model, .. }
-            | PlanStep::UnloadRouterModel { workload, model, .. } => {
-                names
-                    .entry(workload.to_string())
-                    .or_default()
-                    .insert(model.clone());
-            }
-            _ => {}
-        }
-    }
-    names
-        .into_iter()
-        .map(|(w, models)| (w, models.into_iter().collect()))
-        .collect()
-}
-
 pub(super) struct Drain {
     ports: BTreeSet<u16>,
     router: Option<u16>,
@@ -123,12 +94,88 @@ fn routed_count(body: &serde_json::Value, ports: &BTreeSet<u16>) -> Option<u64> 
 }
 
 impl OpManager {
+    /// IDs served by the whole service, including CPU-resident models. A
+    /// catalog entry alone does not establish that a model is loaded.
+    pub(crate) async fn service_models(
+        &self,
+        def: &llmctl_core::WorkloadDefinition,
+    ) -> Option<Vec<String>> {
+        use crate::engine_api::{self, EngineProtocol};
+        use crate::probe_http::HttpProbe;
+
+        let mut models = if def.engine == "fake" {
+            if def.engine_kind.has_engine_unload() {
+                self.engine.loaded_models(def).await?
+            } else {
+                let probe = self.engine.probe(&def.unit).await.ok()?;
+                let ServedModel::Verified { model } = probe.served_model else {
+                    return None;
+                };
+                vec![model]
+            }
+        } else {
+            let ctx = self.own_ctx.as_ref()?;
+            let path = crate::lanes::store_path_in(&ctx.paths.data_dir, def.name.as_str());
+            if crate::lanes::read_store(&path).await.ok()?.is_some() {
+                crate::lanes::running_on_checked(def.port).await?
+            } else {
+                if matches!(def.engine_kind, llmctl_core::EngineKind::Other(_)) {
+                    return None;
+                }
+                let protocol = EngineProtocol::for_kind(&def.engine_kind);
+                let answer = engine_api::probe_local(protocol, def.port, Duration::from_secs(3)).await;
+                match (protocol, answer.probe) {
+                    (EngineProtocol::OpenAi, HttpProbe::Models(ids)) => ids,
+                    (_, HttpProbe::Models(_)) => answer.loaded?,
+                    _ => return None,
+                }
+            }
+        };
+        models.sort();
+        models.dedup();
+        Some(models)
+    }
+
+    pub(super) async fn outgoing(
+        &self,
+        inv: &HostInventory,
+        plan: &Plan,
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut names = BTreeMap::<String, Vec<String>>::new();
+        for step in &plan.steps {
+            match step {
+                PlanStep::StopUnit { workload, .. } => {
+                    let models = match inv.workload(workload) {
+                        Some(def) => self.service_models(def).await,
+                        None => None,
+                    };
+                    // Keep the service in the impact even when no model ID can be verified.
+                    names.insert(workload.to_string(), models.unwrap_or_default());
+                }
+                PlanStep::UnloadModel { workload, model, .. }
+                | PlanStep::UnloadRouterModel { workload, model, .. } => {
+                    names.entry(workload.to_string()).or_default().push(model.clone());
+                }
+                _ => {}
+            }
+        }
+        for models in names.values_mut() {
+            models.sort();
+            models.dedup();
+        }
+        names
+    }
+
     pub(crate) async fn switch_preview(
         &self,
         plan: &Plan,
-        obs: &[ObservationLite],
     ) -> Result<SwitchPreview, OpsError> {
         let inv = self.inventory().await;
+        if inv.revision != plan.revision {
+            return Err(OpsError::InvalidState(
+                "inventory changed while building switch preview; preview again".into(),
+            ));
+        }
         let def = inv
             .workload(&plan.target)
             .ok_or_else(|| OpsError::UnknownWorkload(plan.target.to_string()))?;
@@ -166,7 +213,7 @@ impl OpManager {
             .take(10)
             .collect();
         Ok(SwitchPreview {
-            outgoing: outgoing(plan, obs),
+            outgoing: self.outgoing(&inv, plan).await,
             routed_requests,
             recent_seconds,
         })
@@ -213,12 +260,13 @@ impl OpManager {
                     .is_some_and(|(key, f)| key == id.as_str() && *f);
                 if forced || count == Some(0) {
                     let fresh = self.build_plan(row.kind, row.workload.as_str(), profile).await;
+                    let inv = self.inventory().await;
                     let problem = match fresh {
-                        Ok((p, obs, _))
-                            if outgoing(&p, &obs) == drain.outgoing
-                                && p.revision == row.plan.revision
+                        Ok((p, _, _))
+                            if p.revision == row.plan.revision
                                 && p.expected_model == row.plan.expected_model
-                                && affected(&p).eq(affected(&row.plan)) =>
+                                && affected(&p).eq(affected(&row.plan))
+                                && self.outgoing(&inv, &p).await == drain.outgoing =>
                         {
                             None
                         }
@@ -254,8 +302,9 @@ impl OpManager {
         for def in &inv.workloads {
             match self.engine.probe(&def.unit).await {
                 Ok(p) if p.process == ProcessState::Running && p.readiness == Readiness::Ready => {
-                    if let ServedModel::Verified { model } = p.served_model {
-                        usable.insert(model);
+                    match self.service_models(def).await {
+                        Some(models) => usable.extend(models),
+                        None => errors.push(format!("{}: served model list unverified", def.name)),
                     }
                 }
                 Ok(p) if p.process == ProcessState::Unknown || p.readiness == Readiness::Unknown => {

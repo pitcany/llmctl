@@ -87,7 +87,11 @@ pub(crate) fn refuse(msg: impl Into<String>) -> LanesError {
 }
 
 pub fn store_path(state: &AppState, workload: &str) -> PathBuf {
-    state.paths.data_dir.join("lanes").join(format!("{workload}.json"))
+    store_path_in(&state.paths.data_dir, workload)
+}
+
+pub(crate) fn store_path_in(data_dir: &Path, workload: &str) -> PathBuf {
+    data_dir.join("lanes").join(format!("{workload}.json"))
 }
 
 pub fn bytes_digest(bytes: &[u8]) -> String {

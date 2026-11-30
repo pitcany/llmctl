@@ -553,17 +553,14 @@ fn op_detail(app: &App, host: &str, op: &OperationView) -> Vec<Line<'static>> {
             if let Some(outgoing) = r["outgoing"].as_object() {
                 let names = outgoing
                     .iter()
-                    .flat_map(|(w, ids)| {
-                        let mut models = ids
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|v| v.as_str())
-                            .collect::<Vec<_>>();
+                    .map(|(workload, ids)| {
+                        let models = ids.as_array().into_iter().flatten()
+                            .filter_map(|v| v.as_str()).collect::<Vec<_>>();
                         if models.is_empty() {
-                            models.push(w);
+                            format!("{workload} (model unknown)")
+                        } else {
+                            models.join(", ")
                         }
-                        models
                     })
                     .collect::<Vec<_>>();
                 summary.push(Line::raw(format!("Going offline: {}", names.join(", "))));

@@ -1154,11 +1154,7 @@ impl OpManager {
             .and_then(|v| v.get("switch_model"))
             .and_then(|v| v.as_str());
         let drain = if let Some(model) = switch_model {
-            let observations = observations
-                .into_iter()
-                .map(ObservationLite::from)
-                .collect::<Vec<_>>();
-            let outgoing = switching::outgoing(&plan, &observations);
+            let outgoing = self.outgoing(&inv, &plan).await;
             if model != plan.expected_model
                 || params.request_payload.as_ref().and_then(|v| v.get("outgoing")) != Some(&json!(outgoing))
             {
