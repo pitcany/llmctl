@@ -51,7 +51,7 @@ pub enum OpsError {
         existing_workload: String,
         existing_status: OpStatus,
     },
-    #[error("operation {existing} needs attention and is unacknowledged; run `llmctl-next ack {existing}` after reviewing it")]
+    #[error("operation {existing} needs attention and is unacknowledged; run `llmctl ack {existing}` after reviewing it")]
     NeedsAttentionBlock { existing: String },
     #[error("{workload}: unit drifted from its adopted definition; differing: {}{}", diffs.iter().map(|d| d.field.as_str()).collect::<Vec<_>>().join(", "), repin_hint(workload, diffs))]
     DefinitionDrift {
@@ -107,7 +107,7 @@ pub enum OpsError {
 /// in one step; a changed unit definition needs a look first.
 fn repin_hint(workload: &str, diffs: &[llmctl_core::FieldDiff]) -> String {
     if !diffs.is_empty() && diffs.iter().all(|d| d.field.starts_with("version.")) {
-        format!(". See `llmctl-next version {workload}`; if the change is intended, accept it with `llmctl-next version {workload} --repin`")
+        format!(". See `llmctl version {workload}`; if the change is intended, accept it with `llmctl version {workload} --repin`")
     } else {
         String::new()
     }
@@ -964,7 +964,7 @@ impl OpManager {
             });
             let desc = match (&occ.unit, on_demand) {
                 (Some(u), Some(w)) => format!(
-                    "{} (on-demand, unit {u}) has a model loaded there, {} MiB; unload it first: llmctl-next engine {} / llmctl-next unload {} <model>",
+                    "{} (on-demand, unit {u}) has a model loaded there, {} MiB; unload it first: llmctl engine {} / llmctl unload {} <model>",
                     w.name, occ.memory_mib, w.name, w.name
                 ),
                 (Some(u), None) => format!("pid {} in unit {u}, {} MiB", occ.pid, occ.memory_mib),

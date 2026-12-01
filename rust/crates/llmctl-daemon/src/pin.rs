@@ -254,7 +254,7 @@ pub async fn set_recipe(
 }
 
 /// `forget`: remove a workload's record. Nothing on the host is stopped,
-/// started or deleted; llmctl-next only stops knowing about it. Refused
+/// started or deleted; llmctl only stops knowing about it. Refused
 /// for a managed workload that is running (stop it, or `release` it to
 /// keep it running unmanaged) and while a model store still names it.
 pub async fn forget(state: &AppState, name: &str, confirmed: bool) -> Result<Value, OpsError> {
@@ -276,7 +276,7 @@ pub async fn forget(state: &AppState, name: &str, confirmed: bool) -> Result<Val
         .any(|o| o.workload == wl && o.process == llmctl_core::ProcessState::Running);
     if managed && running {
         return Err(OpsError::InvalidState(format!(
-            "{name} is running and managed here; stop it first (llmctl-next stop {name}), \
+            "{name} is running and managed here; stop it first (llmctl stop {name}), \
              or hand it back with `release` to keep it running unmanaged"
         )));
     }
@@ -293,12 +293,12 @@ pub async fn forget(state: &AppState, name: &str, confirmed: bool) -> Result<Val
     } = &def.ownership
     {
         notes.push(format!(
-            "its unit file {} stays as llmctl-next wrote it; remove or edit it yourself",
+            "its unit file {} stays as llmctl wrote it; remove or edit it yourself",
             file.path
         ));
     }
     if running {
-        notes.push("it keeps running; llmctl-next no longer watches it".into());
+        notes.push("it keeps running; llmctl no longer watches it".into());
     }
     if crate::lanes::store_path(state, name).exists() {
         notes.push(format!(
@@ -434,7 +434,7 @@ mod tests {
             diffs: vec![diff("version.lock_digest"), diff("version.exec_digests")],
         }
         .to_string();
-        assert!(version_only.contains("llmctl-next version vllm-engine --repin"), "{version_only}");
+        assert!(version_only.contains("llmctl version vllm-engine --repin"), "{version_only}");
 
         // A changed unit definition is not something to wave through.
         let definition = OpsError::DefinitionDrift {

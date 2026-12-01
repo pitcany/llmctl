@@ -1,14 +1,19 @@
 [package]
 name = "llmctl-cli"
-description = "The llmctl-next CLI: composition root over llmctl-client and llmctl-daemon."
+description = "The llmctl CLI: composition root over llmctl-client and llmctl-daemon."
+default-run = "llmctl"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [[bin]]
-name = "llmctl-next"
+name = "llmctl"
 path = "src/main.rs"
+
+[[bin]]
+name = "llmctl-next"
+path = "src/compat_main.rs"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(llmctl_macos)'] }

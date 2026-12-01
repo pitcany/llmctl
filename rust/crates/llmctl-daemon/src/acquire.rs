@@ -219,7 +219,7 @@ pub async fn acquire(
             .any(|o| &o.workload == service && o.process == llmctl_core::ProcessState::Running);
         if !running {
             return Err(OpsError::InvalidState(format!(
-                "{source} into {}: {service} is not running, and `lms get` downloads through it; start it first (llmctl-next run {service})",
+                "{source} into {}: {service} is not running, and `lms get` downloads through it; start it first (llmctl run {service})",
                 store.name
             )));
         }

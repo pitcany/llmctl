@@ -86,7 +86,7 @@ pub fn plan_load(
     let record = known.ok_or_else(|| {
         LoadPlanError::Refused(format!(
             "{model:?} is not in this host's catalog (engine {engine}, enabled); \
-             `llmctl-next model list` shows what is; `model add` records it"
+             `llmctl model list` shows what is; `model add` records it"
         ))
     })?;
     // The engine knows the model by the record's `source` (what the
@@ -154,7 +154,7 @@ pub fn plan_load(
     let free = inputs.free.ok_or_else(|| {
         LoadPlanError::Refused(format!(
             "the free VRAM of gpu(s) {:?} could not be read; unknown is never free \
-             (retry, or --force after a look with `llmctl-next vram`)",
+             (retry, or --force after a look with `llmctl vram`)",
             cards
         ))
     })?;

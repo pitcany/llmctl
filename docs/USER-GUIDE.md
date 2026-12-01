@@ -1,8 +1,9 @@
-# llmctl-next user guide
+# llmctl user guide
 
 The Rust CLI, TUI and daemon fully replace the old Python management application.
-Use `llmctl-next COMMAND --help` for the exact arguments supported by the installed
+Use `llmctl COMMAND --help` for the exact arguments supported by the installed
 build. The [quickstart](QUICKSTART.md) covers normal operation.
+The native `llmctl-next` compatibility executable uses the same implementation.
 
 ## Command families
 
@@ -22,6 +23,14 @@ build. The [quickstart](QUICKSTART.md) covers normal operation.
 Global `--host HOST` selects an enrolled agent. `--data-dir DIR` selects the local
 agent state; `--socket PATH` can select its control socket. Keep the currently
 installed host mapping and state directory during upgrades.
+
+The canonical state directory is `~/.local/state/llmctl/agent`, respecting
+`XDG_STATE_HOME`. `LLMCTL_DATA_DIR` is the preferred environment override;
+`LLMCTL_NEXT_DATA_DIR` remains supported, and explicit `--data-dir` wins over both.
+Before the canonical path exists, the default reuses existing `llmctl-next` or
+`llmctl-next-m4a` state. Selection performs no state copy or initialization.
+[Migrate the entire active state](OPERATIONS.md#agent-state-and-name-migration)
+and preserve the old path aliases; do not create an empty second agent directory.
 
 ## Authority
 
@@ -67,9 +76,15 @@ package does not install Rust.
 ## Unsupported old interfaces
 
 Python `serve`, `gateway`, `generate-systemd`, Textual plugin registration and
-Python-only CLI verbs are retired. The `llmctl` shim forwards exact arguments to
-Rust; an unsupported command gets the Rust usage error. The old Python ASGI
+Python-only CLI verbs are retired. Retained Python entry points forward exact
+arguments to native `llmctl`; an unsupported command gets the Rust usage error.
+`LLMCTL_BIN` selects the native executable for those shims, with
+`LLMCTL_NEXT_BIN` retained as a fallback override. The old Python ASGI
 factory refuses to start, including when an old Uvicorn unit imports it directly.
+
+Old agent labels, bridge executable paths and directory aliases are compatibility
+addresses for existing installations. They do not change the product name or
+authorize a second daemon during migration.
 
 See [the retirement map](POST-CUTOVER-RETIREMENT.md) for replacement test coverage
 and the versioned baseline used to recover historical implementation details.

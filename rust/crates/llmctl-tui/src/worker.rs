@@ -443,7 +443,7 @@ impl Worker {
                     codes::PROTOCOL_MISMATCH,
                     format!(
                         "agent {} speaks protocol {} (supported: {:?}); this client speaks {PROTOCOL_VERSION}. \
-                         Mutations refused — `llmctl-next host upgrade` the agent.",
+                         Mutations refused — `llmctl host upgrade` the agent.",
                         h.daemon_version, h.protocol, h.supported_protocols
                     ),
                 );

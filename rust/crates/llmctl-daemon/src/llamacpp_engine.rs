@@ -102,10 +102,10 @@ pub async fn install(state: &AppState, req: LaneEngineInstallRequest) -> Result<
         workload: req.workload.clone(),
         macro_name: req.macro_name.clone(),
         version: req.version.clone(),
-        next: format!("llmctl-next lanes macro {} {} {executable}", req.workload, req.macro_name),
+        next: format!("llmctl lanes macro {} {} {executable}", req.workload, req.macro_name),
         rollback: current
             .as_ref()
-            .map(|c| format!("llmctl-next lanes macro {} {} {c}", req.workload, req.macro_name)),
+            .map(|c| format!("llmctl lanes macro {} {} {c}", req.workload, req.macro_name)),
         dir,
         executable,
         archive_sha256,

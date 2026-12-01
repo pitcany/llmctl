@@ -1,6 +1,6 @@
 # Operating the Rust control plane
 
-The Rust cutover is accepted as verified. `llmctl-next` is the CLI, TUI and daemon;
+The Rust cutover is accepted as verified. `llmctl` is the CLI, TUI and daemon;
 old Python and Mac mutation paths are compatibility entry points only. Earlier
 M5/M6 reversal plans describe the migration period, not the current default.
 
@@ -19,11 +19,11 @@ leases. Compare that evidence with the checkout being deployed. A repository edi
 does not update a running host.
 
 ```bash
-llmctl-next --version
-llmctl-next status --all --json
-llmctl-next health --all
-llmctl-next ops --json
-llmctl-next audit --all --unexplained
+llmctl --version
+llmctl status --all --json
+llmctl health --all
+llmctl ops --json
+llmctl audit --all --unexplained
 ```
 
 Keep the existing default model policy, endpoint names, provider behavior and
@@ -32,7 +32,8 @@ inference configurations. Do not restart engines merely to refresh an inventory.
 ## Build and stage
 
 ```bash
-cargo build --manifest-path rust/Cargo.toml --locked --release -p llmctl-cli
+cargo build --manifest-path rust/Cargo.toml --locked --release -p llmctl-cli --bin llmctl
+rust/target/release/llmctl --version
 cargo test --manifest-path rust/Cargo.toml --locked --workspace
 python3 -m unittest discover -s compat_tests -v
 ```
@@ -41,9 +42,45 @@ Stage the binary and record its hash before replacing the enrolled agent. Keep a
 versioned copy of the prior binary and a consistent snapshot of agent records and
 journals. Build/check commands do not install or restart services.
 
-Update compatibility launchers to resolve this Rust binary. `LLMCTL_NEXT_BIN` is
-one executable path for the Python shim, not a command prefix. Existing Rust
-`--data-dir` / `LLMCTL_NEXT_DATA_DIR` selection passes through unchanged.
+Update compatibility launchers to resolve this Rust binary. `LLMCTL_BIN` is the
+preferred single executable path for the Python shim, with `LLMCTL_NEXT_BIN`
+retained as a fallback override; neither is a command prefix. Build with `--bins`
+when both native executable names are needed. `llmctl-next` compiles the same
+entrypoint and never resolves or launches another executable to perform a command.
+
+## Agent state and name migration
+
+State selection uses explicit `--data-dir`, then `LLMCTL_DATA_DIR`, then the
+supported `LLMCTL_NEXT_DATA_DIR` variable. Without an override, the canonical path
+is `~/.local/state/llmctl/agent` (or `$XDG_STATE_HOME/llmctl/agent`). If that path
+does not exist, default selection reuses an existing `llmctl-next` state directory,
+then an existing `llmctl-next-m4a` directory. An existing but unreadable path or
+broken alias does not silently select another agent.
+
+This selection only locates state. Upgrading a binary does not copy records,
+initialize a replacement inventory or migrate a live database. Do not create the
+canonical directory empty on an enrolled host: its presence takes precedence over
+the older directories.
+
+For an authorized path migration, stop the single management daemon through the
+established deployment process, make a consistent backup, and move its complete
+active state into the canonical namespace. Preserve every database and required
+sidecar, journal, inventory, enrollment, operation record and file permission.
+Do not reconstruct state from an inventory export or combine independent state
+trees. Retain the old `llmctl-next` and `llmctl-next-m4a` addresses as aliases to
+the whole canonical directory wherever they represented that same agent, after
+checking that no independent state would be replaced.
+
+Update the existing daemon's explicit data-directory setting and control-socket
+mapping together, then start that same daemon once. Confirm the expected model
+IDs, history and pending operations through the canonical CLI. Do not run the old
+and new service definitions concurrently. Keep rollback evidence and restore the
+recorded whole-state mapping if the migration fails.
+
+Existing service labels, launchd labels and SSH bridge executable paths retain
+their compatibility spelling until that individual host is migrated. The native
+`llmctl-next` executable keeps those callers working. These addresses are not
+separate products and do not require a second agent.
 
 ## Verify an authorized deployment
 

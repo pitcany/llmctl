@@ -1,4 +1,4 @@
- llmctl-next  h Serving  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
+ llmctl  h Serving  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
 ┌ GPUs / memory ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │workstation  2 GPUs · running vllm-engine, llama-router                                                                           │
 │m5  0 GPUs · running llama-swap                                                                                                   │

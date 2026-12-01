@@ -378,7 +378,7 @@ pub async fn remove(state: &AppState, req: &ModelRemoveRequest) -> Result<ModelR
             if !running {
                 return Err(OpsError::InvalidState(format!(
                     "{service} is not running, and Ollama removes a model through its server; \
-                     start it first (llmctl-next run {service})"
+                     start it first (llmctl run {service})"
                 )));
             }
             resp.references = references(state, std::slice::from_ref(&tag)).await;

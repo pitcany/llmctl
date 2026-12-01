@@ -107,7 +107,7 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
-    let mut spans = vec![Span::styled(" llmctl-next ", BOLD)];
+    let mut spans = vec![Span::styled(" llmctl ", BOLD)];
     for s in Screen::ALL {
         let label = format!(" {} {} ", s.key(), s.title());
         spans.push(if s == app.screen {

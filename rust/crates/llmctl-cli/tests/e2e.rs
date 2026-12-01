@@ -1064,7 +1064,7 @@ fn cli_status_and_dry_run_and_exit_codes() {
     let out = cli(&absent.path().join("control.sock"), &["status"]);
     assert_eq!(out.status.code(), Some(3));
     let err = String::from_utf8(out.stderr).unwrap();
-    assert!(err.contains("llmctl-next daemon"), "{err}");
+    assert!(err.contains("llmctl daemon"), "{err}");
 }
 
 #[test]
@@ -1314,7 +1314,7 @@ async fn on_demand_claims_pass_the_guard_and_name_the_unload() {
     match client.admit(admit_req(OpKind::Run, "coder", "ondemand-2")).await {
         Err(ClientError::Api { code, message, .. }) => {
             assert_eq!(code, codes::GPU_OCCUPIED, "{message}");
-            assert!(message.contains("llmctl-next unload svc"), "{message}");
+            assert!(message.contains("llmctl unload svc"), "{message}");
         }
         other => panic!("expected gpu_occupied with the unload hint, got {other:?}"),
     }

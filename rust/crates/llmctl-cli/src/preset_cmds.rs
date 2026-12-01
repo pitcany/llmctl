@@ -208,7 +208,7 @@ pub async fn cmd_preset(cli: &Cli, cmd: PresetCmd) -> Result<u8, CliError> {
                     d.render.as_deref().unwrap_or("(absent)")
                 );
             }
-            println!("  `llmctl-next preset sync {alias}` writes the preset's values (comments kept)");
+            println!("  `llmctl preset sync {alias}` writes the preset's values (comments kept)");
             // Exit 3 like `diff`: differences found.
             Ok(3)
         }
