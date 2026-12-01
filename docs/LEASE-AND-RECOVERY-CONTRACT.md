@@ -2,10 +2,11 @@
 
 Date: 2026-12-01
 
-Status: concrete implementation design; not implemented or deployed by the
-consolidation rollout. The Rust cutover is accepted as verified. This document
-specifies additional guarantees needed before adopting llama-swap for protected
-desktop experiments or claiming those guarantees for autonomous Mac swaps.
+Status: implemented as an opt-in strict mode for one dedicated Linux envelope.
+It is not enabled on any default fleet host. Section 7 lists what the
+implementation covers, how it was verified, and what it does not cover. The
+Rust cutover is accepted as verified. A host without a configured protected
+socket keeps the compatibility behavior.
 
 ## Decision
 
@@ -545,3 +546,84 @@ detector; exercise Rust admission/recovery with fake effects and temporary agent
 The real-machine check validates resource placement and model readiness only after
 those concurrency/failure tests pass. None of this reopens the already-verified
 Rust cutover.
+
+## 7. Implementation status
+
+This section records the implemented scope. The earlier sections remain the
+contract. Where this section is narrower, the narrower statement applies.
+
+### Implemented
+
+- Rust owner: `llmctl lease` commands `capabilities`, `maintenance`, `acquire`,
+  `ensure`, `renew`, `status`, `release`, `revoke`, `transition`, `inspect` and
+  `restore`. The journal stores capability and recovery-proof hashes only.
+  Grant, renew and release persist a pending state before the native call and
+  accept only the exact native acknowledgement.
+- Strict mode starts only when `LLMCTL_PROTECTED_SOCKET` names an absolute
+  owner-only socket. The agent records the socket, lifecycle lock path and owner
+  epoch on first use and refuses a later change.
+- In strict mode the agent refuses every legacy mutation route. `ack` stays
+  available for legacy journal rows only and cannot clear a protected fence.
+  A protected `needs_attention` transition stays fenced until
+  `llmctl lease restore` reconciles it. `llmctl ops` and `llmctl op <id>`
+  show protected transitions. `llmctl ops` shows at most 100 entries and is not
+  a maintenance gate. `llmctl lease maintenance` reads the complete Rust and
+  native journals, in-flight count, lifecycle lock and compatibility lease file.
+- Native actuator: the patch in `patches/llama-swap/v278.patch` adds
+  `-llmctl-manifest`. It serves one envelope of pinned, direct `llama-server`
+  GGUF recipes. Each model runs in its own transient systemd user service with
+  `KillMode=control-group`. The upstream capacity planner selects victims. A
+  plan that touches a protected identity is refused. The whole envelope is one
+  reservation. Any active or interrupted lease excludes every other lease and
+  every transition outside its own resource scope.
+- Cold inference requests ask the owner over its socket. The owner verifies the
+  caller's peer PID against the native control socket. Requests with
+  `X-LLMCTL-Resident-Only` never start a load. The router sends that header on
+  its already-active path in strict mode.
+- Failed loads stop the partial target, restore the recorded victims and
+  verify the final resident set. An uncertain result is `needs_attention` and
+  keeps the lifecycle lock and the envelope fenced. A native restart during an
+  effect converts the transition to `needs_attention`.
+- Producers: `llmctl-lease-run` (workflow-skills) holds an owner lease for one
+  foreground job, renews it every 30 seconds and stops the job's process group
+  when renewal fails. Longjob, the router, hf2local, modellab and mathlab use
+  owner leases only when `LLMCTL_LEASE_MODE=strict`. The default stays `legacy`.
+
+### Verified
+
+- Rust workspace tests, Go race tests on the patched router, and producer suites.
+- An isolated CPU trial with the release binaries: resident lease, refused
+  competing transition, maintenance refusal, failed load with `failed_restored`,
+  supervisor heartbeat loss with descendant cleanup, owner and actuator crash
+  during a transition, and explicit restore.
+
+### Not covered
+
+- GPU placement. A CPU trial does not certify physical GPU UUID placement or
+  release after a crash on real cards.
+- macOS. Darwin strict mode refuses to start. Current Mac Metal and MLX recipes
+  do not have proven per-lane containment and release after a crash.
+- A cold load that ends `failed_restored` refuses further cold loads of that
+  target for 300 seconds, read from the owner journal.
+- Effective TTLs, preload, dynamic catalogs, shell launchers, vendor unload
+  paths, media and WebSocket adapters, and retargeting a resident lease.
+- Concurrent transitions inside one envelope.
+- Processes that leave the supervisor's process group. `llmctl-lease-run`
+  signals only that group. If the supervisor itself is killed with SIGKILL,
+  only the job leader dies; its forked workers keep running until they exit,
+  and the lease stays in force until its TTL ends.
+- A holder whose supervisor exits before a successful release loses its
+  credential file. The lease then stays in force until it expires or an
+  operator revokes it.
+- Every native 409 is a terminal refusal. A transient native error during an
+  acquire or transition burns that idempotency key. Retry with a new key.
+- If a lease PUT reaches native after the owner gave up on it, native can hold
+  that lease until its TTL ends. The envelope stays fenced until then.
+- Lease receipts are checked against the wall clock. A forward clock jump can
+  make a live lease look expired to the owner.
+- Native runs `inspect` under its single mutex, and the owner waits 5 seconds
+  for each native call. Slow `systemctl` or `nvidia-smi` calls can make cold
+  loads time out. The native journal keeps every transaction and is rewritten
+  on each save.
+- In strict mode the periodic legacy audit does not run, and the lane memory
+  report is refused with the other legacy mutation routes.

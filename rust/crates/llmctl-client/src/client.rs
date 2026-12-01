@@ -638,6 +638,11 @@ impl ControlClient {
         serde_json::from_value(value).map_err(|e| ClientError::BadResponse(e.to_string()))
     }
 
+    /// Exchange a protected owner command over the existing local/bridge transport.
+    pub async fn protected(&self, action: &str, body: &serde_json::Value) -> Result<serde_json::Value, ClientError> {
+        self.post_json(&format!("/v1/leases/{action}"), body).await
+    }
+
     pub(crate) async fn post_json<T: DeserializeOwned, B: Serialize>(
         &self,
         path: &str,

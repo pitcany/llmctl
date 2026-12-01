@@ -94,3 +94,5 @@ pub async fn run_daemon(
     let state = AppState::open(paths, host_id).await?;
     app::serve_bound(state, socket).await
 }
+
+mod protected;

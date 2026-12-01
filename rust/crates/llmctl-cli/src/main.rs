@@ -20,6 +20,7 @@ mod enroll;
 mod catalog_cmds;
 mod config_cmds;
 mod health_cmd;
+mod lease_cmd;
 mod lanes_matrix;
 mod preset_cmds;
 mod records_cmds;
@@ -51,6 +52,11 @@ struct Cli {
 
 #[derive(Subcommand, Clone)]
 enum Command {
+    /// Manage durable native leases and protected model transitions.
+    Lease {
+        #[command(subcommand)]
+        command: lease_cmd::Action,
+    },
     /// Show managed workloads with fresh observations and recorded intent.
     Status {
         #[arg(long)]
@@ -920,6 +926,7 @@ impl From<ClientError> for CliError {
 
 async fn dispatch(cli: &Cli, command: Command) -> Result<u8, CliError> {
     match command {
+        Command::Lease { command } => lease_cmd::run(cli, command).await,
         Command::Status { json, all } => {
             if all {
                 cmd_status_all(cli, json).await

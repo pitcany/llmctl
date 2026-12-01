@@ -77,8 +77,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/lanes/{workload}", get(lanes_status))
         .route("/v1/logs", post(logs))
         .merge(crate::api_m5c::routes())
+        .merge(crate::protected::routes())
         .merge(crate::llamacpp::routes())
         .layer(axum::middleware::from_fn(under_lease_scope))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::protected::guard_legacy))
         .with_state(state)
 }
 
@@ -954,15 +956,22 @@ async fn list_operations(
         .list_ops(100)
         .await
         .map_err(|e| ApiError::from_ops(&OpsError::Db(e)))?;
-    Ok(Json(OperationListResponse {
-        operations: rows.iter().map(operation_view).collect(),
-    }))
+    let mut operations: Vec<_> = rows.iter().map(operation_view).collect();
+    if state.ops.protected_socket.is_some() {
+        operations.extend(crate::protected::recent(&state).await?);
+        operations.sort_by_key(|op| std::cmp::Reverse(op.created_at));
+        operations.truncate(100);
+    }
+    Ok(Json(OperationListResponse {operations}))
 }
 
 async fn get_operation(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<OperationView>, ApiError> {
+    if state.ops.protected_socket.is_some() {
+        if let Some(op)=crate::protected::lookup(&state,&id).await? {return Ok(Json(op))}
+    }
     let row = state
         .ops
         .db()

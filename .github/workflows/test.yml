@@ -45,3 +45,27 @@ jobs:
         env:
           LLMCTL_PLUGINS: none
         run: uv run --extra helpers --extra dev pytest -q
+
+  protected-scheduler:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: mostlygeek/llama-swap
+          ref: c86d9139654b011f94b0118ac147a3aa21d4d6a6
+          path: native
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: native/go.mod
+          cache-dependency-path: native/go.sum
+      - name: Apply and test the pinned native actuator
+        working-directory: native
+        run: |
+          git apply --check ../patches/llama-swap/v278.patch
+          git apply ../patches/llama-swap/v278.patch
+          go test -race ./internal/router/...
+          go build -o "$RUNNER_TEMP/llama-swap-protected" .

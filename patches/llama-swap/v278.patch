@@ -1,3 +1,27 @@
+diff --git a/docs/kb/guides/operations/protected-llmctl.md b/docs/kb/guides/operations/protected-llmctl.md
+new file mode 100644
+index 0000000..871a109
+--- /dev/null
++++ b/docs/kb/guides/operations/protected-llmctl.md
+@@ -0,0 +1,18 @@
++---
++title: Isolated llmctl actuator
++summary: Run a dedicated Linux pool with a fenced lease authority, pinned recipes and recovery after a failed load.
++category: guides
++tags: [llmctl, leases, recovery]
++---
++
++# Isolated llmctl actuator
++
++This patched build accepts `-llmctl-manifest /absolute/manifest.json`. It uses the native capacity eviction planner. The protected process owns a dedicated loopback inference listener and a mode-0600 Unix control socket. Startup requires a new or matching mode-0700 state directory, a Linux systemd user manager with cgroup v2, a pinned Rust owner binary and that daemon's private control socket.
++
++A manifest names a host, state directory, listener, owner socket, owner executable SHA-256, effect timeout, resource pools and model records. Each model record pins the real executable path, GGUF path and their SHA-256 sums, external backend library paths and digests, resource assignment, loopback port, thread count and context length. Use `embeddings: true` for an embedding service. Each pool has capacity one. The CPU pool is for isolated testing. A CUDA pool uses a physical GPU UUID. A multi-card model lists each required UUID. Inspect the installed GPU runtime separately before assigning real traffic.
++
++Each model runs in a distinct transient service with a stable containment name. The actuator verifies the serving process, socket, mapped weights and model ID. Before starting a conflicting model, it stops the selected victims and checks resource release. A failed load cleans up its target and attempts to restore the previous residents. Check the original transition and its per-resident outcomes. A recovery hold keeps the envelope fenced until the owner explicitly reconciles it.
++
++Private control supports capability inspection, owner enrollment, lease projections, full maintenance status and durable transition prepare/commit/abort/restore. Public inference accepts model listing, chat, completions and embeddings. A cold model can request admission through the owner socket. Set `X-LLMCTL-Resident-Only: 1` to require an already ready model. The proxy forwards a request once and preserves stream failures.
++
++The manifest accepts direct single-GGUF llama-server recipes. Dynamic catalogs, shell launchers, file watchers, effective TTLs, preloads, vendor unload paths and Mac memory pools require additional adapters. Use a dedicated isolated pool until the deployment has passed its workload and producer checks. Keep the entire native and Rust journals through recovery.
 diff --git a/internal/router/base.go b/internal/router/base.go
 index 2154d97..5237ac9 100644
 --- a/internal/router/base.go
@@ -79,3 +103,2305 @@ index 010595f..49df92d 100644
  func TestBaseRouter_StartGateRefusesSwap(t *testing.T) {
  	a := newFakeProcess("a")
  	a.autoReady = true
+diff --git a/internal/router/protected.go b/internal/router/protected.go
+new file mode 100644
+index 0000000..542040e
+--- /dev/null
++++ b/internal/router/protected.go
+@@ -0,0 +1,613 @@
++//go:build linux
++
++package router
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"maps"
++	"os"
++	"path/filepath"
++	"regexp"
++	"slices"
++	"sync"
++	"time"
++
++	"github.com/mostlygeek/llama-swap/internal/router/scheduler"
++	"golang.org/x/sys/unix"
++)
++
++const protectedProtocol = "llmctl.protected.v1"
++
++var nameOK = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$`)
++
++type identity struct {
++	Model       string   `json:"model"`
++	Recipe      string   `json:"recipe_digest"`
++	Profile     string   `json:"profile_digest"`
++	Artifact    string   `json:"artifact_digest"`
++	Resources   []string `json:"resources"`
++	Incarnation string   `json:"incarnation,omitempty"`
++}
++type projection struct {
++	ID         string   `json:"id,omitempty"`
++	Epoch      string   `json:"owner_epoch"`
++	Kind       string   `json:"kind"`
++	Model      string   `json:"model,omitempty"`
++	Resources  []string `json:"resources"`
++	Config     string   `json:"config_digest"`
++	Generation uint64   `json:"generation"`
++	Revision   uint64   `json:"revision"`
++	TTL        int64    `json:"ttl_ms"`
++}
++type installed struct {
++	projection
++	Status      string `json:"status"`
++	Expires     int64  `json:"expires_at_ms"`
++	Deadline    int64  `json:"deadline_boot_ms"`
++	Boot        string `json:"boot_id"`
++	Incarnation string `json:"incarnation,omitempty"`
++}
++type prepare struct {
++	Action     string      `json:"action,omitempty"`
++	ID         string      `json:"id"`
++	Epoch      string      `json:"owner_epoch"`
++	Config     string      `json:"config_digest"`
++	Target     string      `json:"target"`
++	Lease      string      `json:"lease_id,omitempty"`
++	Generation uint64      `json:"generation,omitempty"`
++	Ensure     *projection `json:"ensure,omitempty"`
++}
++type transition struct {
++	prepare
++	State          string            `json:"state"`
++	TargetIdentity identity          `json:"target_identity"`
++	After          []identity        `json:"after,omitempty"`
++	Before         []identity        `json:"before"`
++	Victims        []string          `json:"victims"`
++	Outcomes       map[string]string `json:"outcomes"`
++	Effect         string            `json:"effect,omitempty"`
++	Failure        string            `json:"failure,omitempty"`
++	Error          string            `json:"error,omitempty"`
++	Deadline       int64             `json:"deadline_boot_ms"`
++}
++type journalEnvelope struct {
++	Journal json.RawMessage `json:"journal"`
++	SHA     string          `json:"sha256"`
++}
++
++type controlJournal struct {
++	Protocol     string                 `json:"protocol"`
++	Host         string                 `json:"host"`
++	Config       string                 `json:"config_digest"`
++	Instance     string                 `json:"instance"`
++	Epoch        string                 `json:"owner_epoch"`
++	Active       string                 `json:"active"`
++	Leases       map[string]*installed  `json:"leases"`
++	Transactions map[string]*transition `json:"transactions"`
++}
++
++// inspect proves absence or the exact serving incarnation, including containment and model identity.
++type protectedProcess interface {
++	validate(context.Context, string) error
++	inspect(context.Context, string) (string, error)
++	start(context.Context, string) error
++	stop(context.Context, string) error
++}
++
++type actuator struct {
++	mu           sync.Mutex
++	journal      controlJournal
++	inferenceURL string
++	file         string
++	models       map[string]identity
++	resources    []string
++	boot         string
++	tick         func() int64
++	planner      scheduler.Swapper
++	process      protectedProcess
++	busy         map[string]int
++	poison       error
++	timeout      time.Duration
++}
++
++func bootTicks() int64 {
++	var t unix.Timespec
++	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &t); err != nil {
++		panic(err)
++	}
++	return t.Nano() / int64(time.Millisecond)
++}
++func randomID() string { var data [16]byte; rand.Read(data[:]); return hex.EncodeToString(data[:]) }
++func same[T any](a, b T) bool {
++	x, _ := json.Marshal(a)
++	y, _ := json.Marshal(b)
++	return string(x) == string(y)
++}
++
++func openActuator(dir, host, config, boot string, models map[string]identity, resources []string, p scheduler.Swapper, proc protectedProcess, timeout time.Duration) (*actuator, error) {
++	a := &actuator{file: filepath.Join(dir, "control.json"), models: models, resources: resources, boot: boot, tick: bootTicks, planner: p, process: proc, busy: map[string]int{}, timeout: timeout}
++	stampPath := filepath.Join(dir, "initialized")
++	raw, err := os.ReadFile(a.file)
++	if os.IsNotExist(err) {
++		// The stamp follows the first durable journal, so a crash before it leaves a fresh directory.
++		if _, stampErr := os.Lstat(stampPath); !os.IsNotExist(stampErr) {
++			return nil, fmt.Errorf("missing native journal for an initialized envelope: %v", stampErr)
++		}
++		a.journal = controlJournal{Protocol: protectedProtocol, Host: host, Config: config, Instance: randomID(), Leases: map[string]*installed{}, Transactions: map[string]*transition{}}
++		if err := a.save(); err != nil {
++			return nil, err
++		}
++		return a, writeStamp(stampPath)
++	} else {
++		if err != nil {
++			return nil, err
++		}
++		var envelope journalEnvelope
++		if err = json.Unmarshal(raw, &envelope); err != nil {
++			return nil, err
++		}
++		if envelope.SHA != hashJSON(envelope.Journal) {
++			return nil, errors.New("native control journal checksum mismatch")
++		}
++		if _, err := os.Lstat(stampPath); os.IsNotExist(err) {
++			// Crash between the first journal and its stamp.
++			if err := writeStamp(stampPath); err != nil {
++				return nil, err
++			}
++		} else if err != nil {
++			return nil, err
++		}
++		if err = json.Unmarshal(envelope.Journal, &a.journal); err != nil {
++			return nil, err
++		}
++		j := &a.journal
++		if j.Protocol != protectedProtocol || j.Config != config || j.Host != host || !nameOK.MatchString(j.Instance) || j.Leases == nil || j.Transactions == nil {
++			return nil, errors.New("incompatible control journal")
++		}
++		for id, l := range j.Leases {
++			if l == nil || l.ID != id || !nameOK.MatchString(id) || l.Revision == 0 || l.Generation == 0 || l.Deadline <= 0 || l.Config != config || l.Boot == "" || !slices.Contains([]string{"active", "released", "expired", "interrupted"}, l.Status) {
++				return nil, errors.New("invalid lease in control journal")
++			}
++		}
++		for id, t := range j.Transactions {
++			if t == nil || t.ID != id || !nameOK.MatchString(id) || t.Config != config || t.Outcomes == nil || !slices.Contains([]string{"prepared", "applying", "restoring", "succeeded", "failed_restored", "needs_attention", "expired", "aborted"}, t.State) {
++				return nil, errors.New("invalid transaction in control journal")
++			}
++			if slices.Contains([]string{"prepared", "applying", "restoring", "needs_attention"}, t.State) && j.Active != id {
++				return nil, errors.New("lost reservation in control journal")
++			}
++		}
++		if j.Active != "" {
++			t := j.Transactions[j.Active]
++			if t == nil {
++				return nil, errors.New("reservation without a transition")
++			}
++			switch t.State {
++			case "prepared":
++				t.State = "expired"
++				j.Active = ""
++			case "applying", "restoring":
++				t.State = "needs_attention"
++				t.Error = "actuator restarted during " + t.Effect
++			case "needs_attention":
++			default:
++				return nil, errors.New("invalid active transition")
++			}
++		}
++	}
++	return a, a.save()
++}
++func writeStamp(path string) error {
++	stamp, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
++	if err != nil {
++		return err
++	}
++	if err := stamp.Sync(); err != nil {
++		stamp.Close()
++		return err
++	}
++	if err := stamp.Close(); err != nil {
++		return err
++	}
++	d, err := os.Open(filepath.Dir(path))
++	if err != nil {
++		return err
++	}
++	defer d.Close()
++	return d.Sync()
++}
++func (a *actuator) save() error {
++	if a.poison != nil {
++		return a.poison
++	}
++	persist := func() error {
++		f, err := os.CreateTemp(filepath.Dir(a.file), ".journal-")
++		if err != nil {
++			return err
++		}
++		defer os.Remove(f.Name())
++		raw, err := json.Marshal(&a.journal)
++		if err == nil {
++			data := json.RawMessage(raw)
++			err = json.NewEncoder(f).Encode(journalEnvelope{Journal: data, SHA: hashJSON(data)})
++		}
++		if err == nil {
++			err = f.Sync()
++		}
++		if closeErr := f.Close(); err == nil {
++			err = closeErr
++		}
++		if err != nil {
++			return err
++		}
++		if err = os.Rename(f.Name(), a.file); err != nil {
++			return err
++		}
++		d, err := os.Open(filepath.Dir(a.file))
++		if err != nil {
++			return err
++		}
++		defer d.Close()
++		return d.Sync()
++	}
++	a.poison = persist()
++	return a.poison
++}
++func (a *actuator) owner(epoch string) error {
++	if a.poison != nil {
++		return a.poison
++	}
++	if epoch == "" || epoch != a.journal.Epoch {
++		return errors.New("stale owner epoch")
++	}
++	return nil
++}
++func (a *actuator) refresh() error {
++	if a.poison != nil {
++		return a.poison
++	}
++	changed := false
++	for _, l := range a.journal.Leases {
++		if l.Status != "active" && l.Status != "interrupted" {
++			continue
++		}
++		if l.Boot != a.boot {
++			if l.Status != "interrupted" {
++				l.Status = "interrupted"
++				changed = true
++			}
++			continue
++		}
++		if l.Deadline <= a.tick() {
++			l.Status = "expired"
++			changed = true
++		}
++	}
++	if t := a.journal.Transactions[a.journal.Active]; t != nil && t.State == "prepared" && t.Deadline <= a.tick() {
++		t.State = "expired"
++		a.journal.Active = ""
++		changed = true
++	}
++	if changed {
++		return a.save()
++	}
++	return nil
++}
++func (a *actuator) own(old, next string) error {
++	if err := a.refresh(); err != nil {
++		return err
++	}
++	if !nameOK.MatchString(next) {
++		return errors.New("invalid owner epoch")
++	}
++	if a.journal.Epoch == next {
++		return nil
++	}
++	if a.journal.Epoch != old || a.journal.Active != "" {
++		return errors.New("owner change conflicts with the current epoch or transition")
++	}
++	a.journal.Epoch = next
++	return a.save()
++}
++func (a *actuator) valid(p projection) error {
++	if err := a.owner(p.Epoch); err != nil {
++		return err
++	}
++	if !nameOK.MatchString(p.ID) || p.Config != a.journal.Config || p.TTL <= 0 || p.TTL > 86400000 || p.Generation == 0 || p.Revision == 0 {
++		return errors.New("invalid projection version, lifetime or configuration")
++	}
++	if len(p.Resources) == 0 || !slices.IsSorted(p.Resources) || len(slices.Compact(slices.Clone(p.Resources))) != len(p.Resources) {
++		return errors.New("resources must be unique and sorted")
++	}
++	for _, r := range p.Resources {
++		if !slices.Contains(a.resources, r) {
++			return errors.New("unknown resource")
++		}
++	}
++	switch p.Kind {
++	case "resident":
++		m, ok := a.models[p.Model]
++		if !ok || !slices.Equal(p.Resources, m.Resources) {
++			return errors.New("resident scope differs from pinned recipe")
++		}
++	case "resources":
++		if p.Model != "" {
++			return errors.New("resource lease cannot name a model")
++		}
++	default:
++		return errors.New("unknown lease kind")
++	}
++	return nil
++}
++func (a *actuator) excludes(except string) error {
++	for id, l := range a.journal.Leases {
++		if id != except && (l.Status == "active" || l.Status == "interrupted") {
++			return fmt.Errorf("envelope protected by %s", id)
++		}
++	}
++	return nil
++}
++
++// errGone marks a definite identity change or absence. Other inspect errors (timeouts, I/O) are transient.
++var errGone = errors.New("resident identity changed or absent")
++
++// interrupted reports whether a live check proves that the installed resident is gone.
++func interrupted(inc string, err error, want string) bool {
++	return errors.Is(err, errGone) || (err == nil && inc != want)
++}
++func (a *actuator) live(ctx context.Context, p projection) (string, error) {
++	if p.Kind != "resident" {
++		return "", nil
++	}
++	if err := a.process.validate(ctx, p.Model); err != nil {
++		return "", err // validate wraps errGone only for a proven artifact change
++	}
++	inc, err := a.process.inspect(ctx, p.Model)
++	if err != nil {
++		return "", err
++	}
++	if inc == "" {
++		return "", fmt.Errorf("resident is not running: %w", errGone)
++	}
++	return inc, nil
++}
++func (a *actuator) install(p projection, inc string) *installed {
++	l := &installed{projection: p, Incarnation: inc, Status: "active", Boot: a.boot, Expires: time.Now().UnixMilli() + p.TTL, Deadline: a.tick() + p.TTL}
++	a.journal.Leases[p.ID] = l
++	return l
++}
++func (a *actuator) put(ctx context.Context, p projection) (*installed, error) {
++	if err := a.refresh(); err != nil {
++		return nil, err
++	}
++	if err := a.valid(p); err != nil {
++		return nil, err
++	}
++	old := a.journal.Leases[p.ID]
++	if old != nil {
++		if old.Status != "active" {
++			return nil, fmt.Errorf("lease_%s", old.Status)
++		}
++		if same(p, old.projection) {
++			inc, err := a.live(ctx, p)
++			if err != nil && !interrupted(inc, err, old.Incarnation) {
++				return nil, err // transient: the lease stays active
++			}
++			if interrupted(inc, err, old.Incarnation) {
++				old.Status = "interrupted"
++				if e := a.save(); e != nil {
++					return nil, e
++				}
++				return nil, errors.New("lease interrupted")
++			}
++			if old.Deadline <= a.tick() {
++				return nil, errors.New("lease expired")
++			}
++			return old, nil
++		}
++		prior := p
++		prior.Revision = old.Revision
++		prior.TTL = old.TTL
++		if !same(prior, old.projection) || p.Revision != old.Revision+1 {
++			return nil, errors.New("stale lease revision or changed scope")
++		}
++	} else {
++		if a.journal.Active != "" || p.Generation != 1 || p.Revision != 1 {
++			return nil, errors.New("reservation conflicts with grant or invalid initial generation")
++		}
++		if err := a.excludes(""); err != nil {
++			return nil, err
++		}
++	}
++	inc, err := a.live(ctx, p)
++	if err != nil {
++		return nil, err
++	}
++	if old != nil && (inc != old.Incarnation || old.Deadline <= a.tick()) {
++		return nil, errors.New("lease interrupted or expired before renewal")
++	}
++	l := a.install(p, inc)
++	return l, a.save()
++}
++func (a *actuator) release(id, epoch string, gen, rev uint64) (*installed, error) {
++	if err := a.owner(epoch); err != nil {
++		return nil, err
++	}
++	if err := a.refresh(); err != nil {
++		return nil, err
++	}
++	l := a.journal.Leases[id]
++	if l == nil || l.Generation != gen || l.Revision != rev {
++		return nil, errors.New("unknown or stale lease")
++	}
++	if l.Status == "released" {
++		return l, nil
++	}
++	l.Status = "released"
++	return l, a.save()
++}
++func (a *actuator) snapshot(ctx context.Context) ([]identity, error) {
++	before := []identity{}
++	for _, id := range slices.Sorted(maps.Keys(a.models)) {
++		inc, err := a.process.inspect(ctx, id)
++		if err != nil {
++			return nil, err
++		}
++		if inc != "" {
++			m := a.models[id]
++			m.Incarnation = inc
++			before = append(before, m)
++		}
++	}
++	return before, nil
++}
++func (a *actuator) authorized(req prepare) error {
++	if err := a.excludes(req.Lease); err != nil {
++		return err
++	}
++	if req.Lease != "" {
++		l := a.journal.Leases[req.Lease]
++		if l == nil || l.Status != "active" || l.Generation != req.Generation || l.Kind != "resources" {
++			return errors.New("transition lacks active resource projection")
++		}
++		for _, r := range a.models[req.Target].Resources {
++			if !slices.Contains(l.Resources, r) {
++				return errors.New("target exceeds lease")
++			}
++		}
++	}
++	return nil
++}
++func (a *actuator) prepare(ctx context.Context, req prepare) (*transition, error) {
++	if err := a.owner(req.Epoch); err != nil {
++		return nil, err
++	}
++	if err := a.refresh(); err != nil {
++		return nil, err
++	}
++	if old := a.journal.Transactions[req.ID]; old != nil {
++		if !same(old.prepare, req) {
++			return nil, errors.New("transaction id already used for a different request")
++		}
++		return old, nil
++	}
++	if req.Action != "" && req.Action != "load" && req.Action != "unload" {
++		return nil, errors.New("unknown transition action")
++	}
++	if req.Action == "unload" && req.Ensure != nil {
++		return nil, errors.New("cannot install a resident lease while unloading")
++	}
++	target, ok := a.models[req.Target]
++	if !ok || req.Config != a.journal.Config || !nameOK.MatchString(req.ID) {
++		return nil, errors.New("unknown target, config or transaction id")
++	}
++	if a.journal.Active != "" {
++		return nil, fmt.Errorf("envelope reserved by %s", a.journal.Active)
++	}
++	if err := a.authorized(req); err != nil {
++		return nil, err
++	}
++	if req.Ensure != nil {
++		p := *req.Ensure
++		if req.Lease != "" || p.Epoch != req.Epoch || p.Kind != "resident" || p.Model != req.Target || p.Revision != 1 || p.Generation != 1 || a.journal.Leases[p.ID] != nil {
++			return nil, errors.New("invalid ensure projection")
++		}
++		if err := a.valid(p); err != nil {
++			return nil, err
++		}
++	}
++	before, err := a.snapshot(ctx)
++	if err != nil {
++		return nil, err
++	}
++	running := []string{}
++	for _, id := range before {
++		running = append(running, id.Model)
++	}
++	victims := []string{}
++	if req.Action == "unload" {
++		if slices.Contains(running, req.Target) {
++			victims = append(victims, req.Target)
++		}
++	} else {
++		victims = append(victims, a.planner.EvictionFor(req.Target, running)...)
++	}
++	slices.Sort(victims)
++	for _, victim := range victims {
++		if !slices.Contains(running, victim) || (victim == req.Target && req.Action != "unload") {
++			return nil, errors.New("planner returned a nonresident victim")
++		}
++		if req.Lease != "" {
++			for _, r := range a.models[victim].Resources {
++				if !slices.Contains(a.journal.Leases[req.Lease].Resources, r) {
++					return nil, errors.New("victim exceeds lease")
++				}
++			}
++		}
++	}
++	for _, id := range append(slices.Clone(victims), req.Target) {
++		if err := a.process.validate(ctx, id); err != nil {
++			return nil, err
++		}
++	}
++	t := &transition{prepare: req, State: "prepared", TargetIdentity: target, Before: before, Victims: victims, Outcomes: map[string]string{}, Deadline: a.tick() + 30000}
++	a.journal.Transactions[req.ID] = t
++	a.journal.Active = req.ID
++	return t, a.save()
++}
++
++func (a *actuator) change(id, epoch, verb string) (*transition, error) {
++	if err := a.owner(epoch); err != nil {
++		return nil, err
++	}
++	if err := a.refresh(); err != nil {
++		return nil, err
++	}
++	t := a.journal.Transactions[id]
++	if t == nil || t.Epoch != epoch {
++		return nil, errors.New("unknown or stale transaction")
++	}
++	switch verb {
++	case "abort":
++		if t.State == "prepared" {
++			t.State = "aborted"
++			a.journal.Active = ""
++			return t, a.save()
++		}
++		if t.State != "aborted" && t.State != "expired" {
++			return nil, errors.New("cannot abort a committed transaction")
++		}
++		return t, nil
++	case "commit":
++		if t.State != "prepared" {
++			return t, nil
++		}
++		if err := a.authorized(t.prepare); err != nil {
++			return nil, err
++		}
++		if a.journal.Active != id {
++			return nil, errors.New("lost transition reservation")
++		}
++		t.State = "applying"
++	case "restore":
++		if t.State != "needs_attention" {
++			return t, nil
++		}
++		if a.journal.Active != id {
++			return nil, errors.New("lost recovery hold")
++		}
++		t.State = "restoring"
++	default:
++		return nil, errors.New("unknown transition action")
++	}
++	if err := a.save(); err != nil {
++		return nil, err
++	}
++	go a.execute(t, verb == "restore")
++	return t, nil
++}
+diff --git a/internal/router/protected_effect.go b/internal/router/protected_effect.go
+new file mode 100644
+index 0000000..09f2ba1
+--- /dev/null
++++ b/internal/router/protected_effect.go
+@@ -0,0 +1,270 @@
++//go:build linux
++
++package router
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"slices"
++	"time"
++)
++
++func (a *actuator) mark(t *transition, state, effect string) error {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if a.journal.Active != t.ID || a.poison != nil {
++		return errors.New("transition journal unavailable")
++	}
++	t.State = state
++	t.Effect = effect
++	return a.save()
++}
++func (a *actuator) finish(t *transition, state string, err error) {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if a.poison != nil {
++		return
++	}
++	t.State = state
++	if err != nil {
++		if t.Failure == "" {
++			t.Failure = err.Error()
++		}
++		t.Error = err.Error()
++	}
++	if state != "needs_attention" {
++		a.journal.Active = ""
++	}
++	_ = a.save()
++}
++func (a *actuator) effect(ctx context.Context, t *transition, state, verb, model string) error {
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++	if err := a.mark(t, state, verb+" "+model); err != nil {
++		return err
++	}
++	if err := a.process.validate(ctx, model); err != nil {
++		return err
++	}
++	switch verb {
++	case "stop":
++		if err := a.process.stop(ctx, model); err != nil {
++			return err
++		}
++		inc, err := a.process.inspect(ctx, model)
++		if err != nil {
++			return err
++		}
++		if inc != "" {
++			return fmt.Errorf("%s still occupies its resources", model)
++		}
++	case "start":
++		if err := a.process.start(ctx, model); err != nil {
++			return err
++		}
++		inc, err := a.process.inspect(ctx, model)
++		if err != nil {
++			return err
++		}
++		if inc == "" {
++			return fmt.Errorf("%s failed readiness", model)
++		}
++	default:
++		return errors.New("unknown effect")
++	}
++	return nil
++}
++func (a *actuator) outcome(t *transition, m, s string) error {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	t.Outcomes[m] = s
++	return a.save()
++}
++func (a *actuator) drain(ctx context.Context, t *transition) error {
++	for {
++		a.mu.Lock()
++		n := 0
++		for _, v := range t.Victims {
++			n += a.busy[v]
++		}
++		a.mu.Unlock()
++		if n == 0 {
++			return nil
++		}
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-time.After(15 * time.Millisecond):
++		}
++	}
++}
++func (a *actuator) execute(t *transition, restoring bool) {
++	if restoring {
++		a.compensate(t)
++		return
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), a.timeout)
++	defer cancel()
++	before, err := a.snapshot(ctx)
++	if err != nil || !same(before, t.Before) {
++		a.finish(t, "needs_attention", fmt.Errorf("resident identities changed after preparation: %v", err))
++		return
++	}
++	for _, id := range append(slices.Clone(t.Victims), t.Target) {
++		if err := a.process.validate(ctx, id); err != nil {
++			a.finish(t, "needs_attention", err)
++			return
++		}
++	}
++	if err := a.drain(ctx, t); err != nil {
++		a.finish(t, "aborted", fmt.Errorf("draining before effects: %w", err))
++		return
++	}
++	for _, id := range t.Victims {
++		if err := a.effect(ctx, t, "applying", "stop", id); err != nil {
++			a.finish(t, "needs_attention", fmt.Errorf("could not confirm resource release for %s: %w", id, err))
++			return
++		}
++		if err := a.outcome(t, id, "stopped"); err != nil {
++			return
++		}
++	}
++	inc, err := a.process.inspect(ctx, t.Target)
++	if t.Action != "unload" && err == nil && inc == "" {
++		err = a.effect(ctx, t, "applying", "start", t.Target)
++		if err == nil {
++			inc, err = a.process.inspect(ctx, t.Target)
++		}
++	}
++	if t.Action != "unload" && err == nil && inc == "" {
++		err = errors.New("target is absent")
++	}
++	if t.Action == "unload" && err == nil && inc != "" {
++		err = errors.New("target remained resident after unload")
++	}
++	if err != nil {
++		a.mu.Lock()
++		t.State = "restoring"
++		if t.Failure == "" {
++			t.Failure = err.Error()
++		}
++		t.Error = err.Error()
++		saved := a.save()
++		a.mu.Unlock()
++		if saved == nil {
++			a.compensate(t)
++		}
++		return
++	}
++	after, err := a.snapshot(ctx)
++	if err != nil {
++		a.finish(t, "needs_attention", err)
++		return
++	}
++	expected := map[string]string{}
++	for _, m := range t.Before {
++		if !slices.Contains(t.Victims, m.Model) {
++			expected[m.Model] = m.Incarnation
++		}
++	}
++	if t.Action != "unload" {
++		expected[t.Target] = inc
++	}
++	if len(expected) != len(after) {
++		a.finish(t, "needs_attention", errors.New("final resident set differs from the reserved plan"))
++		return
++	}
++	for _, m := range after {
++		if expected[m.Model] != m.Incarnation {
++			a.finish(t, "needs_attention", fmt.Errorf("serving incarnation for %s changed before commit", m.Model))
++			return
++		}
++	}
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if t.Ensure != nil {
++		a.install(*t.Ensure, inc)
++	}
++	t.After = after
++	t.TargetIdentity.Incarnation = inc
++	t.State = "succeeded"
++	a.journal.Active = ""
++	_ = a.save()
++}
++
++func (a *actuator) compensate(t *transition) {
++	ctx, cancel := context.WithTimeout(context.Background(), a.timeout)
++	defer cancel()
++	prior := map[string]identity{}
++	for _, m := range t.Before {
++		prior[m.Model] = m
++	}
++	// A partial target must be contained and absent before even the first recovery start.
++	if _, ok := prior[t.Target]; !ok {
++		if err := a.effect(ctx, t, "restoring", "stop", t.Target); err != nil {
++			a.finish(t, "needs_attention", fmt.Errorf("target cleanup %s: %w", t.Target, err))
++			return
++		}
++	}
++	// Unexpected processes and uncertain victims keep the envelope fenced.
++	for id := range a.models {
++		inc, err := a.process.inspect(ctx, id)
++		if err != nil {
++			a.finish(t, "needs_attention", err)
++			return
++		}
++		m, wasReady := prior[id]
++		if !wasReady && inc != "" {
++			a.finish(t, "needs_attention", fmt.Errorf("unexpected resident %s", id))
++			return
++		}
++		if wasReady && !slices.Contains(t.Victims, id) && m.Incarnation != inc {
++			a.finish(t, "needs_attention", fmt.Errorf("unaffected resident %s changed", id))
++			return
++		}
++	}
++	var errs []error
++	for _, id := range t.Victims {
++		inc, err := a.process.inspect(ctx, id)
++		// Recovery returns to Before, so an unload victim stopped before a crash restarts too.
++		if err == nil && inc == "" {
++			err = a.effect(ctx, t, "restoring", "start", id)
++		}
++		if err != nil {
++			if e := a.outcome(t, id, "restore failed: "+err.Error()); e != nil {
++				return
++			}
++			errs = append(errs, fmt.Errorf("restoring %s: %w", id, err))
++			// Do not start another runtime with uncertain occupancy.
++			if _, e := a.process.inspect(ctx, id); e != nil {
++				break
++			}
++		} else if e := a.outcome(t, id, "restored"); e != nil {
++			return
++		}
++	}
++	after, err := a.snapshot(ctx)
++	if err != nil {
++		errs = append(errs, err)
++	} else {
++		if len(after) != len(t.Before) {
++			errs = append(errs, errors.New("final resident count differs from the preimage"))
++		}
++		for _, m := range after {
++			old, ok := prior[m.Model]
++			if !ok || (!slices.Contains(t.Victims, m.Model) && old.Incarnation != m.Incarnation) {
++				errs = append(errs, fmt.Errorf("unexpected final resident %s", m.Model))
++			}
++		}
++	}
++	if err := errors.Join(errs...); err != nil {
++		a.finish(t, "needs_attention", err)
++		return
++	}
++	a.mu.Lock()
++	t.After = after
++	a.mu.Unlock()
++	a.finish(t, "failed_restored", nil)
++}
+diff --git a/internal/router/protected_http_linux.go b/internal/router/protected_http_linux.go
+new file mode 100644
+index 0000000..a6d560a
+--- /dev/null
++++ b/internal/router/protected_http_linux.go
+@@ -0,0 +1,427 @@
++package router
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"maps"
++	"net"
++	"net/http"
++	"net/http/httputil"
++	"net/url"
++	"os"
++	"os/signal"
++	"path/filepath"
++	"slices"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++
++	"github.com/mostlygeek/llama-swap/internal/config"
++	"golang.org/x/sys/unix"
++)
++
++func decode(r io.Reader, dst any) error {
++	dec := json.NewDecoder(r)
++	dec.DisallowUnknownFields()
++	if err := dec.Decode(dst); err != nil {
++		return err
++	}
++	if err := dec.Decode(new(any)); err != io.EOF {
++		return errors.New("unexpected trailing JSON")
++	}
++	return nil
++}
++func respond(w http.ResponseWriter, code int, out any) {
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(code)
++	_ = json.NewEncoder(w).Encode(out)
++}
++
++type requestPeer struct{}
++
++func peerContext(ctx context.Context, c net.Conn) context.Context {
++	u, ok := c.(*net.UnixConn)
++	if !ok {
++		return ctx
++	}
++	raw, err := u.SyscallConn()
++	if err != nil {
++		return ctx
++	}
++	var peer *unix.Ucred
++	if err := raw.Control(func(fd uintptr) { peer, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) }); err != nil || peer == nil {
++		return ctx
++	}
++	return context.WithValue(ctx, requestPeer{}, *peer)
++}
++func ownerImage(ctx context.Context, peer unix.Ucred, expected, ownerSocket string) bool {
++	c, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "unix", ownerSocket)
++	if err != nil {
++		return false
++	}
++	owner, ok := peerContext(ctx, c).Value(requestPeer{}).(unix.Ucred)
++	c.Close()
++	if !ok || owner.Pid != peer.Pid || owner.Uid != peer.Uid {
++		return false
++	}
++	f, err := os.Open(fmt.Sprintf("/proc/%d/exe", peer.Pid))
++	if err != nil {
++		return false
++	}
++	defer f.Close()
++	h := sha256.New()
++	_, err = io.Copy(h, f)
++	return err == nil && ctx.Err() == nil && fmt.Sprintf("%x", h.Sum(nil)) == expected
++}
++func (a *actuator) control(ownerSHA, ownerSocket string) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		peer, ok := r.Context().Value(requestPeer{}).(unix.Ucred)
++		if !ok || int(peer.Uid) != os.Geteuid() || (r.Method != "GET" && !ownerImage(r.Context(), peer, ownerSHA, ownerSocket)) {
++			respond(w, 403, map[string]string{"error": "owner identity required"})
++			return
++		}
++		a.mu.Lock()
++		unlock := sync.OnceFunc(a.mu.Unlock)
++		defer unlock()
++		if err := a.refresh(); err != nil {
++			respond(w, 503, map[string]string{"error": err.Error()})
++			return
++		}
++		var res any
++		var err error
++		body := http.MaxBytesReader(w, r.Body, 65536)
++		ctx := r.Context()
++		method, path := r.Method, r.URL.Path
++		switch {
++		case method == "GET" && path == "/api/control/capabilities":
++			res = map[string]any{"protocol": protectedProtocol, "host": a.journal.Host, "inference_url": a.inferenceURL, "platform": "linux", "containment": "systemd-user-cgroup-v2", "config_digest": a.journal.Config, "owner_epoch": a.journal.Epoch, "resources": a.resources, "models": a.models}
++		case method == "GET" && path == "/api/control/maintenance":
++			leases := []*installed{}
++			for _, id := range slices.Sorted(maps.Keys(a.journal.Leases)) {
++				l := a.journal.Leases[id]
++				if l.Status == "active" || l.Status == "interrupted" {
++					leases = append(leases, l)
++				}
++			}
++			transitions := []*transition{}
++			if t := a.journal.Transactions[a.journal.Active]; t != nil {
++				transitions = append(transitions, t)
++			}
++			inflight := 0
++			for _, n := range a.busy {
++				inflight += n
++			}
++			res = map[string]any{"owner_epoch": a.journal.Epoch, "config_digest": a.journal.Config, "leases": leases, "transitions": transitions, "inflight": inflight}
++		case method == "PUT" && path == "/api/control/owner":
++			var req struct {
++				Previous string `json:"previous_epoch"`
++				Epoch    string `json:"owner_epoch"`
++			}
++			if err = decode(body, &req); err == nil {
++				err = a.own(req.Previous, req.Epoch)
++				res = map[string]string{"owner_epoch": a.journal.Epoch}
++			}
++		case strings.HasPrefix(path, "/api/control/leases/"):
++			id := strings.TrimPrefix(path, "/api/control/leases/")
++			if !nameOK.MatchString(id) {
++				err = errors.New("invalid lease id")
++				break
++			}
++			switch method {
++			case "GET":
++				l := a.journal.Leases[id]
++				if l == nil {
++					respond(w, 404, map[string]string{"error": "unknown lease"})
++					return
++				}
++				if l.Kind == "resident" && l.Status == "active" {
++					inc, e := a.live(ctx, l.projection)
++					if interrupted(inc, e, l.Incarnation) {
++						l.Status = "interrupted"
++						err = a.save()
++					} else if e != nil {
++						err = e // transient: report it and keep the lease active
++						break
++					}
++				}
++				res = l
++			case "PUT":
++				var p projection
++				if err = decode(body, &p); err == nil {
++					if p.ID != "" && p.ID != id {
++						err = errors.New("projection id differs from path")
++						break
++					}
++					p.ID = id
++					res, err = a.put(ctx, p)
++				}
++			case "DELETE":
++				var req struct {
++					Epoch      string `json:"owner_epoch"`
++					Generation uint64 `json:"generation"`
++					Revision   uint64 `json:"revision"`
++				}
++				if err = decode(body, &req); err == nil {
++					res, err = a.release(id, req.Epoch, req.Generation, req.Revision)
++				}
++			default:
++				http.NotFound(w, r)
++				return
++			}
++		case method == "POST" && path == "/api/transitions/prepare":
++			var req prepare
++			if err = decode(body, &req); err == nil {
++				res, err = a.prepare(ctx, req)
++			}
++		case strings.HasPrefix(path, "/api/transitions/"):
++			parts := strings.Split(strings.TrimPrefix(path, "/api/transitions/"), "/")
++			if len(parts) == 1 && method == "GET" {
++				t := a.journal.Transactions[parts[0]]
++				if t == nil {
++					respond(w, 404, map[string]string{"error": "unknown transition"})
++					return
++				}
++				res = t
++			} else if len(parts) == 2 && method == "POST" {
++				var req struct {
++					Epoch string `json:"owner_epoch"`
++				}
++				if err = decode(body, &req); err == nil {
++					res, err = a.change(parts[0], req.Epoch, parts[1])
++				}
++			} else {
++				http.NotFound(w, r)
++				return
++			}
++		default:
++			http.NotFound(w, r)
++			return
++		}
++		if err != nil {
++			respond(w, 409, map[string]string{"error": err.Error()})
++			return
++		}
++		payload, encodeErr := json.Marshal(res)
++		unlock()
++		if encodeErr != nil {
++			respond(w, 500, map[string]string{"error": "cannot encode native status"})
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		w.WriteHeader(http.StatusOK)
++		_, _ = w.Write(payload)
++	})
++}
++func (a *actuator) admitInference(ctx context.Context, id string) (bool, error) {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if err := a.refresh(); err != nil {
++		return false, err
++	}
++	if t := a.journal.Transactions[a.journal.Active]; t != nil && (slices.Contains(t.Victims, id) || t.Target == id) {
++		return false, errors.New("model has a pending transition")
++	}
++	inc, err := a.process.inspect(ctx, id)
++	if err != nil {
++		return false, err
++	}
++	if inc == "" {
++		return false, nil
++	}
++	a.busy[id]++
++	return true, nil
++}
++func (a *actuator) inference(m protectedManifest) http.Handler {
++	owner := &http.Client{Timeout: a.timeout, Transport: &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
++		return (&net.Dialer{}).DialContext(ctx, "unix", m.OwnerSocket)
++	}}, CheckRedirect: localClient.CheckRedirect}
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Method == "GET" && r.URL.Path == "/v1/models" {
++			ready := []map[string]string{}
++			a.mu.Lock()
++			for _, id := range slices.Sorted(maps.Keys(a.models)) {
++				if inc, e := a.process.inspect(r.Context(), id); e == nil && inc != "" {
++					ready = append(ready, map[string]string{"id": id, "object": "model"})
++				}
++			}
++			a.mu.Unlock()
++			respond(w, 200, map[string]any{"object": "list", "data": ready})
++			return
++		}
++		if r.Method != "POST" || (r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/completions" && r.URL.Path != "/v1/embeddings") {
++			http.NotFound(w, r)
++			return
++		}
++		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
++		var input struct {
++			Model string `json:"model"`
++		}
++		if err != nil || json.Unmarshal(body, &input) != nil || m.Models[input.Model].Port == 0 {
++			http.Error(w, "invalid model or request", 400)
++			return
++		}
++		ready, err := a.admitInference(r.Context(), input.Model)
++		_, residentOnly := r.Header[http.CanonicalHeaderKey("X-LLMCTL-Resident-Only")]
++		if err == nil && !ready && !residentOnly && m.OwnerSocket != "" {
++			payload, _ := json.Marshal(map[string]string{"target": input.Model, "config_digest": a.journal.Config})
++			req, _ := http.NewRequestWithContext(r.Context(), "POST", "http://owner/v1/native/cold-load", bytes.NewReader(payload))
++			req.Header.Set("Content-Type", "application/json")
++			resp, e := owner.Do(req)
++			if e != nil {
++				err = e
++			} else {
++				var reply struct {
++					State string `json:"state"`
++					ID    string `json:"id"`
++				}
++				e = json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&reply)
++				resp.Body.Close()
++				if e != nil || resp.StatusCode != 200 || reply.State != "succeeded" {
++					err = errors.New("owner refused cold load")
++				} else {
++					ready, err = a.admitInference(r.Context(), input.Model)
++				}
++			}
++		}
++		if err != nil || !ready {
++			http.Error(w, "model unavailable for protected inference", 503)
++			return
++		}
++		defer func() { a.mu.Lock(); a.busy[input.Model]--; a.mu.Unlock() }()
++		dest := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", m.Models[input.Model].Port)}
++		proxy := httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
++			pr.SetURL(dest)
++			pr.Out.URL.RawQuery = ""
++			pr.Out.Header.Del("Authorization")
++			pr.Out.Header.Del("X-LLMCTL-Resident-Only")
++		}, Transport: localClient.Transport}
++		r.Body = io.NopCloser(bytes.NewReader(body))
++		proxy.ServeHTTP(w, r)
++	})
++}
++
++func ServeProtected(manifestPath string) error {
++	f, err := os.Open(manifestPath)
++	if err != nil {
++		return err
++	}
++	var m protectedManifest
++	err = decode(io.LimitReader(f, 2<<20), &m)
++	f.Close()
++	if err != nil {
++		return err
++	}
++	if err = validateManifest(m); err != nil {
++		return err
++	}
++	real, err := filepath.EvalSymlinks(m.Dir)
++	if err != nil || real != m.Dir {
++		return errors.New("protected state requires a real private directory")
++	}
++	st, err := os.Stat(m.Dir)
++	if err != nil || !st.IsDir() || st.Mode().Perm() != 0700 || int(st.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
++		return errors.New("state directory must be owned by current user, mode 0700")
++	}
++	lock, err := os.OpenFile(filepath.Join(m.Dir, "control.lock"), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0600)
++	if err != nil {
++		return err
++	}
++	defer lock.Close()
++	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
++		return errors.New("protected actuator already owns state")
++	}
++	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
++	if err != nil {
++		return err
++	}
++	cfgs := map[string]config.ModelConfig{}
++	models := map[string]identity{}
++	rt := &serviceRuntime{manifest: m}
++	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(m.Timeout)*time.Second)
++	defer cancel()
++	for id, rec := range m.Models {
++		if err = rt.validate(ctx, id); err != nil {
++			return err
++		}
++		caps := map[string]int64{}
++		for _, r := range rec.Resources {
++			caps[r] = 1
++		}
++		cfgs[id] = config.ModelConfig{Capacities: caps, EvictCost: 1}
++		models[id] = identity{Model: id, Recipe: hashJSON(rec), Artifact: rec.WeightsSHA, Profile: hashJSON([]any{rec.Context, rec.Threads, rec.Embeddings}), Resources: rec.Resources}
++	}
++	capCfg := &config.CapacityConfig{Pools: m.Pools}
++	if err = config.ValidateCapacity(capCfg, cfgs); err != nil {
++		return err
++	}
++	// The existing capacity solver chooses every victim. A whole-envelope reservation orders
++	// its decisions with lease revisions, inference admission and recovery.
++	planner := &capacitySwapper{capacity: capCfg, models: cfgs}
++	a, err := openActuator(m.Dir, m.Host, hashJSON(m), strings.TrimSpace(string(boot)), models, slices.Sorted(maps.Keys(m.Pools)), planner, rt, time.Duration(m.Timeout)*time.Second)
++	if err != nil {
++		return err
++	}
++	rt.instance = a.journal.Instance
++	a.inferenceURL = "http://" + m.Listen
++	socket := filepath.Join(m.Dir, "control.sock")
++	if st, err := os.Lstat(socket); err == nil {
++		if st.Mode()&os.ModeSocket == 0 {
++			return errors.New("unexpected control socket path")
++		}
++		if err = os.Remove(socket); err != nil {
++			return err
++		}
++	} else if !os.IsNotExist(err) {
++		return err
++	}
++	listener, err := net.Listen("unix", socket)
++	if err != nil {
++		return err
++	}
++	defer listener.Close()
++	if err = os.Chmod(socket, 0600); err != nil {
++		return err
++	}
++	serving, err := net.Listen("tcp4", m.Listen)
++	if err != nil {
++		return err
++	}
++	defer serving.Close()
++	control := &http.Server{Handler: a.control(m.OwnerBinarySHA, m.OwnerSocket), ConnContext: peerContext, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second}
++	infer := &http.Server{Handler: a.inference(m), ReadHeaderTimeout: 5 * time.Second}
++	errs := make(chan error, 2)
++	go func() { errs <- control.Serve(listener) }()
++	go func() { errs <- infer.Serve(serving) }()
++	sig := make(chan os.Signal, 1)
++	signal.Notify(sig, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
++	defer signal.Stop(sig)
++	for {
++		select {
++		case err := <-errs:
++			return err
++		case s := <-sig:
++			if s == syscall.SIGHUP {
++				continue
++			}
++			a.mu.Lock()
++			err := a.refresh()
++			can := err == nil && a.journal.Active == "" && a.excludes("") == nil
++			for _, n := range a.busy {
++				can = can && n == 0
++			}
++			if can {
++				a.poison = errors.New("actuator shutting down")
++			}
++			a.mu.Unlock()
++			if can {
++				return nil
++			}
++		}
++	}
++}
+diff --git a/internal/router/protected_linux_test.go b/internal/router/protected_linux_test.go
+new file mode 100644
+index 0000000..63f532a
+--- /dev/null
++++ b/internal/router/protected_linux_test.go
+@@ -0,0 +1,470 @@
++package router
++
++import (
++	"context"
++	"crypto/sha256"
++	"errors"
++	"fmt"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/mostlygeek/llama-swap/internal/config"
++	"golang.org/x/sys/unix"
++)
++
++type protectedFake struct {
++	mu                         sync.Mutex
++	live                       map[string]string
++	failStart, failStop, drift map[string]bool
++	inspectErr                 error
++	changes                    []string
++	enter, release             chan struct{}
++}
++
++func (p *protectedFake) validate(ctx context.Context, id string) error {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.drift[id] {
++		return errors.New("artifact drift")
++	}
++	return nil
++}
++func (p *protectedFake) inspect(ctx context.Context, id string) (string, error) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.inspectErr != nil {
++		return "", p.inspectErr
++	}
++	return p.live[id], nil
++}
++func (p *protectedFake) start(ctx context.Context, id string) error {
++	p.mu.Lock()
++	p.changes = append(p.changes, "start "+id)
++	enter, release := p.enter, p.release
++	if id == "both" && enter != nil {
++		p.enter = nil
++		p.mu.Unlock()
++		close(enter)
++		select {
++		case <-release:
++		case <-ctx.Done():
++			return ctx.Err()
++		}
++		p.mu.Lock()
++	}
++	defer p.mu.Unlock()
++	if p.failStart[id] {
++		p.live[id] = "partial"
++		return errors.New("failed start")
++	}
++	p.live[id] = fmt.Sprintf("%s-%d", id, len(p.changes))
++	return nil
++}
++func (p *protectedFake) stop(ctx context.Context, id string) error {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	p.changes = append(p.changes, "stop "+id)
++	if p.failStop[id] {
++		return errors.New("resource still occupied")
++	}
++	delete(p.live, id)
++	return nil
++}
++
++type fixture struct {
++	*actuator
++	fake  *protectedFake
++	clock *atomic.Int64
++	dir   string
++}
++
++func newProtected(t *testing.T) fixture {
++	t.Helper()
++	dir := t.TempDir()
++	p := &protectedFake{live: map[string]string{"a": "a0", "b": "b0"}, failStart: map[string]bool{}, failStop: map[string]bool{}, drift: map[string]bool{}}
++	rec := map[string]identity{}
++	cfg := map[string]config.ModelConfig{}
++	for id, rs := range map[string][]string{"a": {"gpu0"}, "b": {"gpu1"}, "both": {"gpu0", "gpu1"}} {
++		rec[id] = identity{Model: id, Recipe: "recipe-" + id, Profile: "p", Artifact: "weights-" + id, Resources: rs}
++		cap := map[string]int64{}
++		for _, r := range rs {
++			cap[r] = 1
++		}
++		cfg[id] = config.ModelConfig{Capacities: cap, EvictCost: 1}
++	}
++	planner := &capacitySwapper{capacity: &config.CapacityConfig{Pools: map[string]int64{"gpu0": 1, "gpu1": 1}}, models: cfg}
++	a, err := openActuator(dir, "desk", "cfg", "boot", rec, []string{"gpu0", "gpu1"}, planner, p, 2*time.Second)
++	if err != nil {
++		t.Fatal(err)
++	}
++	clock := new(atomic.Int64)
++	clock.Store(100)
++	a.tick = clock.Load
++	if err = a.own("", "owner"); err != nil {
++		t.Fatal(err)
++	}
++	return fixture{a, p, clock, dir}
++}
++func (f fixture) lease(id, kind, model string, rs ...string) projection {
++	return projection{ID: id, Kind: kind, Model: model, Resources: rs, Epoch: "owner", Config: "cfg", TTL: 1000, Generation: 1, Revision: 1}
++}
++func (f fixture) req(id string) prepare {
++	return prepare{ID: id, Epoch: "owner", Target: "both", Config: "cfg"}
++}
++func (f fixture) reserve(t *testing.T, p prepare) *transition {
++	t.Helper()
++	tx, err := f.prepare(context.Background(), p)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return tx
++}
++func (f fixture) commit(t *testing.T, id, verb string) {
++	t.Helper()
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if _, err := f.change(id, "owner", verb); err != nil {
++		t.Fatal(err)
++	}
++}
++func (f fixture) await(t *testing.T, id, state string) {
++	t.Helper()
++	deadline := time.Now().Add(3 * time.Second)
++	for time.Now().Before(deadline) {
++		f.mu.Lock()
++		cur := f.journal.Transactions[id].State
++		detail := f.journal.Transactions[id].Error
++		f.mu.Unlock()
++		if cur == state {
++			return
++		}
++		if !slices.Contains([]string{"restoring", "applying"}, cur) {
++			t.Fatalf("got %s, want %s: %s", cur, state, detail)
++		}
++		time.Sleep(time.Millisecond)
++	}
++	t.Fatalf("never reached %s", state)
++}
++
++func TestProtected_ResidentBetweenRequestsAndRenewal(t *testing.T) {
++	f := newProtected(t)
++	ctx := context.Background()
++	l := f.lease("experiment", "resident", "a", "gpu0")
++	ack, err := f.put(ctx, l)
++	if err != nil {
++		t.Fatal(err)
++	}
++	old := ack.Deadline
++	f.clock.Add(200)
++	if _, err = f.prepare(ctx, f.req("cold")); err == nil {
++		t.Fatal("evicted a lease")
++	}
++	replay, err := f.put(ctx, l)
++	if err != nil || replay.Deadline != old {
++		t.Fatal("lost response extended deadline", err)
++	}
++	l.Revision++
++	ack, err = f.put(ctx, l)
++	if err != nil || ack.Deadline <= old {
++		t.Fatal("renewal", err)
++	}
++	f.clock.Store(ack.Deadline)
++	l.Revision++
++	if _, err = f.put(ctx, l); err == nil {
++		t.Fatal("resurrected expired lease")
++	}
++	tx := f.reserve(t, f.req("allowed"))
++	if !slices.Equal(tx.Victims, []string{"a", "b"}) {
++		t.Fatalf("victims %v", tx.Victims)
++	}
++	if len(f.fake.changes) != 0 {
++		t.Fatal("prepare ran effects")
++	}
++}
++func TestProtected_ReservationExpiryAndRestart(t *testing.T) {
++	f := newProtected(t)
++	req := f.req("txn")
++	tx := f.reserve(t, req)
++	if _, err := f.put(context.Background(), f.lease("other", "resources", "", "gpu0")); err == nil {
++		t.Fatal("lease raced reservation")
++	}
++	f.clock.Store(tx.Deadline)
++	f.commit(t, "txn", "commit")
++	f.await(t, "txn", "expired")
++	reopened, err := openActuator(f.dir, "desk", "cfg", "boot", f.models, f.resources, f.planner, f.fake, time.Second)
++	if err != nil {
++		t.Fatal(err)
++	}
++	again, err := reopened.prepare(context.Background(), req)
++	if err != nil || again.State != "expired" || len(f.fake.changes) > 0 {
++		t.Fatalf("resurrected txn: %v %v", again, err)
++	}
++}
++func TestProtected_FailedTwoDeviceTransition(t *testing.T) {
++	for _, mode := range []string{"restored", "cleanup", "partial", "stop", "retry"} {
++		t.Run(mode, func(t *testing.T) {
++			f := newProtected(t)
++			f.fake.failStart["both"] = true
++			if mode == "cleanup" {
++				f.fake.failStop["both"] = true
++			}
++			if mode == "partial" {
++				f.fake.failStart["b"] = true
++			}
++			if mode == "stop" {
++				f.fake.failStop["b"] = true
++			}
++			tx := f.reserve(t, f.req("txn"))
++			if len(tx.Before) != 2 || len(tx.Victims) != 2 {
++				t.Fatal(tx)
++			}
++			f.commit(t, "txn", "commit")
++			if mode == "restored" || mode == "retry" {
++				f.await(t, "txn", "failed_restored")
++				f.commit(t, "txn", "restore")
++				f.commit(t, "txn", "commit")
++				if !slices.Equal(f.fake.changes, []string{"stop a", "stop b", "start both", "stop both", "start a", "start b"}) {
++					t.Fatal(f.fake.changes)
++				}
++			} else {
++				f.await(t, "txn", "needs_attention")
++				if _, err := f.prepare(context.Background(), f.req("other")); err == nil {
++					t.Fatal("lost fence")
++				}
++				if mode == "cleanup" && (slices.Contains(f.fake.changes, "start a") || slices.Contains(f.fake.changes, "start b")) {
++					t.Fatal("restored onto occupied resources")
++				}
++				if mode == "stop" && slices.Contains(f.fake.changes, "start both") {
++					t.Fatal("started with occupied victim")
++				}
++			}
++		})
++	}
++}
++func TestProtected_ExpiryDuringCommittedEffectsAndEnsure(t *testing.T) {
++	f := newProtected(t)
++	ctx := context.Background()
++	p := f.lease("job", "resources", "", "gpu0", "gpu1")
++	if _, err := f.put(ctx, p); err != nil {
++		t.Fatal(err)
++	}
++	req := f.req("txn")
++	req.Lease = p.ID
++	req.Generation = p.Generation
++	f.reserve(t, req)
++	enter := make(chan struct{})
++	f.fake.enter = enter
++	f.fake.release = make(chan struct{})
++	f.fake.failStart["both"] = true
++	f.commit(t, "txn", "commit")
++	<-enter
++	f.clock.Add(1001)
++	f.mu.Lock()
++	if _, err := f.put(ctx, f.lease("second", "resources", "", "gpu1")); err == nil {
++		t.Fatal("expiry released transaction")
++	}
++	if err := f.own("owner", "new"); err == nil {
++		t.Fatal("takeover of active effects")
++	}
++	f.mu.Unlock()
++	close(f.fake.release)
++	f.await(t, "txn", "failed_restored")
++	f.fake.mu.Lock()
++	delete(f.fake.failStart, "both")
++	f.fake.mu.Unlock()
++	req = f.req("ensure")
++	p = f.lease("new", "resident", "both", "gpu0", "gpu1")
++	req.Ensure = &p
++	f.reserve(t, req)
++	f.commit(t, "ensure", "commit")
++	f.await(t, "ensure", "succeeded")
++	if l := f.journal.Leases["new"]; l == nil || l.Status != "active" || l.Incarnation == "" {
++		t.Fatal("missing atomic projection")
++	}
++}
++func TestProtected_RestartKeepsPendingEffectAndReconciles(t *testing.T) {
++	f := newProtected(t)
++	req := f.req("txn")
++	tx := f.reserve(t, req)
++	tx.State = "applying"
++	tx.Effect = "start both"
++	if err := f.save(); err != nil {
++		t.Fatal(err)
++	}
++	f.fake.live = map[string]string{"both": "partial"}
++	next, err := openActuator(f.dir, "desk", "cfg", "boot", f.models, f.resources, f.planner, f.fake, time.Second)
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.actuator = next
++	f.await(t, "txn", "needs_attention")
++	if _, err := f.prepare(context.Background(), f.req("new")); err == nil {
++		t.Fatal("restart opened envelope")
++	}
++	f.commit(t, "txn", "restore")
++	f.await(t, "txn", "failed_restored")
++}
++func TestProtected_RecipeDrift(t *testing.T) {
++	f := newProtected(t)
++	f.reserve(t, f.req("drift"))
++	f.fake.drift["a"] = true
++	f.commit(t, "drift", "commit")
++	f.await(t, "drift", "needs_attention")
++	if len(f.fake.changes) > 0 {
++		t.Fatal("mutated after artifact drift")
++	}
++}
++func TestProtected_AuthAndIngressFailClosed(t *testing.T) {
++	f := newProtected(t)
++	test := func(method, path, body string, peer *unix.Ucred, socket, digest string) int {
++		r := httptest.NewRequest(method, path, strings.NewReader(body))
++		if peer != nil {
++			r = r.WithContext(context.WithValue(r.Context(), requestPeer{}, *peer))
++		}
++		w := httptest.NewRecorder()
++		f.control(digest, socket).ServeHTTP(w, r)
++		return w.Code
++	}
++	if code := test("GET", "/api/control/capabilities", "", nil, "", ""); code != 403 {
++		t.Fatal(code)
++	}
++	l, err := net.Listen("unix", f.dir+"/owner.sock")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer l.Close()
++	data, err := os.ReadFile("/proc/self/exe")
++	if err != nil {
++		t.Fatal(err)
++	}
++	digest := fmt.Sprintf("%x", sha256.Sum256(data))
++	current := unix.Ucred{Uid: uint32(os.Geteuid()), Pid: int32(os.Getpid())}
++	wrong := current
++	wrong.Pid++
++	if code := test("PUT", "/api/control/owner", `{"previous_epoch":"owner","owner_epoch":"two"}`, &wrong, f.dir+"/owner.sock", digest); code != 403 {
++		t.Fatal("wrong daemon PID allowed", code)
++	}
++	if code := test("PUT", "/api/control/owner", `{"previous_epoch":"owner","owner_epoch":"two"}`, &current, f.dir+"/owner.sock", digest); code != 200 {
++		t.Fatal(code)
++	}
++	for _, path := range []string{"/api/unload", "/api/control/leases/test", "/upstream/both/v1/chat/completions"} {
++		r := httptest.NewRequest("POST", path, nil)
++		w := httptest.NewRecorder()
++		f.inference(protectedManifest{}).ServeHTTP(w, r)
++		if w.Code != 404 {
++			t.Fatal(path)
++		}
++	}
++	m := protectedManifest{Models: map[string]pinnedModel{"both": {Port: 12345}}}
++	w := httptest.NewRecorder()
++	f.inference(m).ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"both"}`)))
++	if w.Code != 503 || len(f.fake.changes) != 0 {
++		t.Fatal("cold inference bypassed owner")
++	}
++}
++func TestProtected_UnloadAndLostJournal(t *testing.T) {
++	f := newProtected(t)
++	ctx := context.Background()
++	p := f.lease("lease", "resident", "a", "gpu0")
++	if _, err := f.put(ctx, p); err != nil {
++		t.Fatal(err)
++	}
++	req := f.req("unload")
++	req.Target = "a"
++	req.Action = "unload"
++	if _, err := f.prepare(ctx, req); err == nil {
++		t.Fatal("unloaded a protected identity")
++	}
++	if _, err := f.release(p.ID, p.Epoch, p.Generation, p.Revision); err != nil {
++		t.Fatal(err)
++	}
++	f.reserve(t, req)
++	f.commit(t, "unload", "commit")
++	f.await(t, "unload", "succeeded")
++	if !slices.Equal(f.fake.changes, []string{"stop a"}) {
++		t.Fatal(f.fake.changes)
++	}
++	if err := os.Remove(f.file); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := openActuator(f.dir, "desk", "cfg", "boot", f.models, f.resources, f.planner, f.fake, time.Second); err == nil {
++		t.Fatal("missing journal reopened envelope")
++	}
++}
++
++func TestProtected_CrashBeforeInitializedStamp(t *testing.T) {
++	f := newProtected(t)
++	stamp := filepath.Join(f.dir, "initialized")
++	if err := os.Remove(stamp); err != nil {
++		t.Fatal(err)
++	}
++	next, err := openActuator(f.dir, "desk", "cfg", "boot", f.models, f.resources, f.planner, f.fake, time.Second)
++	if err != nil || next.journal.Instance != f.journal.Instance {
++		t.Fatalf("journal without stamp did not reopen the same envelope: %v", err)
++	}
++	if _, err := os.Stat(stamp); err != nil {
++		t.Fatal("stamp was not restored")
++	}
++}
++
++func TestProtected_TransientInspectErrorKeepsLease(t *testing.T) {
++	f := newProtected(t)
++	ctx := context.Background()
++	p := f.lease("lease", "resident", "a", "gpu0")
++	if _, err := f.put(ctx, p); err != nil {
++		t.Fatal(err)
++	}
++	f.fake.mu.Lock()
++	f.fake.inspectErr = errors.New("systemctl timed out")
++	f.fake.mu.Unlock()
++	if _, err := f.put(ctx, p); err == nil {
++		t.Fatal("replay succeeded without a live check")
++	}
++	if got := f.journal.Leases["lease"].Status; got != "active" {
++		t.Fatalf("transient error changed the lease to %s", got)
++	}
++	f.fake.mu.Lock()
++	f.fake.inspectErr = fmt.Errorf("serving identity mismatch: %w", errGone)
++	f.fake.mu.Unlock()
++	if _, err := f.put(ctx, p); err == nil || f.journal.Leases["lease"].Status != "interrupted" {
++		t.Fatal("a definite identity change did not interrupt the lease")
++	}
++}
++
++func TestProtected_RestoreRestartsUnloadVictimAfterCrash(t *testing.T) {
++	f := newProtected(t)
++	req := f.req("unload")
++	req.Target = "a"
++	req.Action = "unload"
++	tx := f.reserve(t, req)
++	tx.State = "applying"
++	tx.Effect = "stop a"
++	if err := f.save(); err != nil {
++		t.Fatal(err)
++	}
++	f.fake.mu.Lock()
++	delete(f.fake.live, "a") // the stop completed before the actuator crashed
++	f.fake.mu.Unlock()
++	next, err := openActuator(f.dir, "desk", "cfg", "boot", f.models, f.resources, f.planner, f.fake, time.Second)
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.actuator = next
++	f.await(t, "unload", "needs_attention")
++	f.commit(t, "unload", "restore")
++	f.await(t, "unload", "failed_restored")
++	f.fake.mu.Lock()
++	defer f.fake.mu.Unlock()
++	if f.fake.live["a"] == "" {
++		t.Fatal("restore left the unload victim stopped")
++	}
++}
+diff --git a/internal/router/protected_other.go b/internal/router/protected_other.go
+new file mode 100644
+index 0000000..31e6fc6
+--- /dev/null
++++ b/internal/router/protected_other.go
+@@ -0,0 +1,9 @@
++//go:build !linux
++
++package router
++
++import "errors"
++
++func ServeProtected(string) error {
++	return errors.New("protected containment requires Linux systemd user services")
++}
+diff --git a/internal/router/protected_process_linux.go b/internal/router/protected_process_linux.go
+new file mode 100644
+index 0000000..320f8c9
+--- /dev/null
++++ b/internal/router/protected_process_linux.go
+@@ -0,0 +1,439 @@
++package router
++
++import (
++	"bufio"
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"regexp"
++	"slices"
++	"strconv"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++)
++
++type pinnedModel struct {
++	Binary     string            `json:"binary"`
++	BinarySHA  string            `json:"binary_sha256"`
++	Weights    string            `json:"weights"`
++	WeightsSHA string            `json:"weights_sha256"`
++	Libraries  map[string]string `json:"libraries"`
++	Resources  []string          `json:"resources"`
++	Port       int               `json:"port"`
++	Context    int               `json:"context"`
++	Threads    int               `json:"threads"`
++	Embeddings bool              `json:"embeddings,omitempty"`
++}
++type protectedManifest struct {
++	Host           string                 `json:"host"`
++	OwnerBinarySHA string                 `json:"owner_binary_sha256"`
++	Dir            string                 `json:"state_dir"`
++	Listen         string                 `json:"listen"`
++	OwnerSocket    string                 `json:"owner_socket,omitempty"`
++	Timeout        int                    `json:"timeout_seconds"`
++	Pools          map[string]int64       `json:"pools"`
++	Models         map[string]pinnedModel `json:"models"`
++}
++type serviceRuntime struct {
++	manifest protectedManifest
++	instance string
++	pinsMu   sync.Mutex
++	pins     map[string]filePin
++}
++
++var digestOK = regexp.MustCompile(`^[0-9a-f]{64}$`)
++var uuidOK = regexp.MustCompile(`^GPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
++
++func hashJSON(v any) string {
++	data, _ := json.Marshal(v)
++	return fmt.Sprintf("%x", sha256.Sum256(data))
++}
++
++type filePin struct {
++	dev, ino     uint64
++	size         int64
++	mtime, ctime syscall.Timespec
++	digest       string
++}
++
++func pinStat(st os.FileInfo, digest string) filePin {
++	sys := st.Sys().(*syscall.Stat_t)
++	return filePin{sys.Dev, sys.Ino, st.Size(), sys.Mtim, sys.Ctim, digest}
++}
++func (s *serviceRuntime) checkFile(ctx context.Context, path, digest string) error {
++	if !filepath.IsAbs(path) || !digestOK.MatchString(digest) {
++		return fmt.Errorf("invalid pinned file: %w", errGone)
++	}
++	real, err := filepath.EvalSymlinks(path)
++	if os.IsNotExist(err) {
++		return fmt.Errorf("pinned file missing: %s: %w", path, errGone)
++	} else if err != nil {
++		return err
++	}
++	if real != path {
++		return fmt.Errorf("pin resolved path for %s: %w", path, errGone)
++	}
++	f, err := os.Open(path)
++	if os.IsNotExist(err) {
++		return fmt.Errorf("pinned file missing: %s: %w", path, errGone)
++	} else if err != nil {
++		return err
++	}
++	defer f.Close()
++	st, err := f.Stat()
++	if err != nil {
++		return err
++	}
++	if !st.Mode().IsRegular() {
++		return fmt.Errorf("%s is not regular: %w", path, errGone)
++	}
++	pin := pinStat(st, digest)
++	s.pinsMu.Lock()
++	if s.pins == nil {
++		s.pins = map[string]filePin{}
++	}
++	old, known := s.pins[path]
++	s.pinsMu.Unlock()
++	if known {
++		if old != pin {
++			return fmt.Errorf("pinned file changed: %s: %w", path, errGone)
++		}
++		return nil
++	}
++	h := sha256.New()
++	b := make([]byte, 1024*1024)
++	for {
++		if err = ctx.Err(); err != nil {
++			return err
++		}
++		n, e := f.Read(b)
++		h.Write(b[:n])
++		if e == io.EOF {
++			break
++		}
++		if e != nil {
++			return e
++		}
++	}
++	if hex.EncodeToString(h.Sum(nil)) != digest {
++		return fmt.Errorf("changed pinned file %s: %w", path, errGone)
++	}
++	after, err := f.Stat()
++	if err != nil || pinStat(after, digest) != pin {
++		return fmt.Errorf("file changed while hashing: %s: %w", path, errGone)
++	}
++	s.pinsMu.Lock()
++	s.pins[path] = pin
++	s.pinsMu.Unlock()
++	return nil
++}
++func (s *serviceRuntime) validate(ctx context.Context, id string) error {
++	m := s.manifest.Models[id]
++	if filepath.Base(m.Binary) != "llama-server" || !strings.HasSuffix(m.Weights, ".gguf") {
++		return fmt.Errorf("only direct, pinned llama-server GGUF recipes are supported: %w", errGone)
++	}
++	if err := s.checkFile(ctx, m.Binary, m.BinarySHA); err != nil {
++		return err
++	}
++	if err := s.checkFile(ctx, m.Weights, m.WeightsSHA); err != nil {
++		return err
++	}
++	for p, d := range m.Libraries {
++		if err := s.checkFile(ctx, p, d); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++func (s *serviceRuntime) unit(id string) string {
++	return "llmctl-native-" + s.instance + "-" + id + ".service"
++}
++func (s *serviceRuntime) tag(id string) string { return "llmctl protected " + s.instance + " " + id }
++func systemctl(ctx context.Context, args ...string) (string, error) {
++	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
++	defer cancel()
++	call := exec.CommandContext(ctx, "/usr/bin/systemctl", append([]string{"--user"}, args...)...)
++	data, err := call.CombinedOutput()
++	return string(data), err
++}
++func (s *serviceRuntime) facts(ctx context.Context, id string) (map[string]string, error) {
++	data, err := systemctl(ctx, "show", s.unit(id), "--property=LoadState,Description,ActiveState,MainPID,InvocationID,ControlGroup")
++	facts := map[string]string{}
++	for _, line := range strings.Split(data, "\n") {
++		k, v, ok := strings.Cut(line, "=")
++		if ok {
++			facts[k] = v
++		}
++	}
++	if facts["LoadState"] == "not-found" {
++		return nil, nil
++	}
++	if err != nil || facts["Description"] != s.tag(id) || facts["LoadState"] != "loaded" {
++		return nil, fmt.Errorf("unknown containment of %s: %v", id, err)
++	}
++	return facts, nil
++}
++func cgroupEmpty(facts map[string]string) bool {
++	path := facts["ControlGroup"]
++	if path == "" {
++		return facts["MainPID"] == "0" && (facts["ActiveState"] == "inactive" || facts["ActiveState"] == "failed")
++	}
++	raw, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", path, "cgroup.events"))
++	if os.IsNotExist(err) {
++		return facts["MainPID"] == "0"
++	}
++	return err == nil && strings.Contains("\n"+string(raw), "\npopulated 0\n")
++}
++func portOwned(pid string, port int) bool {
++	entries, err := os.ReadDir("/proc/" + pid + "/fd")
++	if err != nil {
++		return false
++	}
++	inodes := map[string]bool{}
++	for _, f := range entries {
++		v, e := os.Readlink("/proc/" + pid + "/fd/" + f.Name())
++		if e == nil && strings.HasPrefix(v, "socket:[") {
++			inodes[strings.TrimSuffix(v[8:], "]")] = true
++		}
++	}
++	f, e := os.Open("/proc/" + pid + "/net/tcp")
++	if e != nil {
++		return false
++	}
++	defer f.Close()
++	scan := bufio.NewScanner(f)
++	expected := fmt.Sprintf("0100007F:%04X", port)
++	for scan.Scan() {
++		cols := strings.Fields(scan.Text())
++		if len(cols) >= 10 && cols[1] == expected && cols[3] == "0A" && inodes[cols[9]] {
++			return true
++		}
++	}
++	return false
++}
++func (s *serviceRuntime) inspect(ctx context.Context, id string) (string, error) {
++	facts, err := s.facts(ctx, id)
++	if err != nil || facts == nil {
++		return "", err
++	}
++	if cgroupEmpty(facts) {
++		return "", nil
++	}
++	m := s.manifest.Models[id]
++	pid := facts["MainPID"]
++	if facts["ActiveState"] != "active" || facts["InvocationID"] == "" || !portOwned(pid, m.Port) {
++		return "", fmt.Errorf("%s has an unready or unidentified runtime: %w", id, errGone)
++	}
++	image, err := os.Readlink("/proc/" + pid + "/exe")
++	if err != nil || image != m.Binary {
++		return "", fmt.Errorf("%s runtime executable changed: %w", id, errGone)
++	}
++	mapped, err := os.ReadFile("/proc/" + pid + "/maps")
++	if err != nil {
++		return "", err
++	}
++	weightMapped := false
++	for _, line := range strings.Split(string(mapped), "\n") {
++		fields := strings.Fields(line)
++		if len(fields) < 6 {
++			continue
++		}
++		path := strings.Join(fields[5:], " ")
++		if path == m.Weights {
++			weightMapped = true
++		}
++		if !strings.HasPrefix(path, "/") || !strings.Contains(filepath.Base(path), ".so") {
++			continue
++		}
++		// The host OS supplies its system libraries. Every private backend library is pinned.
++		if strings.HasPrefix(path, "/usr/lib/") || strings.HasPrefix(path, "/lib/") || strings.HasPrefix(path, "/usr/lib64/") || strings.HasPrefix(path, "/lib64/") {
++			continue
++		}
++		if _, ok := m.Libraries[path]; !ok {
++			return "", fmt.Errorf("unattested runtime library %s: %w", path, errGone)
++		}
++	}
++	if !weightMapped {
++		return "", fmt.Errorf("%s has not mapped its pinned GGUF: %w", id, errGone)
++	}
++	if !slices.Equal(m.Resources, []string{"cpu"}) {
++		out, e := gpuProcesses(ctx)
++		if e != nil {
++			return "", fmt.Errorf("cannot verify GPU placement: %w", e)
++		}
++		var placements []string
++		for _, line := range strings.Split(string(out), "\n") {
++			p, uuid, ok := strings.Cut(line, ",")
++			if ok && strings.TrimSpace(p) == pid {
++				placements = append(placements, strings.TrimSpace(uuid))
++			}
++		}
++		slices.Sort(placements)
++		if !slices.Equal(slices.Compact(placements), m.Resources) {
++			return "", fmt.Errorf("observed GPU assignment for %s differs from pinned UUIDs: %w", id, errGone)
++		}
++	}
++	base := fmt.Sprintf("http://127.0.0.1:%d", m.Port)
++	var models struct {
++		Data []struct {
++			ID string `json:"id"`
++		} `json:"data"`
++	}
++	for _, path := range []string{"/health", "/v1/models"} {
++		req, _ := http.NewRequestWithContext(ctx, "GET", base+path, nil)
++		resp, err := localClient.Do(req)
++		if err != nil {
++			return "", err
++		}
++		if resp.StatusCode != 200 {
++			resp.Body.Close()
++			return "", fmt.Errorf("%s readiness HTTP %d", id, resp.StatusCode)
++		}
++		if path == "/v1/models" {
++			err = json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&models)
++		}
++		resp.Body.Close()
++		if err != nil {
++			return "", err
++		}
++	}
++	if len(models.Data) != 1 || models.Data[0].ID != id {
++		return "", fmt.Errorf("%s serving identity mismatch: %w", id, errGone)
++	}
++	return facts["InvocationID"], nil
++}
++
++var localClient = &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
++
++func (s *serviceRuntime) stop(ctx context.Context, id string) error {
++	facts, err := s.facts(ctx, id)
++	if err != nil || facts == nil {
++		return err
++	}
++	if _, err = systemctl(ctx, "stop", s.unit(id)); err != nil {
++		return fmt.Errorf("stop %s: %w", id, err)
++	}
++	facts, err = s.facts(ctx, id)
++	if err != nil {
++		return err
++	}
++	if facts != nil && !cgroupEmpty(facts) {
++		return fmt.Errorf("%s cgroup remains populated", id)
++	}
++	return nil
++}
++func gpuProcesses(ctx context.Context) ([]byte, error) {
++	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
++	defer cancel()
++	return exec.CommandContext(ctx, "nvidia-smi", "--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader,nounits").Output()
++}
++
++func (s *serviceRuntime) start(ctx context.Context, id string) error {
++	facts, err := s.facts(ctx, id)
++	if err != nil {
++		return err
++	}
++	if facts != nil && !cgroupEmpty(facts) {
++		return errors.New("target already occupies resources")
++	}
++	m := s.manifest.Models[id]
++	if !slices.Equal(m.Resources, []string{"cpu"}) {
++		rows, err := gpuProcesses(ctx)
++		if err != nil {
++			return fmt.Errorf("cannot verify available GPU resources: %w", err)
++		}
++		for _, line := range strings.Split(strings.TrimSpace(string(rows)), "\n") {
++			if line == "" {
++				continue
++			}
++			owner, device, ok := strings.Cut(line, ",")
++			if !ok || !uuidOK.MatchString(strings.TrimSpace(device)) {
++				return errors.New("unexpected GPU process inventory")
++			}
++			if slices.Contains(m.Resources, strings.TrimSpace(device)) {
++				return fmt.Errorf("GPU %s still held by PID %s", device, owner)
++			}
++		}
++	}
++	args := []string{"--user", "--collect", "--quiet", "--service-type=exec", "--unit=" + s.unit(id), "--description=" + s.tag(id), "--property=KillMode=control-group", "--property=Restart=no", "--", "/usr/bin/env", "-i", "HOME=" + os.Getenv("HOME"), "PATH=/usr/bin:/bin"}
++	layers := "999"
++	if slices.Equal(m.Resources, []string{"cpu"}) {
++		layers = "0"
++		args = append(args, "CUDA_VISIBLE_DEVICES=")
++	} else {
++		args = append(args, "CUDA_VISIBLE_DEVICES="+strings.Join(m.Resources, ","))
++	}
++	args = append(args, m.Binary, "--host", "127.0.0.1", "--port", strconv.Itoa(m.Port), "--model", m.Weights, "--alias", id, "--ctx-size", strconv.Itoa(m.Context), "--threads", strconv.Itoa(m.Threads), "--n-gpu-layers", layers)
++	if m.Embeddings {
++		args = append(args, "--embeddings")
++	}
++	if layers == "0" {
++		args = append(args, "--device", "none")
++	}
++	data, err := exec.CommandContext(ctx, "/usr/bin/systemd-run", args...).CombinedOutput()
++	if err != nil {
++		return fmt.Errorf("start %s: %w: %.240s", id, err, data)
++	}
++	for {
++		if inc, e := s.inspect(ctx, id); e == nil && inc != "" {
++			return nil
++		}
++		f, e := s.facts(ctx, id)
++		if e != nil {
++			return e
++		}
++		if f == nil || f["ActiveState"] == "failed" || f["ActiveState"] == "inactive" {
++			return fmt.Errorf("%s exited before readiness", id)
++		}
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-time.After(100 * time.Millisecond):
++		}
++	}
++}
++func validateManifest(m protectedManifest) error {
++	if !nameOK.MatchString(m.Host) || !digestOK.MatchString(m.OwnerBinarySHA) || !filepath.IsAbs(m.Dir) || !filepath.IsAbs(m.OwnerSocket) || m.Timeout < 1 || m.Timeout > 3600 || len(m.Models) == 0 || len(m.Pools) == 0 {
++		return errors.New("invalid protected host, state directory, timeout, or pool")
++	}
++	h, p, err := net.SplitHostPort(m.Listen)
++	if err != nil || h != "127.0.0.1" {
++		return errors.New("protected inference must bind IPv4 loopback")
++	}
++	listenPort, err := strconv.Atoi(p)
++	if err != nil || listenPort <= 0 || listenPort > 65535 {
++		return errors.New("invalid inference port")
++	}
++	ports := map[int]bool{listenPort: true}
++	for pool, capacity := range m.Pools {
++		if (!uuidOK.MatchString(pool) && pool != "cpu") || capacity != 1 {
++			return errors.New("declare one slot per physical GPU UUID or cpu")
++		}
++	}
++	for id, rec := range m.Models {
++		if !nameOK.MatchString(id) || rec.Context < 32 || rec.Context > 1048576 || rec.Threads < 1 || rec.Threads > 256 || rec.Port < 1024 || rec.Port > 65535 || ports[rec.Port] || len(rec.Resources) == 0 || !slices.IsSorted(rec.Resources) || len(slices.Compact(slices.Clone(rec.Resources))) != len(rec.Resources) {
++			return fmt.Errorf("invalid protected recipe %s", id)
++		}
++		if slices.Contains(rec.Resources, "cpu") && len(rec.Resources) != 1 {
++			return errors.New("mixed CPU/GPU recipes are unsupported")
++		}
++		for _, r := range rec.Resources {
++			if m.Pools[r] != 1 {
++				return fmt.Errorf("undeclared pool %s", r)
++			}
++		}
++		ports[rec.Port] = true
++	}
++	return nil
++}
+diff --git a/llama-swap.go b/llama-swap.go
+index 955b2ae..4641535 100644
+--- a/llama-swap.go
++++ b/llama-swap.go
+@@ -5,6 +5,7 @@ import (
+ 	"errors"
+ 	"flag"
+ 	"fmt"
++	"github.com/mostlygeek/llama-swap/internal/router"
+ 	"io"
+ 	"log/slog"
+ 	"net"
+@@ -124,6 +125,7 @@ func runValidate(configPath, configDir string, out io.Writer) int {
+ }
+ 
+ func main() {
++	protectedManifest := flag.String("llmctl-manifest", "", "start the isolated protected actuator with a pinned JSON manifest")
+ 	flagConfig := flag.String("config", "", "path to config file")
+ 	flagConfigDir := flag.String("config-dir", "", "directory of *.yml/*.yaml config files (additive to -config)")
+ 	flagListen := flag.String("listen", "", "listen address (default :8080 or :8443 for TLS)")
+@@ -140,6 +142,17 @@ func main() {
+ 		os.Exit(0)
+ 	}
+ 
++	if *protectedManifest != "" {
++		if flag.NFlag() != 1 || flag.NArg() != 0 {
++			slog.Error("protected mode accepts only its manifest")
++			os.Exit(2)
++		}
++		if err := router.ServeProtected(*protectedManifest); err != nil {
++			slog.Error("protected actuator", "error", err)
++			os.Exit(1)
++		}
++		return
++	}
+ 	if *flagConfig == "" && *flagConfigDir == "" {
+ 		slog.Error("at least one of -config or -config-dir must be provided")
+ 		os.Exit(1)
