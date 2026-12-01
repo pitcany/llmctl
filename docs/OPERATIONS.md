@@ -4,6 +4,13 @@ The Rust cutover is accepted as verified. `llmctl-next` is the CLI, TUI and daem
 old Python and Mac mutation paths are compatibility entry points only. Earlier
 M5/M6 reversal plans describe the migration period, not the current default.
 
+Host-specific deployment records and installation instructions are maintained
+privately. A source merge does not establish that a host installation occurred.
+
+The [lease and recovery contract](LEASE-AND-RECOVERY-CONTRACT.md) specifies the
+next protected scheduling interface. It is an implementation design, not a
+capability of the currently deployed agent or upstream llama-swap v278.
+
 ## Inspect before deployment
 
 Record the installed Rust binary version/digest, host enrollment and data-dir
