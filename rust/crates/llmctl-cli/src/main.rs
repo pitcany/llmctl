@@ -1,7 +1,7 @@
-//! `llmctl-next` — the canonical CLI, TUI and host daemon.
-//! Clients never start engines directly: everything mutating goes through
-//! the daemon's local API over the Unix socket; a missing daemon is a
-//! distinct error, never a silent fallback.
+// `llmctl` — the canonical CLI, TUI and host daemon.
+// Clients never start engines directly: everything mutating goes through
+// the daemon's local API over the Unix socket; a missing daemon is a
+// distinct error, never a silent fallback.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,7 +28,8 @@ mod tui_cmd;
 
 #[derive(Parser)]
 #[command(
-    name = "llmctl-next",
+    name = "llmctl",
+    bin_name = "llmctl",
     version,
     about = "Manage local and enrolled LLM hosts through the Rust control-plane daemon"
 )]
@@ -36,7 +37,8 @@ struct Cli {
     /// Control socket path (default: <data-dir>/control.sock)
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
-    /// Data directory (default: $LLMCTL_NEXT_DATA_DIR or ~/.local/state/llmctl-next)
+    /// Data directory (default: $LLMCTL_DATA_DIR, then $LLMCTL_NEXT_DATA_DIR,
+    /// then ~/.local/state/llmctl/agent; existing legacy state is reused)
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
     /// Route every verb to this enrolled host's agent over the SSH bridge
@@ -401,8 +403,8 @@ enum Command {
         host_id: Option<String>,
     },
     /// Relay stdin/stdout to the local control socket — the remote half of
-    /// the SSH bridge (M3-E.1). The workstation runs `ssh <alias>
-    /// llmctl-next bridge`; the same HTTP/1.1 API flows through the pipe.
+    /// the SSH bridge (M3-E.1). The enrolled agent carries the same
+    /// HTTP/1.1 API through the pipe.
     Bridge,
     /// Enrolled-host management (M3-D): install/upgrade/remove the agent
     /// on a Mac over ssh and record the enrollment on this workstation.
@@ -469,7 +471,7 @@ enum ModelCmd {
     /// Studio must be running; pass --size-gib, `lms` cannot say a size
     /// in advance). The disk is checked first (size + the store's reserve); the
     /// download runs as an operation beside swaps, shows progress, and can
-    /// be cancelled (`llmctl-next cancel <id>`).
+    /// be cancelled (`llmctl cancel <id>`).
     Get {
         source: String,
         #[arg(long)]
@@ -810,14 +812,14 @@ fn connect(cli: &Cli) -> Result<ControlClient, ClientError> {
                 path: name.clone().into(),
                 source: std::io::Error::new(
                     std::io::ErrorKind::NotFound,
-                    format!("no enrolled host {name:?}; `llmctl-next host add` first"),
+                    format!("no enrolled host {name:?}; `llmctl host add` first"),
                 ),
             }
         })?;
         return Ok(ControlClient::connect_bridge(&record.ssh_alias));
     }
     let client = ControlClient::connect(socket_path(cli))?;
-    // Inside a lane-lease holder (a longjob job that drives llmctl-next):
+    // Inside a lane-lease holder (a longjob job that drives llmctl):
     // say so, or the agent would refuse the job's own commands (M4c).
     let client = match llmctl_client::lease::holder_ancestor() {
         Some(pid) => client.under_lease(pid),
@@ -837,7 +839,7 @@ async fn ensure_protocol(client: &ControlClient) -> Result<(), ClientError> {
             message: format!(
                 "agent {} speaks protocol {} (supported: {:?}); this client speaks \
                  {PROTOCOL_VERSION}. Mutations refused — status/logs still work. \
-                 `llmctl-next host upgrade` the agent.",
+                 `llmctl host upgrade` the agent.",
                 health.daemon_version, health.protocol, health.supported_protocols
             ),
             details: None,
@@ -849,7 +851,7 @@ async fn ensure_protocol(client: &ControlClient) -> Result<(), ClientError> {
 #[tokio::main]
 async fn main() -> ExitCode {
     // Rust ignores SIGPIPE, so `println!` panics when the reader goes away
-    // (`llmctl-next ops | head`). A CLI should end quietly like other Unix
+    // (`llmctl ops | head`). A CLI should end quietly like other Unix
     // tools: restore the default action before any output.
     #[cfg(unix)]
     // SAFETY: called once at startup, before any other thread writes output;
@@ -887,7 +889,7 @@ async fn main() -> ExitCode {
             };
             if let CliError::Client(ClientError::Unreachable { path, .. }) = &e {
                 eprintln!(
-                    "no daemon at {} — start one with `llmctl-next daemon`",
+                    "no daemon at {} — start one with `llmctl daemon`",
                     path.display()
                 );
             }
@@ -1144,7 +1146,7 @@ async fn cmd_host(cli: &Cli, cmd: HostCmd) -> Result<u8, CliError> {
         HostCmd::List => {
             let hosts = enroll::load_hosts();
             if hosts.hosts.is_empty() {
-                println!("no enrolled hosts (see `llmctl-next host add`)");
+                println!("no enrolled hosts (see `llmctl host add`)");
                 return Ok(0);
             }
             for h in &hosts.hosts {
@@ -1426,7 +1428,7 @@ async fn cmd_adopt(cli: &Cli, req: AdoptRequest, json: bool) -> Result<u8, CliEr
                 println!("\nnot adoptable: fix the failed check(s) above, then preview again");
             } else if let Some(digest) = &preview.digest {
                 println!(
-                    "\nto transfer ownership:\n  llmctl-next adopt {} --name {} --model {} --port {} --gpus {}{} --confirm {}{}",
+                    "\nto transfer ownership:\n  llmctl adopt {} --name {} --model {} --port {} --gpus {}{} --confirm {}{}",
                     req.unit,
                     req.workload,
                     req.model,
@@ -1563,7 +1565,7 @@ async fn cmd_mutate(
         println!("admitted operation {} ({})", op.id, op.idempotency_key);
     }
     if !wait {
-        println!("progress: llmctl-next op {} --watch", op.id);
+        println!("progress: llmctl op {} --watch", op.id);
         return Ok(0);
     }
     watch_and_report(&client, &op.id, watch_budget(&plan_resp.plan)).await
@@ -1888,7 +1890,7 @@ async fn cmd_upgrade(cli: &Cli, cmd: UpgradeCmd) -> Result<u8, CliError> {
             if wait {
                 watch_and_report(&client, id, DEFAULT_WATCH).await
             } else {
-                println!("promote admitted: llmctl-next op {id} --watch");
+                println!("promote admitted: llmctl op {id} --watch");
                 Ok(0)
             }
         }
@@ -1898,7 +1900,7 @@ async fn cmd_upgrade(cli: &Cli, cmd: UpgradeCmd) -> Result<u8, CliError> {
             if wait {
                 watch_and_report(&client, id, DEFAULT_WATCH).await
             } else {
-                println!("rollback admitted: llmctl-next op {id} --watch");
+                println!("rollback admitted: llmctl op {id} --watch");
                 Ok(0)
             }
         }
@@ -2108,7 +2110,7 @@ async fn cmd_model(cli: &Cli, cmd: ModelCmd) -> Result<u8, CliError> {
             println!("  nothing references it");
             if let Some(token) = &r.confirm {
                 println!(
-                    "to remove it for good:\n  llmctl-next model rm {} --store {} --confirm {token}",
+                    "to remove it for good:\n  llmctl model rm {} --store {} --confirm {token}",
                     r.target, r.store
                 );
             }
@@ -2140,7 +2142,7 @@ async fn cmd_model(cli: &Cli, cmd: ModelCmd) -> Result<u8, CliError> {
     };
     println!("admitted operation {} ({}), filed under {}", op.id, op.idempotency_key, resp.workload);
     if !wait {
-        println!("progress: llmctl-next op {} --watch   cancel: llmctl-next cancel {}", op.id, op.id);
+        println!("progress: llmctl op {} --watch   cancel: llmctl cancel {}", op.id, op.id);
         return Ok(0);
     }
     watch_and_report(&client, &op.id, std::time::Duration::from_secs(12 * 3600 + 300)).await
@@ -2465,7 +2467,7 @@ async fn cmd_lanes(cli: &Cli, cmd: LanesCmd) -> Result<u8, CliError> {
             };
             println!("admitted operation {} ({})", op.id, op.idempotency_key);
             if !wait {
-                println!("progress: llmctl-next op {} --watch", op.id);
+                println!("progress: llmctl op {} --watch", op.id);
                 return Ok(0);
             }
             return watch_and_report(
@@ -2507,7 +2509,7 @@ async fn cmd_lanes(cli: &Cli, cmd: LanesCmd) -> Result<u8, CliError> {
             };
             println!("admitted operation {} ({})", op.id, op.idempotency_key);
             if !wait {
-                println!("progress: llmctl-next op {} --watch", op.id);
+                println!("progress: llmctl op {} --watch", op.id);
                 return Ok(0);
             }
             return watch_and_report(&client, &op.id, std::time::Duration::from_secs(5 * 60)).await;
@@ -2625,7 +2627,7 @@ async fn cmd_lanes(cli: &Cli, cmd: LanesCmd) -> Result<u8, CliError> {
             if r.persisted {
                 println!("records saved (config untouched)");
             } else if let Some(d) = &r.records_digest {
-                println!("to save the records: llmctl-next lanes import {} --confirm {d}", r.workload);
+                println!("to save the records: llmctl lanes import {} --confirm {d}", r.workload);
             }
             return Ok(if r.roundtrip == "equivalent" && r.validation.is_empty() { 0 } else { 1 });
         }
@@ -2778,7 +2780,7 @@ async fn cmd_lanes(cli: &Cli, cmd: LanesCmd) -> Result<u8, CliError> {
     let op = admit.operation;
     println!("admitted operation {} ({})", op.id, op.idempotency_key);
     if !wait {
-        println!("progress: llmctl-next op {} --watch", op.id);
+        println!("progress: llmctl op {} --watch", op.id);
         return Ok(0);
     }
     watch_and_report(&client, &op.id, DEFAULT_WATCH).await
@@ -2815,7 +2817,7 @@ async fn cmd_load(
         println!("admitted operation {} ({})", op.id, op.idempotency_key);
     }
     if !wait {
-        println!("progress: llmctl-next op {} --watch", op.id);
+        println!("progress: llmctl op {} --watch", op.id);
         return Ok(0);
     }
     watch_and_report(&client, &op.id, DEFAULT_WATCH).await
@@ -2844,7 +2846,7 @@ async fn cmd_unload(
         println!("admitted operation {} ({})", op.id, op.idempotency_key);
     }
     if !wait {
-        println!("progress: llmctl-next op {} --watch", op.id);
+        println!("progress: llmctl op {} --watch", op.id);
         return Ok(0);
     }
     watch_and_report(&client, &op.id, DEFAULT_WATCH).await
@@ -2867,10 +2869,10 @@ async fn cmd_engine(cli: &Cli, name: &str, json: bool) -> Result<u8, CliError> {
         None => {}
     }
     if r.supports_unload {
-        println!("  unload:   llmctl-next unload {} <model>", r.workload);
+        println!("  unload:   llmctl unload {} <model>", r.workload);
     }
     if r.supports_load {
-        println!("  load:     llmctl-next load {} <model>", r.workload);
+        println!("  load:     llmctl load {} <model>", r.workload);
     }
     Ok(if r.state == "ready" { 0 } else { 1 })
 }
@@ -2950,7 +2952,7 @@ async fn watch_and_report(
     }
     if matches!(op.status, OpStatus::NeedsAttention | OpStatus::Interrupted) && !op.acknowledged {
         eprintln!(
-            "\nthis operation blocks new mutations until acknowledged: llmctl-next ack {}",
+            "\nthis operation blocks new mutations until acknowledged: llmctl ack {}",
             op.id
         );
     }

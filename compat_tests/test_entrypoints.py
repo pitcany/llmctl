@@ -28,6 +28,7 @@ class CompatibilityEntrypoints(unittest.TestCase):
             "import json, os, sys\n"
             "print(json.dumps({'argv': sys.argv[1:], 'pid': os.getpid(), "
             "'data_dir': os.environ.get('LLMCTL_NEXT_DATA_DIR'), "
+            "'forward_depth': os.environ.get('LLMCTL_COMPAT_FORWARD_DEPTH'), "
             "'stdin': sys.stdin.read()}))\n"
             "print('successor stderr', file=sys.stderr)\n"
             "sys.exit(int(os.environ.get('STANDIN_EXIT', '0')))\n"
@@ -40,6 +41,8 @@ class CompatibilityEntrypoints(unittest.TestCase):
             "HOME": str(self.folder),
         }
         self.env.pop("LLMCTL_COMPAT_FORWARDED_PID", None)
+        self.env.pop("LLMCTL_COMPAT_FORWARD_DEPTH", None)
+        self.env.pop("LLMCTL_BIN", None)
 
     def child(self, arguments, *, module="llmctl", env=None, source=None):
         cmd = [sys.executable, "-S"]
@@ -90,6 +93,28 @@ class CompatibilityEntrypoints(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(json.loads(out)["argv"], ["health"])
 
+    def test_canonical_native_install_is_used_before_the_legacy_path_name(self):
+        native = self.folder / ".local/bin/llmctl"
+        native.parent.mkdir(parents=True)
+        native.symlink_to(self.binary)
+        env = {**self.env, "PATH": str(self.folder)}
+        env.pop("LLMCTL_NEXT_BIN")
+        proc, out, err = self.child(["health"], env=env)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(json.loads(out)["argv"], ["health"])
+
+    def test_explicit_canonical_override_never_falls_back_to_legacy_override(self):
+        env = {**self.env, "LLMCTL_BIN": str(self.folder / "missing-native")}
+        proc, out, err = self.child(["status"], env=env)
+        self.assertEqual(proc.returncode, 3)
+        self.assertEqual(out, "")
+        self.assertIn("LLMCTL_BIN", err)
+
+    def test_empty_canonical_override_is_not_masked_by_legacy_override(self):
+        proc, _, err = self.child(["status"], env={**self.env, "LLMCTL_BIN": " "})
+        self.assertEqual(proc.returncode, 6)
+        self.assertIn("LLMCTL_BIN is empty", err)
+
     def test_missing_binary_never_falls_back_to_old_runtime(self):
         env = {**self.env, "LLMCTL_NEXT_BIN": str(self.folder / "absent")}
         proc, out, err = self.child(["serve", "--port", "8088"], env=env)
@@ -122,9 +147,59 @@ class CompatibilityEntrypoints(unittest.TestCase):
         self.assertIn("recursive", err)
 
     def test_parent_marker_does_not_block_a_new_child_process(self):
-        env = {**self.env, "LLMCTL_COMPAT_FORWARDED_PID": str(os.getpid())}
-        proc, _, _ = self.child(["status"], env=env)
-        self.assertEqual(proc.returncode, 0)
+        env = {
+            **self.env,
+            "LLMCTL_COMPAT_FORWARDED_PID": str(os.getpid()),
+            "LLMCTL_COMPAT_FORWARD_DEPTH": "1",
+        }
+        for _ in range(2):
+            proc, out, err = self.child(["status"], env=env)
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(json.loads(out)["forward_depth"], "2", "siblings do not accumulate depth")
+
+    def test_non_exec_recursive_wrapper_refuses_with_an_independent_test_cap(self):
+        counter = self.folder / "wrapper-invocations"
+        self.binary.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\nfrom pathlib import Path\n"
+            f"counter = Path({str(counter)!r})\n"
+            "count = int(counter.read_text()) + 1 if counter.exists() else 1\n"
+            "counter.write_text(str(count))\n"
+            # The old PID-only guard does not catch this wrapper. This cap is
+            # independent of production guards, so that regression stays safe.
+            "if count >= 12:\n"
+            "    print('test recursion safety cap', file=sys.stderr)\n"
+            "    sys.exit(92)\n"
+            "result = subprocess.run([sys.executable, '-S', '-m', 'llmctl', *sys.argv[1:]], "
+            f"cwd={str(ROOT)!r})\n"
+            "sys.exit(result.returncode)\n"
+        )
+        proc, out, err = self.child(["status"])
+        self.assertEqual(proc.returncode, 6, err)
+        self.assertEqual(out, "")
+        self.assertIn("recursive", err)
+        self.assertNotIn("test recursion safety cap", err)
+        self.assertEqual(counter.read_text(), "8")
+
+    def test_forwarding_depth_rejects_malformed_or_exhausted_values(self):
+        for depth in ("", "-1", "8", "9", "10", "01", " 1", "one", "\uff11"):
+            with self.subTest(depth=depth):
+                proc, out, err = self.child(
+                    ["status"], env={**self.env, "LLMCTL_COMPAT_FORWARD_DEPTH": depth}
+                )
+                self.assertEqual(proc.returncode, 6, err)
+                self.assertEqual(out, "")
+                self.assertIn("recursive", err)
+
+    def test_last_allowed_forward_preserves_the_native_arguments_and_exit(self):
+        proc, out, err = self.child(
+            ["status", "--json"],
+            env={**self.env, "LLMCTL_COMPAT_FORWARD_DEPTH": "7", "STANDIN_EXIT": "37"},
+        )
+        self.assertEqual(proc.returncode, 37, err)
+        answer = json.loads(out)
+        self.assertEqual(answer["argv"], ["status", "--json"])
+        self.assertEqual(answer["forward_depth"], "8")
 
     def test_old_tui_launch_execs_rust_tui(self):
         source = "from llmctl.tui.app import MissionControlApp; MissionControlApp().run()"

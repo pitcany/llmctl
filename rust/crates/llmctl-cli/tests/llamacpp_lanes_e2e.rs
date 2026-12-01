@@ -247,7 +247,7 @@ fn a_release_archive_is_staged_and_a_llama_cpp_lane_runs_from_it() {
     let (ok, text) = cli(&d.socket, &["llamacpp", "install", "llama-swap", "b12530", "--checksum", &sum2]);
     assert!(ok, "{text}");
     assert!(text.contains(&format!("the lanes run now: {exe}")), "{text}");
-    assert!(text.contains(&format!("back, after switching: llmctl-next lanes macro llama-swap llamacpp {exe}")), "{text}");
+    assert!(text.contains(&format!("back, after switching: llmctl lanes macro llama-swap llamacpp {exe}")), "{text}");
     assert!(Path::new(&exe).exists(), "the running version is kept");
 
     // Remove the lane again.

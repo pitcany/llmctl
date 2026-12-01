@@ -1,4 +1,4 @@
- llmctl-next  h Serving  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
+ llmctl  h Serving  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
 ┌ Operations (0) · mbp2 STALE, skipped ────────────────────────────────────────────────────────────────────────────────────────────┐
 │no operations                                                                                                                     │
 │                                                                                                                                  │

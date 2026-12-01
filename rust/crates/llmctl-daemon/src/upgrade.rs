@@ -108,6 +108,107 @@ fn installs_root(state: &AppState, recipe: &InstallRecipe) -> PathBuf {
     recipe.install_root(&envs_root(state))
 }
 
+/// A recipe may name `python3` instead of an absolute interpreter. Protect
+/// every file PATH could select, including a shadowed candidate; deciding an
+/// install is unused must not depend on which interpreter currently wins.
+fn command_uses_install(
+    command: &Path,
+    install: &Path,
+    search_path: &std::ffi::OsStr,
+) -> Result<bool, UpgradeError> {
+    let mut found = false;
+    for directory in std::env::split_paths(search_path) {
+        let candidate = std::path::absolute(directory.join(command))?;
+        match std::fs::metadata(&candidate) {
+            Ok(metadata) if metadata.is_file() => {
+                found = true;
+                if path_uses_install(&candidate, install)? {
+                    return Ok(true);
+                }
+            }
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+            Err(error) => return Err(refuse(format!(
+                "cannot resolve protected install path {}: {error}", candidate.display()
+            ))),
+        }
+    }
+    if !found {
+        return Err(refuse(format!(
+            "cannot resolve protected install path {} on PATH", command.display()
+        )));
+    }
+    Ok(false)
+}
+
+/// Whether deleting `install` would remove a protected path, including a
+/// historical path reached through a compatibility symlink after a state-dir
+/// move. Resolve ancestors too: a venv's `bin/python` can be a symlink to a
+/// system interpreter, but the venv that contains that link must still survive.
+/// An unresolved protected reference is not evidence that an install is unused.
+fn path_uses_install(path: &Path, install: &Path) -> Result<bool, UpgradeError> {
+    // Older stage records use an empty string when no executable was produced.
+    if path.as_os_str().is_empty() {
+        return Ok(false);
+    }
+    if path.parent() == Some(Path::new("")) {
+        let search_path = std::env::var_os("PATH").ok_or_else(|| {
+            refuse(format!("cannot resolve protected install path {} without PATH", path.display()))
+        })?;
+        return command_uses_install(path, install, &search_path);
+    }
+    // Relative paths with a directory component follow the daemon's cwd,
+    // just as the version probe's Command does. Ancestors must be absolute.
+    let path = std::path::absolute(path)?;
+    if path.starts_with(install) {
+        return Ok(true);
+    }
+    let resolve_error = |error: std::io::Error| {
+        refuse(format!(
+            "cannot resolve install directory {}: {error}",
+            install.display()
+        ))
+    };
+    let resolved_install = match std::fs::canonicalize(install) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            // A new version, or a GC marker left after its install vanished,
+            // has no directory yet. Its existing parent must still resolve.
+            // A dangling symlink is not a missing directory we may recreate.
+            if error.kind() != std::io::ErrorKind::NotFound
+                || !matches!(std::fs::symlink_metadata(install), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err(resolve_error(error));
+            }
+            let Some((parent, name)) = install.parent().zip(install.file_name()) else {
+                return Err(resolve_error(error));
+            };
+            std::fs::canonicalize(parent)
+                .map_err(resolve_error)?
+                .join(name)
+        }
+    };
+    let mut unresolved = None;
+    for ancestor in path.ancestors() {
+        match std::fs::canonicalize(ancestor) {
+            Ok(resolved) if resolved.starts_with(&resolved_install) => return Ok(true),
+            Ok(_) => {}
+            Err(error) => {
+                unresolved.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = unresolved {
+        return Err(refuse(format!(
+            "cannot resolve protected install path {}: {error}; restore missing paths or aliases before restaging or gc",
+            path.display()
+        )));
+    }
+    Ok(false)
+}
+
 /// The package spec a recipe installs for `version` (vLLM ships as one
 /// wheel; fakeengine likewise).
 fn install_spec(recipe_name: &str, version: &str) -> String {
@@ -218,7 +319,9 @@ async fn refuse_restage_of_live_or_rollback_dir(
         crate::version::primary_executable_for(recipe, &inv_def_for(state, wl).await);
     if live
         .as_deref()
-        .is_some_and(|p| Path::new(p).starts_with(dir))
+        .map(|p| path_uses_install(Path::new(p), dir))
+        .transpose()?
+        .unwrap_or(false)
     {
         return Err(refuse(format!(
             "{name} is running from {}; restaging would delete the live install (roll back or promote another version first)",
@@ -240,7 +343,9 @@ async fn refuse_restage_of_live_or_rollback_dir(
         });
     if rollback_target
         .as_deref()
-        .is_some_and(|p| Path::new(p).starts_with(dir))
+        .map(|p| path_uses_install(Path::new(p), dir))
+        .transpose()?
+        .unwrap_or(false)
     {
         return Err(refuse(format!(
             "{} is the rollback target of {name}'s last promote; restaging would delete it",
@@ -269,7 +374,7 @@ pub async fn stage(
         }
         InstallRecipe::VendorApp(_) => Err(refuse(format!(
             "{name} is a vendor app: llmctl never installs or upgrades it. \
-             `llmctl-next install plan {name}` prints the observed/pinned \
+             `llmctl install plan {name}` prints the observed/pinned \
              version and the owner-run backup/reinstall path"
         ))),
         InstallRecipe::External(_) => Err(refuse(format!(
@@ -449,11 +554,13 @@ pub async fn stage_release_archive(
             refuse_restage_of_live_or_rollback_dir(state, name, wl, recipe, &dir).await?
         }
         RestageGuard::LivePaths(paths) => {
-            if let Some(p) = paths.iter().find(|p| Path::new(p).starts_with(&dir)) {
-                return Err(refuse(format!(
-                    "{p} runs from {}; restaging would delete the live install",
-                    dir.display()
-                )));
+            for p in paths {
+                if path_uses_install(Path::new(p), &dir)? {
+                    return Err(refuse(format!(
+                        "{p} runs from {}; restaging would delete the live install",
+                        dir.display()
+                    )));
+                }
             }
         }
     }
@@ -1383,7 +1490,14 @@ pub async fn gc(state: &AppState, name: &str) -> Result<serde_json::Value, Upgra
             }),
         );
     }
-    let used = |env: &Path| in_use.iter().any(|p| Path::new(p).starts_with(env));
+    let used = |env: &Path| -> Result<bool, UpgradeError> {
+        for p in &in_use {
+            if path_uses_install(Path::new(p), env)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
 
     let root = installs_root(state, &recipe);
     let mut removed = Vec::new();
@@ -1403,7 +1517,7 @@ pub async fn gc(state: &AppState, name: &str) -> Result<serde_json::Value, Upgra
         };
         let env = root.join(&id);
         let path = entry.path();
-        if used(&env) {
+        if used(&env)? {
             if path == env {
                 kept.insert(path.display().to_string());
             }
@@ -1443,6 +1557,205 @@ pub async fn gc(state: &AppState, name: &str) -> Result<serde_json::Value, Upgra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    struct MigratedInstalls {
+        state: std::sync::Arc<AppState>,
+        legacy: PathBuf,
+        live: PathBuf,
+        rollback: PathBuf,
+        orphan: PathBuf,
+        _temp: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl MigratedInstalls {
+        async fn new() -> Self {
+            use std::os::unix::fs::symlink;
+
+            let temp = tempfile::tempdir().unwrap();
+            let legacy = temp.path().join("llmctl-next-m4a");
+            let canonical = temp.path().join("llmctl/agent");
+            let interpreter = temp.path().join("system-python");
+            std::fs::write(&interpreter, b"never executed").unwrap();
+            for version in ["1.0", "2.0", "9.9"] {
+                let env = legacy.join("envs").join(env_id("coder", version));
+                std::fs::create_dir_all(env.join("bin")).unwrap();
+                // A real venv's interpreter can point outside the env. Its
+                // directory must still survive even when the leaf resolves out.
+                symlink(&interpreter, env.join("bin/python")).unwrap();
+                std::fs::write(env.join("staged.json"), b"preserve me").unwrap();
+            }
+            for suffix in ["log", "staging"] {
+                std::fs::write(
+                    legacy
+                        .join("envs")
+                        .join(format!("{}.{}", env_id("coder", "9.9"), suffix)),
+                    b"orphan marker",
+                )
+                .unwrap();
+            }
+            std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+            std::fs::rename(&legacy, &canonical).unwrap();
+            symlink("llmctl/agent", &legacy).unwrap();
+            symlink("llmctl/agent", temp.path().join("llmctl-next")).unwrap();
+
+            let state = AppState::open(crate::app::DevPaths::new(&canonical, None), None)
+                .await
+                .unwrap();
+            let old_live = legacy.join("envs").join(env_id("coder", "2.0"));
+            let old_rollback = legacy.join("envs").join(env_id("coder", "1.0"));
+            let mut inventory = (*state.ops.inventory().await).clone();
+            let workload = inventory
+                .workloads
+                .iter_mut()
+                .find(|w| w.name.as_str() == "coder")
+                .unwrap();
+            let definition = LaunchDefinition::default();
+            workload.ownership = Ownership::Managed {
+                digest: definition.digest(),
+                definition: Box::new(definition),
+                adopted_at: Utc::now(),
+                provenance: Vec::new(),
+                service_file: None,
+                version: None,
+                definition_schema: 2,
+                pending_apply: None,
+            };
+            workload.recipe = Some(
+                serde_json::from_value(json!({
+                    "kind": "python_env", "name": "fakeengine", "apply": "exec",
+                    "interpreter": old_live.join("bin/python"),
+                }))
+                .unwrap(),
+            );
+            state.ops.update_inventory(std::sync::Arc::new(inventory)).await;
+            record_row(
+                &state,
+                "coder",
+                "2.0",
+                &old_live,
+                &old_live.join("bin/python"),
+                StageStatus::Promoted,
+                Some(json!({"old_executable": old_rollback.join("bin/python")})),
+            )
+            .await
+            .unwrap();
+            Self {
+                state,
+                legacy,
+                live: canonical.join("envs").join(env_id("coder", "2.0")),
+                rollback: canonical.join("envs").join(env_id("coder", "1.0")),
+                orphan: canonical.join("envs").join(env_id("coder", "9.9")),
+                _temp: temp,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn migrated_state_refuses_restage_of_live_and_rollback_installs() {
+        let fixture = MigratedInstalls::new().await;
+        let (workload, _, recipe) = managed_parts(&fixture.state, "coder").await.unwrap();
+        for (dir, reason) in [
+            (&fixture.live, "live install"),
+            (&fixture.rollback, "rollback target"),
+        ] {
+            let error = refuse_restage_of_live_or_rollback_dir(
+                &fixture.state,
+                "coder",
+                &workload,
+                &recipe,
+                dir,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+            assert_eq!(std::fs::read(dir.join("staged.json")).unwrap(), b"preserve me");
+        }
+        // A new version that has no directory yet remains stageable.
+        let next = fixture.live.parent().unwrap().join(env_id("coder", "3.0"));
+        refuse_restage_of_live_or_rollback_dir(
+            &fixture.state,
+            "coder",
+            &workload,
+            &recipe,
+            &next,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn migrated_state_gc_keeps_live_and_rollback_but_removes_garbage() {
+        let fixture = MigratedInstalls::new().await;
+        let foreign = fixture.live.parent().unwrap().join(env_id("coder2", "9.9"));
+        std::fs::create_dir_all(&foreign).unwrap();
+        let before = fixture.state.ops.db().list_upgrades("coder").await.unwrap();
+        let result = gc(&fixture.state, "coder").await.unwrap();
+        assert_eq!(result["removed"].as_array().unwrap().len(), 3, "{result}");
+        assert_eq!(result["kept"].as_array().unwrap().len(), 2, "{result}");
+        for dir in [&fixture.live, &fixture.rollback] {
+            assert_eq!(std::fs::read(dir.join("staged.json")).unwrap(), b"preserve me");
+        }
+        assert!(!fixture.orphan.exists());
+        assert!(foreign.is_dir());
+        let after = fixture.state.ops.db().list_upgrades("coder").await.unwrap();
+        assert_eq!(
+            serde_json::to_value(before).unwrap(),
+            serde_json::to_value(after).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gc_collects_orphan_markers_without_an_install_directory() {
+        let fixture = MigratedInstalls::new().await;
+        std::fs::remove_dir_all(&fixture.orphan).unwrap();
+        let result = gc(&fixture.state, "coder").await.unwrap();
+        assert_eq!(result["removed"].as_array().unwrap().len(), 2, "{result}");
+        assert!(fixture.live.join("bin/python").exists());
+        assert!(fixture.rollback.join("bin/python").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bare_interpreter_protects_path_candidates_without_blocking_new_versions() {
+        let fixture = MigratedInstalls::new().await;
+        let old_bin = fixture.legacy.join("envs").join(env_id("coder", "2.0")).join("bin");
+        let search_path = std::env::join_paths([old_bin]).unwrap();
+        assert!(command_uses_install(Path::new("python"), &fixture.live, &search_path).unwrap());
+        assert!(!command_uses_install(Path::new("python"), &fixture.orphan, &search_path).unwrap());
+        let next = fixture.live.parent().unwrap().join(env_id("coder", "3.0"));
+        assert!(!command_uses_install(Path::new("python"), &next, &search_path).unwrap());
+        assert!(command_uses_install(Path::new("missing-python"), &next, &search_path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_or_dangling_legacy_alias_refuses_gc_before_deletion() {
+        for dangling in [false, true] {
+            let fixture = MigratedInstalls::new().await;
+            std::fs::remove_file(&fixture.legacy).unwrap();
+            if dangling {
+                std::os::unix::fs::symlink("missing-agent", &fixture.legacy).unwrap();
+            }
+            let error = gc(&fixture.state, "coder").await.unwrap_err();
+            assert!(
+                error.to_string().contains("cannot resolve protected install path"),
+                "{error}"
+            );
+            for dir in [&fixture.live, &fixture.rollback, &fixture.orphan] {
+                assert_eq!(std::fs::read(dir.join("staged.json")).unwrap(), b"preserve me");
+            }
+            for suffix in ["log", "staging"] {
+                let marker = fixture.orphan.parent().unwrap()
+                    .join(format!("{}.{}", env_id("coder", "9.9"), suffix));
+                assert_eq!(std::fs::read(marker).unwrap(), b"orphan marker");
+            }
+        }
+    }
 
     #[test]
     fn owned_env_id_claims_only_this_workloads_entries() {

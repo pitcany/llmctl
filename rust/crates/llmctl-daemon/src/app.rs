@@ -19,9 +19,13 @@ use crate::engine::{Engine, FakeEngine, RoutedEngine};
 use crate::ops::OpManager;
 use crate::supervisor::Supervisor;
 
-/// The agent's data dir under the state home: the layout of the Macs and of
-/// M7 (M6 decision 3). On the workstation it is a symlink to the live dir.
-pub const DEFAULT_DATA_DIR_SUFFIX: &str = "llmctl-next";
+/// The permanent agent namespace. Legacy llmctl unit files remain siblings
+/// under `llmctl/units`; the Rust journal and inventory live under `agent`.
+pub const DEFAULT_DATA_DIR_SUFFIX: &str = "llmctl/agent";
+/// The previous public state path, retained until each host is migrated.
+pub const COMPAT_DATA_DIR_SUFFIX: &str = "llmctl-next";
+/// The original workstation pilot path, retained for existing installations.
+pub const PILOT_DATA_DIR_SUFFIX: &str = "llmctl-next-m4a";
 /// The default before M6. The workstation's host enrollments are still there
 /// until the M6 deploy moves them (`hosts.json`, `hosts/`).
 pub const LEGACY_DATA_DIR_SUFFIX: &str = "llmctl-next-dev";
@@ -55,10 +59,33 @@ impl DevPaths {
 }
 
 pub fn default_data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("LLMCTL_NEXT_DATA_DIR") {
+    if let Ok(dir) = std::env::var("LLMCTL_DATA_DIR")
+        .or_else(|_| std::env::var("LLMCTL_NEXT_DATA_DIR"))
+    {
         return PathBuf::from(dir);
     }
-    dirs_state_home().join(DEFAULT_DATA_DIR_SUFFIX)
+    default_data_dir_under(&dirs_state_home())
+}
+
+/// Upgrading the executable must not select a fresh empty state tree before
+/// the operator has moved the existing agent. Never fall through an existing
+/// but unreadable path or dangling link to a different agent.
+fn default_data_dir_under(state_home: &std::path::Path) -> PathBuf {
+    let canonical = state_home.join(DEFAULT_DATA_DIR_SUFFIX);
+    let absent = |path: &std::path::Path| {
+        matches!(std::fs::symlink_metadata(path), Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound)
+    };
+    if !absent(&canonical) {
+        return canonical;
+    }
+    for suffix in [COMPAT_DATA_DIR_SUFFIX, PILOT_DATA_DIR_SUFFIX] {
+        let existing = state_home.join(suffix);
+        if !absent(&existing) {
+            return existing;
+        }
+    }
+    canonical
 }
 
 /// The pre-M6 default data dir (see [`LEGACY_DATA_DIR_SUFFIX`]).
@@ -446,7 +473,7 @@ pub(crate) async fn serve_bound(
     state: Arc<AppState>,
     mut socket: crate::control_socket::ControlSocket,
 ) -> Result<(), String> {
-    tracing::info!(socket = %state.paths.socket.display(), "llmctl-next daemon serving");
+    tracing::info!(socket = %state.paths.socket.display(), "llmctl daemon serving");
     let app = api::router(state.clone());
     crate::recover::spawn(state);
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
@@ -511,6 +538,59 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod data_path_tests {
+    use super::{default_data_dir_under, COMPAT_DATA_DIR_SUFFIX, DEFAULT_DATA_DIR_SUFFIX,
+        PILOT_DATA_DIR_SUFFIX};
+
+    #[test]
+    fn a_fresh_install_selects_the_permanent_namespace_without_creating_it() {
+        let state = tempfile::tempdir().unwrap();
+        let selected = default_data_dir_under(state.path());
+        assert_eq!(selected, state.path().join(DEFAULT_DATA_DIR_SUFFIX));
+        assert!(!selected.exists());
+    }
+
+    #[test]
+    fn upgrading_follows_existing_state_until_the_agent_directory_moves() {
+        let state = tempfile::tempdir().unwrap();
+        // Older llmctl unit files do not imply the new agent has been migrated.
+        std::fs::create_dir_all(state.path().join("llmctl/units")).unwrap();
+        let pilot = state.path().join(PILOT_DATA_DIR_SUFFIX);
+        std::fs::create_dir(&pilot).unwrap();
+        assert_eq!(default_data_dir_under(state.path()), pilot);
+        let previous = state.path().join(COMPAT_DATA_DIR_SUFFIX);
+        std::fs::create_dir(&previous).unwrap();
+        assert_eq!(default_data_dir_under(state.path()), previous);
+        let canonical = state.path().join(DEFAULT_DATA_DIR_SUFFIX);
+        std::fs::rename(&pilot, &canonical).unwrap();
+        assert_eq!(default_data_dir_under(state.path()), canonical);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_canonical_link_does_not_fall_back_to_another_agent() {
+        let state = tempfile::tempdir().unwrap();
+        let previous = state.path().join(COMPAT_DATA_DIR_SUFFIX);
+        std::fs::create_dir(&previous).unwrap();
+        let canonical = state.path().join(DEFAULT_DATA_DIR_SUFFIX);
+        std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(state.path().join("missing"), &canonical).unwrap();
+        assert_eq!(default_data_dir_under(state.path()), canonical);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_previous_link_does_not_fall_back_to_the_pilot_agent() {
+        let state = tempfile::tempdir().unwrap();
+        let pilot = state.path().join(PILOT_DATA_DIR_SUFFIX);
+        std::fs::create_dir(&pilot).unwrap();
+        let previous = state.path().join(COMPAT_DATA_DIR_SUFFIX);
+        std::os::unix::fs::symlink(state.path().join("missing"), &previous).unwrap();
+        assert_eq!(default_data_dir_under(state.path()), previous);
     }
 }
 

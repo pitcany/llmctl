@@ -1,16 +1,17 @@
-# llmctl-next
+# llmctl
 
 **The Rust CLI, TUI and host daemon are the control plane.** The verified Rust
 cutover supersedes the former Python llmctl application. There is one management
-product: `llmctl-next`. The old `llmctl` executable is a small compatibility shim
-that executes the Rust binary with the same arguments.
+product: `llmctl`. The Rust build also supplies `llmctl-next` as a native
+compatibility executable compiled from the same implementation. Retained Python
+entry points forward their arguments to that Rust implementation.
 
 The request gateway, host agent and inference engines have distinct jobs:
 
 | Component | Responsibility |
 | --- | --- |
-| `llmctl-next` CLI and TUI | Inspect hosts, preview operations, manage models/presets, and submit operator actions. |
-| `llmctl-next` host daemon | Own admitted lifecycle changes, operation history, configuration/version checks and recovery. |
+| `llmctl` CLI and TUI | Inspect hosts, preview operations, manage models/presets, and submit operator actions. |
+| `llmctl` host daemon | Own admitted lifecycle changes, operation history, configuration/version checks and recovery. |
 | `llm-router` | Admit and route desktop inference requests; delegate lifecycle effects to the existing host agent. |
 | llama-swap on the Macs | Load/unload inner model lanes in response to requests and configured idle policies. The agent manages its service/configuration and explicit operator actions. |
 | Inference runtimes | Execute inference: vLLM, llama.cpp, Ollama, MLX and the configured specialized engines. |
@@ -23,15 +24,15 @@ or rollback can be bypassed.
 ## Everyday commands
 
 ```bash
-llmctl-next status --all
-llmctl-next health --all
-llmctl-next tui
-llmctl-next model list
-llmctl-next run qwen27b --preset --workload vllm-engine --dry-run
-llmctl-next run qwen27b --preset --workload vllm-engine --wait
-llmctl-next logs vllm-engine -n 100
-llmctl-next ops
-llmctl-next audit --all --unexplained
+llmctl status --all
+llmctl health --all
+llmctl tui
+llmctl model list
+llmctl run qwen27b --preset --workload vllm-engine --dry-run
+llmctl run qwen27b --preset --workload vllm-engine --wait
+llmctl logs vllm-engine -n 100
+llmctl ops
+llmctl audit --all --unexplained
 ```
 
 Use names reported by your enrolled agents. A `run` without `--wait` submits an
@@ -43,8 +44,8 @@ protection and is not a replacement for a confirmation flag.
 From this checkout, with a Rust toolchain that supports the locked workspace:
 
 ```bash
-cargo build --manifest-path rust/Cargo.toml --locked --release -p llmctl-cli
-rust/target/release/llmctl-next --version
+cargo build --manifest-path rust/Cargo.toml --locked --release -p llmctl-cli --bin llmctl
+rust/target/release/llmctl --version
 ```
 
 Use the existing host-agent installation and data directory for deployment. A
@@ -53,21 +54,37 @@ engine, or change a model. Do not start a second daemon against the live data
 directory to try a new binary. For isolated development use a temporary directory:
 
 ```bash
-LLMCTL_NEXT_DATA_DIR=/tmp/llmctl-next-dev rust/target/release/llmctl-next daemon
+LLMCTL_DATA_DIR=/tmp/llmctl-dev rust/target/release/llmctl daemon
 ```
 
 The Rust workspace needs no system Python for its CLI/TUI/daemon. Individual
 inference engines can still have their own Python environments.
 
+The canonical agent state is `~/.local/state/llmctl/agent` (under
+`$XDG_STATE_HOME/llmctl/agent` when set). `--data-dir` takes precedence, followed by
+`LLMCTL_DATA_DIR`, then the supported `LLMCTL_NEXT_DATA_DIR` compatibility variable.
+Until the canonical path exists, default selection reuses an existing
+`llmctl-next` or `llmctl-next-m4a` state directory. Selection does not copy or
+initialize state. A planned migration moves the complete active state and retains
+the old directory aliases; see [operations](docs/OPERATIONS.md#agent-state-and-name-migration).
+Build with `--bins` to produce both native executable names.
+
 ## Compatibility and retained Python helpers
 
-`pitcany-llmctl` 0.4 supplies the `llmctl` compatibility executable; it does **not**
-install Rust or provide a second controller. Its default installation has no
-third-party runtime dependencies. It resolves `llmctl-next` on `PATH`, or one
-executable path in `LLMCTL_NEXT_BIN`. The Rust CLI owns argument parsing, stdin,
+`pitcany-llmctl` 0.4 retains a Python `llmctl` compatibility entry point; it does
+**not** install Rust or provide a second controller. Its default installation has
+no third-party runtime dependencies. `LLMCTL_BIN` selects one native executable
+path; `LLMCTL_NEXT_BIN` remains a fallback override. Without either override, the
+shim uses `~/.local/bin/llmctl` when present, otherwise the native `llmctl-next`
+compatibility executable on `PATH`. Set `LLMCTL_BIN` for another installation
+location. The Rust CLI owns argument parsing, stdin,
 stdout, stderr, signals and exit status. `python -m llmctl`, the older
 `python -m llmctl.main`, and installed `llmctl.cli:app` entry points forward in the
 same way. Old Python-only verbs are rejected instead of being emulated.
+
+Existing service labels, bridge executable paths and `llmctl-next` state aliases
+remain compatibility addresses until their individual host migration. They do
+not identify a separate management product or justify starting another daemon.
 
 The Python HTTP API, inference gateway, web dashboard, Typer commands and Textual
 screens have been removed. Old HTTP service entry points fail explicitly without

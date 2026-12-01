@@ -1,4 +1,4 @@
-//! `llmctl-next tui` (M5e): builds the host list — the local agent over
+//! `llmctl tui` (M5e): builds the host list — the local agent over
 //! its socket, every enrolled host over the SSH bridge — and hands it to
 //! the `llmctl-tui` crate. Kept out of main.rs so the TUI touches the CLI
 //! in three lines.

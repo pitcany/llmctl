@@ -1,4 +1,4 @@
-//! `llmctl-next llamacpp …` (M5d): router models on a llama.cpp router
+//! `llmctl llamacpp …` (M5d): router models on a llama.cpp router
 //! workload — import, list, load/unload by verb, preset edits, facts, logs.
 
 use clap::Subcommand;
@@ -297,7 +297,7 @@ async fn edit(
     let op = admitted.operation;
     println!("admitted operation {} ({})", op.id, op.idempotency_key);
     if !wait {
-        println!("progress: llmctl-next op {} --watch", op.id);
+        println!("progress: llmctl op {} --watch", op.id);
         return Ok(0);
     }
     watch_and_report(&client, &op.id, std::time::Duration::from_secs(5 * 60)).await
@@ -623,7 +623,7 @@ async fn lane_write(
     let op = admitted.operation;
     println!("admitted operation {} ({})", op.id, op.idempotency_key);
     if !wait {
-        println!("progress: llmctl-next op {} --watch", op.id);
+        println!("progress: llmctl op {} --watch", op.id);
         return Ok(0);
     }
     watch_and_report(&client, &op.id, std::time::Duration::from_secs(5 * 60)).await
@@ -678,7 +678,7 @@ async fn load(
     };
     println!("admitted operation {} ({})", op.id, op.idempotency_key);
     if !wait {
-        println!("progress: llmctl-next op {} --watch", op.id);
+        println!("progress: llmctl op {} --watch", op.id);
         return Ok(0);
     }
     watch_and_report(&client, &op.id, std::time::Duration::from_secs(25 * 60)).await

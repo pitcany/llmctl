@@ -79,18 +79,18 @@ pub fn load_hosts() -> Hosts {
     load_hosts_at(&hosts_path(), legacy.as_deref())
 }
 
-/// The workstation's live data dir. The M6d deploy moves `hosts.json` into
-/// it; until then its `--data-dir` calls must still find the Macs.
-const LIVE_WORKSTATION_DIR: &str = "llmctl-next-m4a";
-
 /// The pre-M6 store (`<legacy_dir>/hosts.json`) that `store_dir` may fall back
-/// to, or None. Only two data dirs may: the default one and the workstation's
-/// live one, both under the same state home as `legacy_dir`. Any other dir
-/// (`--data-dir`, `--socket` or `LLMCTL_NEXT_DATA_DIR` to a temp or test
+/// to, or None. Only the permanent default and the two established legacy
+/// paths may, all under the same state home as `legacy_dir`. Any other dir
+/// (`--data-dir`, `--socket` or an environment override to a temp or test
 /// agent) gets none: such an agent must never bridge to the real Macs.
 fn legacy_store_for(store_dir: &std::path::Path, legacy_dir: &std::path::Path) -> Option<PathBuf> {
     let state_home = legacy_dir.parent()?;
-    [llmctl_daemon::app::DEFAULT_DATA_DIR_SUFFIX, LIVE_WORKSTATION_DIR]
+    [
+        llmctl_daemon::app::DEFAULT_DATA_DIR_SUFFIX,
+        llmctl_daemon::app::COMPAT_DATA_DIR_SUFFIX,
+        llmctl_daemon::app::PILOT_DATA_DIR_SUFFIX,
+    ]
         .iter()
         .any(|name| store_dir == state_home.join(name))
         .then(|| legacy_dir.join("hosts.json"))
@@ -820,8 +820,12 @@ exit 0
         assert_eq!(load(temp.path()), Hosts::default(), "a temp agent read the real Macs");
         assert_eq!(load(&state.join("llmctl-next-spike")), Hosts::default());
 
-        // The default dir, and the workstation's live dir until M6d moves the file.
-        for name in [llmctl_daemon::app::DEFAULT_DATA_DIR_SUFFIX, "llmctl-next-m4a"] {
+        // The permanent default and both established compatibility paths.
+        for name in [
+            llmctl_daemon::app::DEFAULT_DATA_DIR_SUFFIX,
+            llmctl_daemon::app::COMPAT_DATA_DIR_SUFFIX,
+            llmctl_daemon::app::PILOT_DATA_DIR_SUFFIX,
+        ] {
             let hosts = load(&state.join(name));
             assert_eq!(hosts.hosts.len(), 1, "{name} must still find the Macs");
             assert_eq!(hosts.hosts[0].name, "m5");

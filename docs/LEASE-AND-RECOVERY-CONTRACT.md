@@ -9,7 +9,7 @@ desktop experiments or claiming those guarantees for autonomous Mac swaps.
 
 ## Decision
 
-Keep `llmctl-next` as the host policy and operation owner. Add durable leases to
+Keep `llmctl` as the host policy and operation owner. Add durable leases to
 its existing journal and admission boundary. Add a small, versioned transaction
 interface inside llama-swap, where the real eviction decision and process effects
 occur. The upstream scheduler remains the only implementation of its eviction
