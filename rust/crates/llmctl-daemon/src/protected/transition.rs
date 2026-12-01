@@ -319,10 +319,28 @@ pub(super) struct Cold {
     target: String,
     config_digest: String,
 }
+/// A cold load that failed and restored its victims is not retried by later requests
+/// for this long, so a retry loop cannot repeat the destructive eviction.
+const COLD_FAILURE_COOLDOWN: Duration = Duration::from_secs(300);
+static COLD_FAILED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn cold_cooling(target: &str) -> bool {
+    let mut m = COLD_FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    m.retain(|_, until| *until > tokio::time::Instant::now());
+    m.contains_key(target)
+}
+
 pub(super) async fn cold_load(
     State(s): State<Arc<AppState>>,
     Json(q): Json<Cold>,
 ) -> std::result::Result<Json<Value>, ApiError> {
+    if cold_cooling(&q.target) {
+        return Err(
+            refuse("a recent cold load of this target failed; retry after the cooldown").into(),
+        );
+    }
     let id = format!("cold-{}", Uuid::new_v4());
     let started = tokio::time::Instant::now();
     loop {
@@ -334,8 +352,21 @@ pub(super) async fn cold_load(
             }
             advance(&s, &c, &id, &q.target, None, None, false).await?
         };
-        if succeeded(&v)? {
-            return Ok(Json(json!({"id":id,"state":"succeeded"})));
+        match succeeded(&v) {
+            Ok(true) => return Ok(Json(json!({"id":id,"state":"succeeded"}))),
+            Ok(false) => {}
+            Err(e) => {
+                if v["state"] == "failed_restored" {
+                    COLD_FAILED
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            q.target.clone(),
+                            tokio::time::Instant::now() + COLD_FAILURE_COOLDOWN,
+                        );
+                }
+                return Err(e.into());
+            }
         }
         if started.elapsed() > Duration::from_secs(300) {
             return Err(refuse("transition is still pending; see the owner journal").into());
@@ -437,4 +468,17 @@ pub(crate) async fn recent(s: &AppState) -> Result<Vec<llmctl_client::wire::Oper
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod cold_tests {
+    #[test]
+    fn failed_cold_load_cools_down_only_its_target() {
+        super::COLD_FAILED.lock().unwrap().insert(
+            "cool-a".into(),
+            tokio::time::Instant::now() + super::COLD_FAILURE_COOLDOWN,
+        );
+        assert!(super::cold_cooling("cool-a"));
+        assert!(!super::cold_cooling("cool-b"));
+    }
 }
