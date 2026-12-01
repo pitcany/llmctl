@@ -1,9 +1,7 @@
 //! Durable owner leases and native transaction admission on an opt-in, dedicated host envelope.
 mod lease;
 mod native;
-use lease::{
-    begin, check_canonical_leases, fetch_lease, grant, reconcile_leases, Grant,
-};
+use lease::{begin, check_canonical_leases, fetch_lease, grant, reconcile_leases, Grant};
 mod transition;
 use crate::api::ApiError;
 use crate::app::AppState;
@@ -80,7 +78,10 @@ pub(super) async fn configured_socket(db: &Db) -> std::result::Result<Option<Pat
         .meta_get("protected_socket_v1")
         .await
         .map_err(|e| e.to_string())?;
-    let requested = std::env::var("LLMCTL_PROTECTED_SOCKET").ok();
+    // Empty means unset, so `Environment=LLMCTL_PROTECTED_SOCKET=` cannot stop a default host from starting.
+    let requested = std::env::var("LLMCTL_PROTECTED_SOCKET")
+        .ok()
+        .filter(|v| !v.is_empty());
     if saved.is_some() && requested.is_some() && saved != requested {
         return Err(
             "protected socket changed; reconcile the original journal before takeover".into(),
@@ -93,6 +94,15 @@ pub(super) async fn configured_socket(db: &Db) -> std::result::Result<Option<Pat
         return Err("protected control socket must be an absolute path".into());
     }
     if saved.is_none() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("protected control socket unavailable: {e}"))?;
+        if !meta.file_type().is_socket()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o077 != 0
+        {
+            return Err("protected control socket must be an owner-only Unix socket".into());
+        }
         db.meta_set("protected_socket_v1", &path)
             .await
             .map_err(|e| e.to_string())?
@@ -126,8 +136,10 @@ pub(super) async fn guard_legacy(
         && path != "/v1/native/cold-load"
         && !matches!(
             path,
-            "/v1/logs" | "/v1/plans" | "/v1/lanes/logs" | "/v1/lanes/version" | "/v1/lanes/memory"
+            "/v1/logs" | "/v1/plans" | "/v1/lanes/logs" | "/v1/lanes/version" | "/v1/upgrades"
         )
+        // Acknowledging a legacy journal row cannot clear a protected fence: those IDs are not in that table.
+        && !(path.starts_with("/v1/operations/") && path.ends_with("/acknowledge"))
     {
         return ApiError::from(refuse(
             "protected host refuses legacy mutations; use an owner lease or native transaction",

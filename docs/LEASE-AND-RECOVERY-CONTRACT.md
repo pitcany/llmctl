@@ -610,3 +610,15 @@ contract. Where this section is narrower, the narrower statement applies.
 - A holder whose supervisor exits before a successful release loses its
   credential file. The lease then stays in force until it expires or an
   operator revokes it.
+- Every native 409 is a terminal refusal. A transient native error during an
+  acquire or transition burns that idempotency key. Retry with a new key.
+- If a lease PUT reaches native after the owner gave up on it, native can hold
+  that lease until its TTL ends. The envelope stays fenced until then.
+- Lease receipts are checked against the wall clock. A forward clock jump can
+  make a live lease look expired to the owner.
+- Native runs `inspect` under its single mutex, and the owner waits 5 seconds
+  for each native call. Slow `systemctl` or `nvidia-smi` calls can make cold
+  loads time out. The native journal keeps every transaction and is rewritten
+  on each save.
+- In strict mode the periodic legacy audit does not run, and the lane memory
+  report is refused with the other legacy mutation routes.

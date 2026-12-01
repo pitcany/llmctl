@@ -227,7 +227,10 @@ pub(super) async fn advance(
             request: request.clone(),
             evidence: Value::Null,
         };
-        put(db, "transition", id, &r).await?;
+        if let Err(e) = put(db, "transition", id, &r).await {
+            finish_transition(s, id)?;
+            return Err(e);
+        }
         r
     };
     hold_transition(s, id).await?;
@@ -352,6 +355,12 @@ pub(crate) fn spawn_reconciliation(s: Arc<AppState>) {
 }
 async fn reconcile(s: &AppState) -> Result<()> {
     let _lock = s.ops.admit_lock.lock().await;
+    let transitions = reconcile_transitions(s).await;
+    // Leases reconcile even while a transition stays fenced; both errors are reported.
+    let leases = reconcile_leases(s).await;
+    transitions.and(leases)
+}
+async fn reconcile_transitions(s: &AppState) -> Result<()> {
     let db = s.ops.db();
     for id in db.protected_open().await? {
         let mut r = get::<Record>(db, "transition", &id)
@@ -363,7 +372,6 @@ async fn reconcile(s: &AppState) -> Result<()> {
         }
         resume(s, &mut r, false).await?;
     }
-    reconcile_leases(s).await?;
     Ok(())
 }
 

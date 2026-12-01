@@ -105,10 +105,10 @@ index 010595f..49df92d 100644
  	a.autoReady = true
 diff --git a/internal/router/protected.go b/internal/router/protected.go
 new file mode 100644
-index 0000000..73e39b1
+index 0000000..75bb322
 --- /dev/null
 +++ b/internal/router/protected.go
-@@ -0,0 +1,580 @@
+@@ -0,0 +1,613 @@
 +//go:build linux
 +
 +package router
@@ -242,20 +242,18 @@ index 0000000..73e39b1
 +
 +func openActuator(dir, host, config, boot string, models map[string]identity, resources []string, p scheduler.Swapper, proc protectedProcess, timeout time.Duration) (*actuator, error) {
 +	a := &actuator{file: filepath.Join(dir, "control.json"), models: models, resources: resources, boot: boot, tick: bootTicks, planner: p, process: proc, busy: map[string]int{}, timeout: timeout}
++	stampPath := filepath.Join(dir, "initialized")
 +	raw, err := os.ReadFile(a.file)
 +	if os.IsNotExist(err) {
-+		stamp, stampErr := os.OpenFile(filepath.Join(dir, "initialized"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-+		if stampErr != nil {
-+			return nil, fmt.Errorf("missing native journal for an initialized envelope: %w", stampErr)
-+		}
-+		if err := stamp.Sync(); err != nil {
-+			stamp.Close()
-+			return nil, err
-+		}
-+		if err := stamp.Close(); err != nil {
-+			return nil, err
++		// The stamp follows the first durable journal, so a crash before it leaves a fresh directory.
++		if _, stampErr := os.Lstat(stampPath); !os.IsNotExist(stampErr) {
++			return nil, fmt.Errorf("missing native journal for an initialized envelope: %v", stampErr)
 +		}
 +		a.journal = controlJournal{Protocol: protectedProtocol, Host: host, Config: config, Instance: randomID(), Leases: map[string]*installed{}, Transactions: map[string]*transition{}}
++		if err := a.save(); err != nil {
++			return nil, err
++		}
++		return a, writeStamp(stampPath)
 +	} else {
 +		if err != nil {
 +			return nil, err
@@ -267,7 +265,12 @@ index 0000000..73e39b1
 +		if envelope.SHA != hashJSON(envelope.Journal) {
 +			return nil, errors.New("native control journal checksum mismatch")
 +		}
-+		if _, err := os.Stat(filepath.Join(dir, "initialized")); err != nil {
++		if _, err := os.Lstat(stampPath); os.IsNotExist(err) {
++			// Crash between the first journal and its stamp.
++			if err := writeStamp(stampPath); err != nil {
++				return nil, err
++			}
++		} else if err != nil {
 +			return nil, err
 +		}
 +		if err = json.Unmarshal(envelope.Journal, &a.journal); err != nil {
@@ -309,6 +312,25 @@ index 0000000..73e39b1
 +		}
 +	}
 +	return a, a.save()
++}
++func writeStamp(path string) error {
++	stamp, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
++	if err != nil {
++		return err
++	}
++	if err := stamp.Sync(); err != nil {
++		stamp.Close()
++		return err
++	}
++	if err := stamp.Close(); err != nil {
++		return err
++	}
++	d, err := os.Open(filepath.Dir(path))
++	if err != nil {
++		return err
++	}
++	defer d.Close()
++	return d.Sync()
 +}
 +func (a *actuator) save() error {
 +	if a.poison != nil {
@@ -441,19 +463,27 @@ index 0000000..73e39b1
 +	}
 +	return nil
 +}
++
++// errGone marks a definite identity change or absence. Other inspect errors (timeouts, I/O) are transient.
++var errGone = errors.New("resident identity changed or absent")
++
++// interrupted reports whether a live check proves that the installed resident is gone.
++func interrupted(inc string, err error, want string) bool {
++	return errors.Is(err, errGone) || (err == nil && inc != want)
++}
 +func (a *actuator) live(ctx context.Context, p projection) (string, error) {
 +	if p.Kind != "resident" {
 +		return "", nil
 +	}
 +	if err := a.process.validate(ctx, p.Model); err != nil {
-+		return "", err
++		return "", fmt.Errorf("%w: %v", errGone, err)
 +	}
 +	inc, err := a.process.inspect(ctx, p.Model)
 +	if err != nil {
 +		return "", err
 +	}
 +	if inc == "" {
-+		return "", errors.New("resident is not ready")
++		return "", fmt.Errorf("resident is not running: %w", errGone)
 +	}
 +	return inc, nil
 +}
@@ -476,7 +506,10 @@ index 0000000..73e39b1
 +		}
 +		if same(p, old.projection) {
 +			inc, err := a.live(ctx, p)
-+			if err != nil || inc != old.Incarnation {
++			if err != nil && !interrupted(inc, err, old.Incarnation) {
++				return nil, err // transient: the lease stays active
++			}
++			if interrupted(inc, err, old.Incarnation) {
 +				old.Status = "interrupted"
 +				if e := a.save(); e != nil {
 +					return nil, e
@@ -966,10 +999,10 @@ index 0000000..bb7992b
 +}
 diff --git a/internal/router/protected_http_linux.go b/internal/router/protected_http_linux.go
 new file mode 100644
-index 0000000..6c8f3f8
+index 0000000..a6d560a
 --- /dev/null
 +++ b/internal/router/protected_http_linux.go
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,427 @@
 +package router
 +
 +import (
@@ -1113,9 +1146,13 @@ index 0000000..6c8f3f8
 +					return
 +				}
 +				if l.Kind == "resident" && l.Status == "active" {
-+					if inc, e := a.live(ctx, l.projection); e != nil || inc != l.Incarnation {
++					inc, e := a.live(ctx, l.projection)
++					if interrupted(inc, e, l.Incarnation) {
 +						l.Status = "interrupted"
 +						err = a.save()
++					} else if e != nil {
++						err = e // transient: report it and keep the lease active
++						break
 +					}
 +				}
 +				res = l
@@ -1395,10 +1432,10 @@ index 0000000..6c8f3f8
 +}
 diff --git a/internal/router/protected_linux_test.go b/internal/router/protected_linux_test.go
 new file mode 100644
-index 0000000..fded016
+index 0000000..9bab2c9
 --- /dev/null
 +++ b/internal/router/protected_linux_test.go
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,441 @@
 +package router
 +
 +import (
@@ -1410,6 +1447,7 @@ index 0000000..fded016
 +	"net/http"
 +	"net/http/httptest"
 +	"os"
++	"path/filepath"
 +	"slices"
 +	"strings"
 +	"sync"
@@ -1425,6 +1463,7 @@ index 0000000..fded016
 +	mu                         sync.Mutex
 +	live                       map[string]string
 +	failStart, failStop, drift map[string]bool
++	inspectErr                 error
 +	changes                    []string
 +	enter, release             chan struct{}
 +}
@@ -1440,6 +1479,9 @@ index 0000000..fded016
 +func (p *protectedFake) inspect(ctx context.Context, id string) (string, error) {
 +	p.mu.Lock()
 +	defer p.mu.Unlock()
++	if p.inspectErr != nil {
++		return "", p.inspectErr
++	}
 +	return p.live[id], nil
 +}
 +func (p *protectedFake) start(ctx context.Context, id string) error {
@@ -1796,6 +1838,45 @@ index 0000000..fded016
 +		t.Fatal("missing journal reopened envelope")
 +	}
 +}
++
++func TestProtected_CrashBeforeInitializedStamp(t *testing.T) {
++	f := newProtected(t)
++	stamp := filepath.Join(f.dir, "initialized")
++	if err := os.Remove(stamp); err != nil {
++		t.Fatal(err)
++	}
++	next, err := openActuator(f.dir, "desk", "cfg", "boot", f.models, f.resources, f.planner, f.fake, time.Second)
++	if err != nil || next.journal.Instance != f.journal.Instance {
++		t.Fatalf("journal without stamp did not reopen the same envelope: %v", err)
++	}
++	if _, err := os.Stat(stamp); err != nil {
++		t.Fatal("stamp was not restored")
++	}
++}
++
++func TestProtected_TransientInspectErrorKeepsLease(t *testing.T) {
++	f := newProtected(t)
++	ctx := context.Background()
++	p := f.lease("lease", "resident", "a", "gpu0")
++	if _, err := f.put(ctx, p); err != nil {
++		t.Fatal(err)
++	}
++	f.fake.mu.Lock()
++	f.fake.inspectErr = errors.New("systemctl timed out")
++	f.fake.mu.Unlock()
++	if _, err := f.put(ctx, p); err == nil {
++		t.Fatal("replay succeeded without a live check")
++	}
++	if got := f.journal.Leases["lease"].Status; got != "active" {
++		t.Fatalf("transient error changed the lease to %s", got)
++	}
++	f.fake.mu.Lock()
++	f.fake.inspectErr = fmt.Errorf("serving identity mismatch: %w", errGone)
++	f.fake.mu.Unlock()
++	if _, err := f.put(ctx, p); err == nil || f.journal.Leases["lease"].Status != "interrupted" {
++		t.Fatal("a definite identity change did not interrupt the lease")
++	}
++}
 diff --git a/internal/router/protected_other.go b/internal/router/protected_other.go
 new file mode 100644
 index 0000000..31e6fc6
@@ -1813,7 +1894,7 @@ index 0000000..31e6fc6
 +}
 diff --git a/internal/router/protected_process_linux.go b/internal/router/protected_process_linux.go
 new file mode 100644
-index 0000000..cbfc89e
+index 0000000..e32a831
 --- /dev/null
 +++ b/internal/router/protected_process_linux.go
 @@ -0,0 +1,435 @@
@@ -2048,11 +2129,11 @@ index 0000000..cbfc89e
 +	m := s.manifest.Models[id]
 +	pid := facts["MainPID"]
 +	if facts["ActiveState"] != "active" || facts["InvocationID"] == "" || !portOwned(pid, m.Port) {
-+		return "", fmt.Errorf("%s has an unready or unidentified runtime", id)
++		return "", fmt.Errorf("%s has an unready or unidentified runtime: %w", id, errGone)
 +	}
 +	image, err := os.Readlink("/proc/" + pid + "/exe")
 +	if err != nil || image != m.Binary {
-+		return "", fmt.Errorf("%s runtime executable changed", id)
++		return "", fmt.Errorf("%s runtime executable changed: %w", id, errGone)
 +	}
 +	mapped, err := os.ReadFile("/proc/" + pid + "/maps")
 +	if err != nil {
@@ -2072,15 +2153,15 @@ index 0000000..cbfc89e
 +			continue
 +		}
 +		// The host OS supplies its system libraries. Every private backend library is pinned.
-+		if strings.HasPrefix(path, "/usr/lib/") || strings.HasPrefix(path, "/lib/") {
++		if strings.HasPrefix(path, "/usr/lib/") || strings.HasPrefix(path, "/lib/") || strings.HasPrefix(path, "/usr/lib64/") || strings.HasPrefix(path, "/lib64/") {
 +			continue
 +		}
 +		if _, ok := m.Libraries[path]; !ok {
-+			return "", fmt.Errorf("unattested runtime library %s", path)
++			return "", fmt.Errorf("unattested runtime library %s: %w", path, errGone)
 +		}
 +	}
 +	if !weightMapped {
-+		return "", fmt.Errorf("%s has not mapped its pinned GGUF", id)
++		return "", fmt.Errorf("%s has not mapped its pinned GGUF: %w", id, errGone)
 +	}
 +	if !slices.Equal(m.Resources, []string{"cpu"}) {
 +		out, e := gpuProcesses(ctx)
@@ -2096,7 +2177,7 @@ index 0000000..cbfc89e
 +		}
 +		slices.Sort(placements)
 +		if !slices.Equal(slices.Compact(placements), m.Resources) {
-+			return "", fmt.Errorf("observed GPU assignment for %s differs from pinned UUIDs", id)
++			return "", fmt.Errorf("observed GPU assignment for %s differs from pinned UUIDs: %w", id, errGone)
 +		}
 +	}
 +	base := fmt.Sprintf("http://127.0.0.1:%d", m.Port)
@@ -2124,7 +2205,7 @@ index 0000000..cbfc89e
 +		}
 +	}
 +	if len(models.Data) != 1 || models.Data[0].ID != id {
-+		return "", fmt.Errorf("%s serving identity mismatch", id)
++		return "", fmt.Errorf("%s serving identity mismatch: %w", id, errGone)
 +	}
 +	return facts["InvocationID"], nil
 +}

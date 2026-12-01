@@ -209,7 +209,12 @@ pub(super) async fn fetch_lease(s: &AppState, g: &mut Grant) -> Result<()> {
             g.ttl_ms = prior;
         }
     }
+    let releasing = g.state == "releasing";
     accept_projection(g, &v)?;
+    if releasing && g.state != "released" {
+        // Only a matching native tombstone settles a pending release.
+        g.state = "releasing".into();
+    }
     put(s.ops.db(), "lease", &g.id, g).await
 }
 /// Pending updates fence admission until the exact projection is observed.
@@ -234,13 +239,47 @@ pub(super) async fn check_canonical_leases(s: &AppState, allowed: Option<&str>) 
 }
 
 pub(super) async fn reconcile_leases(s: &AppState) -> Result<()> {
+    let mut first = Ok(());
     for data in s.ops.db().protected_leases().await? {
+        // One stuck lease must not stop reconciliation of the others.
+        let r = reconcile_lease(s, &data).await;
+        if first.is_ok() {
+            first = r;
+        }
+    }
+    first
+}
+async fn reconcile_lease(s: &AppState, data: &str) -> Result<()> {
+    {
         let mut g: Grant =
-            serde_json::from_str(&data).map_err(|_| refuse("corrupt canonical lease"))?;
+            serde_json::from_str(data).map_err(|_| refuse("corrupt canonical lease"))?;
         match g.state.as_str() {
             "releasing" => {
-                let ack=native::call(socket(s)?,"DELETE",&format!("/api/control/leases/{}",g.id),
-                    Some(&json!({"owner_epoch":g.owner_epoch,"generation":g.generation,"revision":g.revision}))).await?;
+                let del=native::call(socket(s)?,"DELETE",&format!("/api/control/leases/{}",g.id),
+                    Some(&json!({"owner_epoch":g.owner_epoch,"generation":g.generation,"revision":g.revision}))).await;
+                let ack = match del {
+                    Err(OpsError::NativeRefused(e)) => {
+                        // Native refuses to release a lease it never installed. Settle only when
+                        // the projection is absent and no ensure can still install it.
+                        let get = native::call(
+                            socket(s)?,
+                            "GET",
+                            &format!("/api/control/leases/{}", g.id),
+                            None,
+                        )
+                        .await;
+                        let pending_ensure = g.ensure
+                            && transition::lookup(s, &format!("ensure-{}", g.id))
+                                .await?
+                                .is_some_and(|op| !op.status.is_terminal());
+                        if !matches!(get, Err(OpsError::NativeMissing(_))) || pending_ensure {
+                            return Err(OpsError::NativeRefused(e));
+                        }
+                        g.state = "released".into();
+                        return put(s.ops.db(), "lease", &g.id, &g).await;
+                    }
+                    other => other?,
+                };
                 accept_projection(&mut g, &ack)?;
                 if g.state != "released" {
                     return Err(refuse("missing native release tombstone"));
@@ -257,7 +296,7 @@ pub(super) async fn reconcile_leases(s: &AppState) -> Result<()> {
                                 .await?
                                 .is_some_and(|op| !op.status.is_terminal())
                         {
-                            continue;
+                            return Ok(());
                         }
                         g.state = "refused".into();
                         put(s.ops.db(), "lease", &g.id, &g).await?;
@@ -404,6 +443,11 @@ pub(super) async fn grant(s: &AppState, action: &str, r: Request) -> Result<Valu
                 g.reason = (action == "revoke").then(|| r.reason.clone());
                 g.state = "released".into();
                 put(db, "lease", &g.id, &g).await?;
+            }
+            if g.state == "installing" && g.ensure {
+                return Err(refuse(
+                    "ensure transition in progress; release after it settles",
+                ));
             }
             if g.state != "released" {
                 if g.state == "renewing" {
