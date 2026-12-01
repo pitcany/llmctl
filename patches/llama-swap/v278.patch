@@ -105,7 +105,7 @@ index 010595f..49df92d 100644
  	a.autoReady = true
 diff --git a/internal/router/protected.go b/internal/router/protected.go
 new file mode 100644
-index 0000000..75bb322
+index 0000000..542040e
 --- /dev/null
 +++ b/internal/router/protected.go
 @@ -0,0 +1,613 @@
@@ -476,7 +476,7 @@ index 0000000..75bb322
 +		return "", nil
 +	}
 +	if err := a.process.validate(ctx, p.Model); err != nil {
-+		return "", fmt.Errorf("%w: %v", errGone, err)
++		return "", err // validate wraps errGone only for a proven artifact change
 +	}
 +	inc, err := a.process.inspect(ctx, p.Model)
 +	if err != nil {
@@ -724,10 +724,10 @@ index 0000000..75bb322
 +}
 diff --git a/internal/router/protected_effect.go b/internal/router/protected_effect.go
 new file mode 100644
-index 0000000..bb7992b
+index 0000000..09f2ba1
 --- /dev/null
 +++ b/internal/router/protected_effect.go
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,270 @@
 +//go:build linux
 +
 +package router
@@ -958,7 +958,8 @@ index 0000000..bb7992b
 +	var errs []error
 +	for _, id := range t.Victims {
 +		inc, err := a.process.inspect(ctx, id)
-+		if t.Action != "unload" && err == nil && inc == "" {
++		// Recovery returns to Before, so an unload victim stopped before a crash restarts too.
++		if err == nil && inc == "" {
 +			err = a.effect(ctx, t, "restoring", "start", id)
 +		}
 +		if err != nil {
@@ -1432,10 +1433,10 @@ index 0000000..a6d560a
 +}
 diff --git a/internal/router/protected_linux_test.go b/internal/router/protected_linux_test.go
 new file mode 100644
-index 0000000..9bab2c9
+index 0000000..63f532a
 --- /dev/null
 +++ b/internal/router/protected_linux_test.go
-@@ -0,0 +1,441 @@
+@@ -0,0 +1,470 @@
 +package router
 +
 +import (
@@ -1877,6 +1878,35 @@ index 0000000..9bab2c9
 +		t.Fatal("a definite identity change did not interrupt the lease")
 +	}
 +}
++
++func TestProtected_RestoreRestartsUnloadVictimAfterCrash(t *testing.T) {
++	f := newProtected(t)
++	req := f.req("unload")
++	req.Target = "a"
++	req.Action = "unload"
++	tx := f.reserve(t, req)
++	tx.State = "applying"
++	tx.Effect = "stop a"
++	if err := f.save(); err != nil {
++		t.Fatal(err)
++	}
++	f.fake.mu.Lock()
++	delete(f.fake.live, "a") // the stop completed before the actuator crashed
++	f.fake.mu.Unlock()
++	next, err := openActuator(f.dir, "desk", "cfg", "boot", f.models, f.resources, f.planner, f.fake, time.Second)
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.actuator = next
++	f.await(t, "unload", "needs_attention")
++	f.commit(t, "unload", "restore")
++	f.await(t, "unload", "failed_restored")
++	f.fake.mu.Lock()
++	defer f.fake.mu.Unlock()
++	if f.fake.live["a"] == "" {
++		t.Fatal("restore left the unload victim stopped")
++	}
++}
 diff --git a/internal/router/protected_other.go b/internal/router/protected_other.go
 new file mode 100644
 index 0000000..31e6fc6
@@ -1894,10 +1924,10 @@ index 0000000..31e6fc6
 +}
 diff --git a/internal/router/protected_process_linux.go b/internal/router/protected_process_linux.go
 new file mode 100644
-index 0000000..e32a831
+index 0000000..320f8c9
 --- /dev/null
 +++ b/internal/router/protected_process_linux.go
-@@ -0,0 +1,435 @@
+@@ -0,0 +1,439 @@
 +package router
 +
 +import (
@@ -1973,17 +2003,21 @@ index 0000000..e32a831
 +}
 +func (s *serviceRuntime) checkFile(ctx context.Context, path, digest string) error {
 +	if !filepath.IsAbs(path) || !digestOK.MatchString(digest) {
-+		return errors.New("invalid pinned file")
++		return fmt.Errorf("invalid pinned file: %w", errGone)
 +	}
 +	real, err := filepath.EvalSymlinks(path)
-+	if err != nil {
++	if os.IsNotExist(err) {
++		return fmt.Errorf("pinned file missing: %s: %w", path, errGone)
++	} else if err != nil {
 +		return err
 +	}
 +	if real != path {
-+		return fmt.Errorf("pin resolved path for %s", path)
++		return fmt.Errorf("pin resolved path for %s: %w", path, errGone)
 +	}
 +	f, err := os.Open(path)
-+	if err != nil {
++	if os.IsNotExist(err) {
++		return fmt.Errorf("pinned file missing: %s: %w", path, errGone)
++	} else if err != nil {
 +		return err
 +	}
 +	defer f.Close()
@@ -1992,7 +2026,7 @@ index 0000000..e32a831
 +		return err
 +	}
 +	if !st.Mode().IsRegular() {
-+		return fmt.Errorf("%s is not regular", path)
++		return fmt.Errorf("%s is not regular: %w", path, errGone)
 +	}
 +	pin := pinStat(st, digest)
 +	s.pinsMu.Lock()
@@ -2003,7 +2037,7 @@ index 0000000..e32a831
 +	s.pinsMu.Unlock()
 +	if known {
 +		if old != pin {
-+			return fmt.Errorf("pinned file changed: %s", path)
++			return fmt.Errorf("pinned file changed: %s: %w", path, errGone)
 +		}
 +		return nil
 +	}
@@ -2023,11 +2057,11 @@ index 0000000..e32a831
 +		}
 +	}
 +	if hex.EncodeToString(h.Sum(nil)) != digest {
-+		return fmt.Errorf("changed pinned file %s", path)
++		return fmt.Errorf("changed pinned file %s: %w", path, errGone)
 +	}
 +	after, err := f.Stat()
 +	if err != nil || pinStat(after, digest) != pin {
-+		return fmt.Errorf("file changed while hashing: %s", path)
++		return fmt.Errorf("file changed while hashing: %s: %w", path, errGone)
 +	}
 +	s.pinsMu.Lock()
 +	s.pins[path] = pin
@@ -2037,7 +2071,7 @@ index 0000000..e32a831
 +func (s *serviceRuntime) validate(ctx context.Context, id string) error {
 +	m := s.manifest.Models[id]
 +	if filepath.Base(m.Binary) != "llama-server" || !strings.HasSuffix(m.Weights, ".gguf") {
-+		return errors.New("only direct, pinned llama-server GGUF recipes are supported")
++		return fmt.Errorf("only direct, pinned llama-server GGUF recipes are supported: %w", errGone)
 +	}
 +	if err := s.checkFile(ctx, m.Binary, m.BinarySHA); err != nil {
 +		return err

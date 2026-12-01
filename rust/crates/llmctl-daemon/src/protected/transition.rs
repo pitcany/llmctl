@@ -322,51 +322,55 @@ pub(super) struct Cold {
 /// A cold load that failed and restored its victims is not retried by later requests
 /// for this long, so a retry loop cannot repeat the destructive eviction.
 const COLD_FAILURE_COOLDOWN: Duration = Duration::from_secs(300);
-static COLD_FAILED: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
-> = std::sync::LazyLock::new(Default::default);
 
-fn cold_cooling(target: &str) -> bool {
-    let mut m = COLD_FAILED.lock().unwrap_or_else(|e| e.into_inner());
-    m.retain(|_, until| *until > tokio::time::Instant::now());
-    m.contains_key(target)
+/// Read from the journal under the admission lock, so overlapping callbacks,
+/// reconciliation results and restarts all count.
+async fn cold_cooling(s: &AppState, target: &str) -> Result<bool> {
+    let since = chrono::Utc::now()
+        - chrono::Duration::from_std(COLD_FAILURE_COOLDOWN).unwrap_or_default();
+    for data in s.ops.db().protected_recent().await? {
+        let Ok(r) = serde_json::from_str::<Record>(&data) else {
+            continue;
+        };
+        if r.id.starts_with("cold-")
+            && r.target == target
+            && r.state == "failed_restored"
+            && r.updated_at > since
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) async fn cold_load(
     State(s): State<Arc<AppState>>,
     Json(q): Json<Cold>,
 ) -> std::result::Result<Json<Value>, ApiError> {
-    if cold_cooling(&q.target) {
-        return Err(
-            refuse("a recent cold load of this target failed; retry after the cooldown").into(),
-        );
-    }
     let id = format!("cold-{}", Uuid::new_v4());
     let started = tokio::time::Instant::now();
+    let mut started_once = false;
     loop {
         let v = {
             let _guard = s.ops.admit_lock.lock().await;
+            // Later passes poll this request's own transaction.
+            if !started_once && cold_cooling(&s, &q.target).await? {
+                return Err(refuse(
+                    "a recent cold load of this target failed; retry after the cooldown",
+                )
+                .into());
+            }
             let c = caps(&s).await?;
             if c.config_digest != q.config_digest {
                 return Err(refuse("cold load config digest differs").into());
             }
+            started_once = true;
             advance(&s, &c, &id, &q.target, None, None, false).await?
         };
         match succeeded(&v) {
             Ok(true) => return Ok(Json(json!({"id":id,"state":"succeeded"}))),
             Ok(false) => {}
-            Err(e) => {
-                if v["state"] == "failed_restored" {
-                    COLD_FAILED
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(
-                            q.target.clone(),
-                            tokio::time::Instant::now() + COLD_FAILURE_COOLDOWN,
-                        );
-                }
-                return Err(e.into());
-            }
+            Err(e) => return Err(e.into()),
         }
         if started.elapsed() > Duration::from_secs(300) {
             return Err(refuse("transition is still pending; see the owner journal").into());
@@ -472,13 +476,36 @@ pub(crate) async fn recent(s: &AppState) -> Result<Vec<llmctl_client::wire::Oper
 
 #[cfg(test)]
 mod cold_tests {
-    #[test]
-    fn failed_cold_load_cools_down_only_its_target() {
-        super::COLD_FAILED.lock().unwrap().insert(
-            "cool-a".into(),
-            tokio::time::Instant::now() + super::COLD_FAILURE_COOLDOWN,
-        );
-        assert!(super::cold_cooling("cool-a"));
-        assert!(!super::cold_cooling("cool-b"));
+    use super::*;
+
+    async fn record(s: &AppState, id: &str, target: &str, state: &str, age_s: i64) {
+        let at = chrono::Utc::now() - chrono::Duration::seconds(age_s);
+        let r = Record {
+            id: id.into(),
+            created_at: at,
+            updated_at: at,
+            state: state.into(),
+            target: target.into(),
+            owner_epoch: "e".into(),
+            config_digest: "c".into(),
+            request: Value::Null,
+            evidence: Value::Null,
+        };
+        put(s.ops.db(), "transition", id, &r).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_recent_failed_cold_load_of_the_same_target_cools_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::app::DevPaths::new(dir.path(), None);
+        let s = AppState::open(paths, Some("trial".into())).await.unwrap();
+        record(&s, "cold-old", "a", "failed_restored", 400).await;
+        record(&s, "t-explicit", "a", "failed_restored", 10).await;
+        record(&s, "cold-ok", "b", "succeeded", 10).await;
+        assert!(!cold_cooling(&s, "a").await.unwrap());
+        assert!(!cold_cooling(&s, "b").await.unwrap());
+        record(&s, "cold-new", "a", "failed_restored", 10).await;
+        assert!(cold_cooling(&s, "a").await.unwrap());
+        assert!(!cold_cooling(&s, "b").await.unwrap());
     }
 }

@@ -562,9 +562,10 @@ contract. Where this section is narrower, the narrower statement applies.
 - Strict mode starts only when `LLMCTL_PROTECTED_SOCKET` names an absolute
   owner-only socket. The agent records the socket, lifecycle lock path and owner
   epoch on first use and refuses a later change.
-- In strict mode the agent refuses every legacy mutation route, including
-  `ack` of an operation. A protected `needs_attention` transition stays fenced
-  until `llmctl lease restore` reconciles it. `llmctl ops` and `llmctl op <id>`
+- In strict mode the agent refuses every legacy mutation route. `ack` stays
+  available for legacy journal rows only and cannot clear a protected fence.
+  A protected `needs_attention` transition stays fenced until
+  `llmctl lease restore` reconciles it. `llmctl ops` and `llmctl op <id>`
   show protected transitions. `llmctl ops` shows at most 100 entries and is not
   a maintenance gate. `llmctl lease maintenance` reads the complete Rust and
   native journals, in-flight count, lifecycle lock and compatibility lease file.
@@ -602,6 +603,8 @@ contract. Where this section is narrower, the narrower statement applies.
   release after a crash on real cards.
 - macOS. Darwin strict mode refuses to start. Current Mac Metal and MLX recipes
   do not have proven per-lane containment and release after a crash.
+- A cold load that ends `failed_restored` refuses further cold loads of that
+  target for 300 seconds, read from the owner journal.
 - Effective TTLs, preload, dynamic catalogs, shell launchers, vendor unload
   paths, media and WebSocket adapters, and retargeting a resident lease.
 - Concurrent transitions inside one envelope.
