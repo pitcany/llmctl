@@ -115,9 +115,27 @@ fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
 
 impl Drop for SocketOwner {
     fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+
         if file_identity(&self.path).ok() == Some(self.identity) {
             if let Err(e) = fs::remove_file(&self.path) {
                 tracing::warn!("removing control socket {}: {e}", self.path.display());
+            }
+        }
+        // Closing alone can leave a flock held by a descriptor briefly
+        // inherited across fork. Children must not retain this owner's claim.
+        // Cleanup stays inside both locks; release ownership before closing.
+        for (name, file) in [
+            ("socket", &self._socket_owner),
+            ("data directory", &self._data_owner),
+        ] {
+            // SAFETY: each descriptor is owned and remains open during drop.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } != 0 {
+                tracing::warn!(
+                    "unlocking control {name} for {}: {}",
+                    self.path.display(),
+                    io::Error::last_os_error()
+                );
             }
         }
     }
@@ -126,6 +144,46 @@ impl Drop for SocketOwner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_releases_inherited_owner_locks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_owner = File::open(tmp.path()).unwrap();
+        let lock_path = tmp.path().join("control.sock.lock");
+        let socket_owner = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        assert!(flock_exclusive_nonblocking(&data_owner).unwrap());
+        assert!(flock_exclusive_nonblocking(&socket_owner).unwrap());
+
+        // Clones share open-file descriptions, as descriptors inherited by a
+        // forked child do until exec. No listener or actual fork is needed.
+        let inherited_data = data_owner.try_clone().unwrap();
+        let inherited_socket = socket_owner.try_clone().unwrap();
+        let owner = SocketOwner {
+            path: tmp.path().join("control.sock"),
+            identity: (0, 0),
+            _data_owner: data_owner,
+            _socket_owner: socket_owner,
+        };
+        drop(owner);
+
+        let next_data = File::open(tmp.path()).unwrap();
+        let next_socket = File::open(&lock_path).unwrap();
+        assert!(
+            flock_exclusive_nonblocking(&next_data).unwrap(),
+            "an inherited descriptor must not retain data-directory ownership"
+        );
+        assert!(
+            flock_exclusive_nonblocking(&next_socket).unwrap(),
+            "an inherited descriptor must not retain control-socket ownership"
+        );
+        drop((inherited_data, inherited_socket));
+    }
 
     #[tokio::test]
     async fn repeated_claims_require_both_resources_and_release_on_drop() {
@@ -139,7 +197,7 @@ mod tests {
         assert!(UnixStream::connect(&paths.socket).await.is_ok());
         drop(first);
         assert!(!paths.socket.exists());
-        assert!(ControlSocket::claim(&paths).await.is_ok());
+        let _reclaimed = ControlSocket::claim(&paths).await.unwrap();
     }
 
     #[tokio::test]

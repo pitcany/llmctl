@@ -75,6 +75,7 @@ fn default_data_dir_under(state_home: &std::path::Path) -> PathBuf {
     let absent = |path: &std::path::Path| {
         matches!(std::fs::symlink_metadata(path), Err(error)
             if error.kind() == std::io::ErrorKind::NotFound)
+            && path_is_definitely_absent(path)
     };
     if !absent(&canonical) {
         return canonical;
@@ -86,6 +87,29 @@ fn default_data_dir_under(state_home: &std::path::Path) -> PathBuf {
         }
     }
     canonical
+}
+
+/// A failed lookup can mean a missing leaf or an unresolved existing symlink
+/// in its ancestry. Only the former permits selecting another state tree or
+/// skipping a protected executable candidate. A real non-directory ancestor
+/// also proves that a PATH candidate below it is absent.
+pub(crate) fn path_is_definitely_absent(path: &std::path::Path) -> bool {
+    for (depth, ancestor) in path.ancestors().enumerate() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata) => {
+                return depth > 0
+                    && (!metadata.file_type().is_symlink()
+                        || std::fs::metadata(ancestor).is_ok());
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// The pre-M6 default data dir (see [`LEGACY_DATA_DIR_SUFFIX`]).
@@ -579,6 +603,32 @@ mod data_path_tests {
         let canonical = state.path().join(DEFAULT_DATA_DIR_SUFFIX);
         std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(state.path().join("missing"), &canonical).unwrap();
+        assert_eq!(default_data_dir_under(state.path()), canonical);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_canonical_ancestor_does_not_fall_back_to_another_agent() {
+        let state = tempfile::tempdir().unwrap();
+        std::fs::create_dir(state.path().join(COMPAT_DATA_DIR_SUFFIX)).unwrap();
+        let canonical = state.path().join(DEFAULT_DATA_DIR_SUFFIX);
+        std::os::unix::fs::symlink(state.path().join("missing"), canonical.parent().unwrap())
+            .unwrap();
+        assert_eq!(default_data_dir_under(state.path()), canonical);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resolved_canonical_parent_allows_fallback_until_the_agent_exists() {
+        let state = tempfile::tempdir().unwrap();
+        let previous = state.path().join(COMPAT_DATA_DIR_SUFFIX);
+        std::fs::create_dir(&previous).unwrap();
+        let canonical = state.path().join(DEFAULT_DATA_DIR_SUFFIX);
+        let parent = state.path().join("permanent-state");
+        std::fs::create_dir(&parent).unwrap();
+        std::os::unix::fs::symlink(&parent, canonical.parent().unwrap()).unwrap();
+        assert_eq!(default_data_dir_under(state.path()), previous);
+        std::fs::create_dir(parent.join("agent")).unwrap();
         assert_eq!(default_data_dir_under(state.path()), canonical);
     }
 

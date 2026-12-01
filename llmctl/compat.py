@@ -44,7 +44,17 @@ def main(argv: Sequence[str] | None = None) -> NoReturn:
     else:
         native = Path.home() / ".local/bin/llmctl"
         setting = "native executable"
-        requested = str(native) if native.exists() or native.is_symlink() else "llmctl-next"
+        # A user-site Python install may own this default path. Only that known
+        # self-reference falls back; explicit overrides still refuse below.
+        try:
+            implicit_entrypoint = native.samefile(sys.argv[0])
+        except (OSError, ValueError):
+            implicit_entrypoint = False
+        requested = (
+            str(native)
+            if (native.exists() or native.is_symlink()) and not implicit_entrypoint
+            else "llmctl-next"
+        )
     if not requested.strip():
         _refuse(f"{setting} is empty; set LLMCTL_BIN to the native llmctl executable.", 6)
     requested = os.path.expanduser(requested)

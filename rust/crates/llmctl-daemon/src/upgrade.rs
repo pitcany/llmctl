@@ -26,7 +26,7 @@ use llmctl_core::{
     SourceBuildRecipe, WorkloadName,
 };
 
-use crate::app::AppState;
+use crate::app::{path_is_definitely_absent, AppState};
 use crate::db::UpgradeRow;
 use crate::upgrade_state::StageStatus;
 use crate::ops::{AdmitOutcome, AdmitParams, OpsError};
@@ -129,7 +129,7 @@ fn command_uses_install(
             Ok(_) => {}
             Err(error) if matches!(error.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) => {}
+            ) && path_is_definitely_absent(&candidate) => {}
             Err(error) => return Err(refuse(format!(
                 "cannot resolve protected install path {}: {error}", candidate.display()
             ))),
@@ -1730,6 +1730,72 @@ mod tests {
         let next = fixture.live.parent().unwrap().join(env_id("coder", "3.0"));
         assert!(!command_uses_install(Path::new("python"), &next, &search_path).unwrap());
         assert!(command_uses_install(Path::new("missing-python"), &next, &search_path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_interpreter_refuses_dangling_candidates_and_ancestors() {
+        use std::os::unix::fs::symlink;
+
+        for broken_part in ["candidate", "parent", "ancestor", "invalid-target-parent"] {
+            let temp = tempfile::tempdir().unwrap();
+            let install = temp.path().join("install");
+            let stable_bin = temp.path().join("stable/bin");
+            let broken_bin = temp.path().join("broken/bin");
+            std::fs::create_dir(&install).unwrap();
+            std::fs::create_dir_all(&stable_bin).unwrap();
+            std::fs::write(stable_bin.join("python"), b"interpreter").unwrap();
+            match broken_part {
+                "candidate" => {
+                    std::fs::create_dir_all(&broken_bin).unwrap();
+                    symlink(temp.path().join("missing-python"), broken_bin.join("python")).unwrap();
+                }
+                "parent" => {
+                    std::fs::create_dir(temp.path().join("broken")).unwrap();
+                    symlink(temp.path().join("missing-bin"), &broken_bin).unwrap();
+                }
+                "ancestor" => {
+                    symlink(temp.path().join("missing-root"), temp.path().join("broken")).unwrap();
+                }
+                _ => {
+                    let target = temp.path().join("not-a-directory");
+                    std::fs::write(&target, b"file").unwrap();
+                    symlink(target.join("missing"), temp.path().join("broken")).unwrap();
+                }
+            }
+            for directories in [[&broken_bin, &stable_bin], [&stable_bin, &broken_bin]] {
+                let search_path = std::env::join_paths(directories).unwrap();
+                let error = command_uses_install(Path::new("python"), &install, &search_path)
+                    .expect_err(broken_part);
+                assert!(error.to_string().contains("cannot resolve protected install path"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_interpreter_skips_genuinely_absent_candidates() {
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("install");
+        let empty_bin = temp.path().join("empty-bin");
+        let alias = temp.path().join("empty-bin-alias");
+        let not_directory = temp.path().join("file-on-path");
+        let stable_bin = temp.path().join("stable-bin");
+        for directory in [&install, &empty_bin, &stable_bin] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        std::fs::write(&not_directory, b"file").unwrap();
+        std::fs::write(stable_bin.join("python"), b"interpreter").unwrap();
+        std::os::unix::fs::symlink(&empty_bin, &alias).unwrap();
+        let search_path = std::env::join_paths([
+            temp.path().join("absent/parents/bin"),
+            empty_bin,
+            alias,
+            not_directory,
+            stable_bin,
+        ])
+        .unwrap();
+        assert!(!command_uses_install(Path::new("python"), &install, &search_path).unwrap());
     }
 
     #[cfg(unix)]
