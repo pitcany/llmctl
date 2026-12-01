@@ -383,6 +383,34 @@ pub async fn stage(
     }
 }
 
+/// Retire previews before removing their files, even if the next stage is interrupted.
+async fn clear_stage_dir(
+    state: &AppState,
+    name: &str,
+    version: &str,
+    dir: &Path,
+) -> Result<(), UpgradeError> {
+    let validated = StageStatus::Validated.as_str();
+    for row in state.ops.db().list_upgrades(name).await? {
+        if row.status != validated || row.to_version != version
+            || !path_uses_install(Path::new(&row.env_path), dir)?
+        {
+            continue;
+        }
+        let retired = state.ops.db()
+            .set_upgrade_status_if(&row.id, validated, StageStatus::Superseded.as_str(), None)
+            .await?;
+        if !retired {
+            return Err(refuse("stage record changed during restage"));
+        }
+    }
+    match tokio::fs::remove_dir_all(dir).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Stage a new python environment for `workload` at `version`.
 async fn stage_python_env(
     state: &AppState,
@@ -413,8 +441,7 @@ async fn stage_python_env(
 
     refuse_restage_of_live_or_rollback_dir(state, name, wl, &full_recipe, &env).await?;
 
-    let _ = tokio::fs::remove_file(env.join("staged.json")).await;
-    let _ = tokio::fs::remove_dir_all(&env).await;
+    clear_stage_dir(state, name, version, &env).await?;
     let _ = tokio::fs::remove_file(&log).await;
 
     // A stage marker so an interrupted attempt is identifiable garbage.
@@ -574,8 +601,7 @@ pub async fn stage_release_archive(
         )));
     }
 
-    let _ = tokio::fs::remove_file(dir.join("staged.json")).await;
-    let _ = tokio::fs::remove_dir_all(&dir).await;
+    clear_stage_dir(state, name, version, &dir).await?;
     let _ = tokio::fs::remove_file(&log).await;
     tokio::fs::write(&staging, b"interrupted stage; not promotable\n").await?;
 
@@ -679,8 +705,7 @@ async fn stage_source_build(
     }
     refuse_restage_of_live_or_rollback_dir(state, name, wl, recipe, &dir).await?;
 
-    let _ = tokio::fs::remove_file(dir.join("staged.json")).await;
-    let _ = tokio::fs::remove_dir_all(&dir).await;
+    clear_stage_dir(state, name, version, &dir).await?;
     let _ = tokio::fs::remove_dir_all(&work).await;
     let _ = tokio::fs::remove_file(&log).await;
     tokio::fs::write(&staging, b"interrupted stage; not promotable\n").await?;
@@ -1706,6 +1731,23 @@ mod tests {
             serde_json::to_value(before).unwrap(),
             serde_json::to_value(after).unwrap()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupted_restage_retires_preview_through_old_state_alias() {
+        let fixture = MigratedInstalls::new().await;
+        let old = fixture.legacy.join("envs").join(env_id("coder", "9.9"));
+        let preview = record_row(&fixture.state, "coder", "9.9", &old,
+            &old.join("bin/python"), StageStatus::Validated, None).await.unwrap();
+        clear_stage_dir(&fixture.state, "coder", "9.9", &fixture.orphan).await.unwrap();
+        assert!(!fixture.orphan.exists());
+        let rows = fixture.state.ops.db().list_upgrades("coder").await.unwrap();
+        assert_eq!(rows.iter().find(|r| r.id == preview.id).unwrap().status,
+            StageStatus::Superseded.as_str());
+        gc(&fixture.state, "coder").await.unwrap();
+        assert!(fixture.live.join("bin/python").exists());
+        assert!(fixture.rollback.join("bin/python").exists());
     }
 
     #[cfg(unix)]
