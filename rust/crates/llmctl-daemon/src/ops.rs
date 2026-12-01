@@ -286,7 +286,7 @@ impl OpManager {
     /// Downloads (`Acquire`) are their own class: a download that runs for
     /// an hour must not block a swap, and a swap must not block a download.
     async fn check_blockers(&self, admitting_download: bool) -> Result<(), OpsError> {
-        for row in self.db.list_ops(1000).await? {
+        for row in self.db.unresolved_ops().await? {
             if !row.status.is_terminal() && (row.kind == OpKind::Acquire) == admitting_download {
                 return Err(OpsError::Overlapping {
                     existing: row.id.to_string(),
@@ -424,13 +424,8 @@ impl OpManager {
         Ok(observations)
     }
 
-    /// Coexistence with the other GPU controllers (M4c, decision 6). A GPU
-    /// operation stands down under another tool's fresh lane lease — unless
-    /// the lease is on this workload or the caller runs inside the holder —
-    /// and then takes the host-wide operation lock that llm-router, Python
-    /// llmctl and llm-heal share. The returned hold lives until the
-    /// operation is terminal. `None` = not a GPU operation, or no lock
-    /// applies here (Macs, the fake engine).
+    /// Acquire the shared lifecycle lock before checking the legacy lane lease.
+    /// The executor retains the lock until the operation and recovery finish.
     async fn coordinate(
         &self,
         inv: &HostInventory,
@@ -442,6 +437,22 @@ impl OpManager {
         if !coord::is_gpu_operation(kind, def) {
             return Ok(None);
         }
+        let hold = if let Some(path) = coord::op_lock_path(&inv.platform, def) {
+            let wait = coord::op_lock_wait();
+            let lock = coord::acquire(&path, &format!("{kind} {}", def.name), wait)
+                .await
+                .map_err(|err| match err {
+                    LockRefusal::Busy(holder) => OpsError::HostLockBusy {
+                        holder,
+                        waited_ms: wait.as_millis() as u64,
+                    },
+                    LockRefusal::Io(e) => OpsError::HostLockUnavailable(e),
+                })?;
+            Some(lock)
+        } else {
+            None
+        };
+        // A producer may have installed a lease while the executor waited for the flock.
         if let Some(path) = coord::lease_path(&inv.platform, def) {
             if let Some(l) = lease::read_active(&path, lease::MAX_AGE_S) {
                 if !l.permits(def.name.as_str(), &def.unit.name, coord::under_lease()) {
@@ -455,20 +466,7 @@ impl OpManager {
                 }
             }
         }
-        let Some(path) = coord::op_lock_path(&inv.platform, def) else {
-            return Ok(None);
-        };
-        // The executor must own its lock through completion, even when the
-        // admitting client exits. A caller PID is not a transferable hold.
-        let wait = coord::op_lock_wait();
-        match coord::acquire(&path, &format!("{kind} {}", def.name), wait).await {
-            Ok(lock) => Ok(Some(lock)),
-            Err(LockRefusal::Busy(holder)) => Err(OpsError::HostLockBusy {
-                holder,
-                waited_ms: wait.as_millis() as u64,
-            }),
-            Err(LockRefusal::Io(e)) => Err(OpsError::HostLockUnavailable(e)),
-        }
+        Ok(hold)
     }
 
     /// Request safety (M4c item 6): every workload this plan stops, or
@@ -2059,7 +2057,14 @@ impl OpManager {
                 RecoveryCause::Canceled { .. } => OpStatus::Canceled,
             };
             let mut result = self.recovery_result(row, cause, applied);
-            result["rollback"] = json!("none");
+            if matches!(cause, RecoveryCause::Failed { at } if matches!(row.plan.steps.get(at), Some(PlanStep::LoadLane { .. }))) {
+                // Legacy llama-swap can evict before returning a load failure.
+                row.status = OpStatus::NeedsAttention;
+                row.recovery = Some(json!({"outcome":"needs_attention","detail":"Native load failed; verify target and prior residents before acknowledging"}));
+                result["rollback"] = json!("unverified");
+            } else {
+                result["rollback"] = json!("none");
+            }
             self.record_lifecycle_result(row, result).await;
             crate::audit::record_effects(self, row).await;
             self.persist(row).await?;
@@ -2469,7 +2474,7 @@ impl OpManager {
     ///   blocking mutations until acknowledged.
     pub async fn reconcile_interrupted(&self) -> Result<Vec<String>, OpsError> {
         let mut resolved = Vec::new();
-        for mut row in self.db.list_ops(1000).await? {
+        for mut row in self.db.unresolved_ops().await? {
             if row.status.is_terminal() {
                 continue;
             }
@@ -2578,6 +2583,8 @@ fn is_destructive(step: &PlanStep) -> bool {
             | PlanStep::ApplyEnvFile { .. }
             | PlanStep::RunHook { .. }
             | PlanStep::WriteSwapConfig { .. }
+            | PlanStep::LoadLane { .. }
+            | PlanStep::UnloadLane { .. }
             | PlanStep::LoadRouterModel { .. }
             | PlanStep::UnloadRouterModel { .. }
             | PlanStep::WriteRouterPreset { .. }
@@ -2612,6 +2619,11 @@ fn classify_interrupted(plan: &Plan, phases: &[PhaseRecord]) -> Reconciled {
         };
     }
 
+    if phases.iter().filter(forward).any(|p| {
+        p.status == PhaseStatus::Failed && matches!(plan.steps[p.index], PlanStep::LoadLane { .. })
+    }) {
+        return Reconciled::NeedsAttention("native load failed before its resident set was verified");
+    }
     let external_started = phases.iter().filter(forward).any(|p| {
         matches!(p.status, PhaseStatus::EffectPending | PhaseStatus::Done)
             && plan.steps[p.index].is_external()
@@ -2803,6 +2815,19 @@ mod reconcile_tests {
     }
 
     use PhaseStatus::{Done, EffectPending, Failed, Pending, Running};
+
+    #[test]
+    fn an_unverified_native_load_survives_restart_as_a_recovery_hold() {
+        let mut plan = plan();
+        plan.rollback.clear();
+        plan.steps = vec![PlanStep::LoadLane {
+            workload: plan.target.clone(), port: 8080, lane: "target".into(),
+            evicts: vec!["prior".into()], timeout_secs: 60,
+        }];
+        for marker in [EffectPending, Failed] {
+            assert!(matches!(classify_interrupted(&plan, &phases(&[marker])), Reconciled::NeedsAttention(_)));
+        }
+    }
 
     #[test]
     fn nothing_external_began_auto_resolves() {
