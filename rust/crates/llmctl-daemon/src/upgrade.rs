@@ -190,23 +190,43 @@ fn path_uses_install(path: &Path, install: &Path) -> Result<bool, UpgradeError> 
                 .join(name)
         }
     };
-    let mut unresolved = None;
-    for ancestor in path.ancestors() {
-        match std::fs::canonicalize(ancestor) {
-            Ok(resolved) if resolved.starts_with(&resolved_install) => return Ok(true),
-            Ok(_) => {}
-            Err(error) => {
-                unresolved.get_or_insert(error);
+    let unresolved = |error: std::io::Error| refuse(format!(
+        "cannot resolve protected install path {}: {error}; restore missing paths or aliases before restaging or gc",
+        path.display()
+    ));
+    // Follow one link at a time. A launcher can enter the install through a
+    // symlink and leave it again through the venv's interpreter symlink.
+    let mut pending = path.clone();
+    'resolve: for _ in 0..=40 {
+        let mut prefix = PathBuf::new();
+        let mut components = pending.components();
+        while let Some(component) = components.next() {
+            prefix.push(component);
+            if prefix == resolved_install {
+                return Ok(true);
+            }
+            let metadata = std::fs::symlink_metadata(&prefix).map_err(unresolved)?;
+            if metadata.is_symlink() {
+                let target = std::fs::read_link(&prefix).map_err(unresolved)?;
+                prefix.pop();
+                prefix.push(target);
+                let tail = components.as_path();
+                if !tail.as_os_str().is_empty() {
+                    prefix.push(tail);
+                }
+                pending = prefix;
+                continue 'resolve;
+            }
+            if component == std::path::Component::ParentDir {
+                prefix = std::fs::canonicalize(&prefix).map_err(unresolved)?;
+                if prefix == resolved_install {
+                    return Ok(true);
+                }
             }
         }
+        return Ok(false);
     }
-    if let Some(error) = unresolved {
-        return Err(refuse(format!(
-            "cannot resolve protected install path {}: {error}; restore missing paths or aliases before restaging or gc",
-            path.display()
-        )));
-    }
-    Ok(false)
+    Err(unresolved(std::io::Error::other("too many symbolic links")))
 }
 
 /// The package spec a recipe installs for `version` (vLLM ships as one
@@ -1772,6 +1792,23 @@ mod tests {
         let next = fixture.live.parent().unwrap().join(env_id("coder", "3.0"));
         assert!(!command_uses_install(Path::new("python"), &next, &search_path).unwrap());
         assert!(command_uses_install(Path::new("missing-python"), &next, &search_path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_launcher_protects_intermediate_venv_and_rejects_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = MigratedInstalls::new().await;
+        let root = fixture.legacy.parent().unwrap();
+        let launcher = root.join("launch");
+        symlink(fixture.live.join("bin/python"), root.join("intermediate")).unwrap();
+        symlink("intermediate", &launcher).unwrap();
+        assert!(path_uses_install(&launcher, &fixture.live).unwrap());
+        assert!(!path_uses_install(&launcher, &fixture.orphan).unwrap());
+
+        symlink("loop", root.join("loop")).unwrap();
+        assert!(path_uses_install(&root.join("loop"), &fixture.orphan).is_err());
     }
 
     #[cfg(unix)]
