@@ -227,6 +227,22 @@ async fn bridge_subcommand_relays_http_to_the_socket() {
     assert!(response.contains("\"host\":\"workstation\""), "{response}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_survives_sigpipe() {
+    let mut d = spawn_daemon();
+    d.client().health().await.expect("daemon answers before signal");
+    // A closed peer can raise SIGPIPE on a vectored socket write. Inject it
+    // directly so survival does not depend on the delayed-ACK timing race.
+    // SAFETY: this is this test's isolated daemon child, with a valid signal.
+    assert_eq!(unsafe { libc::kill(d.child.id() as libc::pid_t, libc::SIGPIPE) }, 0);
+    let health = d.client().health().await.unwrap_or_else(|error| {
+        panic!("daemon must survive SIGPIPE: {error}; exit={:?}", d.child.try_wait())
+    });
+    assert_eq!(health.host, "workstation");
+    assert!(d.child.try_wait().unwrap().is_none(), "daemon is still running");
+}
+
 // ---- batch criterion 1: a second client sees the same operation ----------
 
 #[tokio::test]
@@ -268,7 +284,7 @@ async fn second_client_sees_the_same_operation() {
 
 #[tokio::test]
 async fn interrupted_client_leaves_operation_observable() {
-    let d = spawn_daemon();
+    let mut d = spawn_daemon();
     // The admission is durable and the executor is running, but the
     // acknowledgement is delayed past the client's patience.
     d.write_faults(serde_json::json!({"admit_delay_ms": 2000, "effect_delay_ms": 800}));
@@ -295,7 +311,9 @@ async fn interrupted_client_leaves_operation_observable() {
         .client()
         .admit(admit_req(OpKind::Run, "coder", "k-lost-ack"))
         .await
-        .unwrap();
+        .unwrap_or_else(|error| {
+            panic!("same-key replay failed: {error}; daemon exit={:?}", d.child.try_wait())
+        });
     assert!(retry.replayed);
     assert_eq!(retry.operation.id, id);
 }
