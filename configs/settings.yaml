@@ -1,3 +1,7 @@
+# Historical Python helper settings, retained for data/schema compatibility.
+# llmctl-next uses its agent inventory and owns active runtime configuration.
+# The api/router sections below cannot start the retired Python servers.
+
 app:
   name: llm-mission-control
   log_level: INFO
@@ -7,10 +11,7 @@ database:
   # Override with LLMCTL_DB_URL. Default is computed with platformdirs.
   url: null
 
-# `auth_token` is the bearer token the control-plane API demands when
-# scheduler.require_auth_token is true (all routes except /health and
-# the docs). The LLMCTL_API_TOKEN environment variable overrides it, so
-# you can keep the secret out of this file.
+# Historical API fields; no Python API is started by this package.
 api:
   host: 127.0.0.1
   port: 8088
@@ -45,25 +46,10 @@ scheduler:
   require_auth_token: false
   logs_dir: null
 
-# OpenAI-compatible router/gateway. Run with `llmctl gateway`.
-#
-# Loopback by default. To expose to another machine the recommended path
-# is Tailscale Serve, which terminates TLS for you and never touches the
-# local bind:
-#
-#     tailscale serve --bg --https=9443 http://127.0.0.1:9000
-#
-# Only set `allow_public_bind: true` if you understand the LAN exposure
-# tradeoff. `auth_token` is matched verbatim against
-# `Authorization: Bearer <token>`; leave it null to disable auth on
-# loopback.
-#
-# Aliases map a logical role to a session id, profile name, or served
-# model name. Pin them with `llmctl set-alias <role> <target>` — that
-# writes to <config_dir>/router_aliases.json, leaving this file
-# untouched. The seven defaults are the spec-required roles.
+# Historical gateway aliases retained for import/export and diagnostics.
+# Use the deployed inference gateway; the Python gateway is retired.
 router:
-  enabled: true
+  enabled: false
   host: 127.0.0.1
   port: 9000
   auth_token: null

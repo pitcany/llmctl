@@ -98,11 +98,11 @@ async def test_version_none_when_unreachable():
 
 
 @pytest.mark.asyncio
-async def test_claims_process_control_and_discovery():
-    """llmctl launches `python -m sglang.launch_server` itself and watches it."""
+async def test_claims_discovery_without_process_control():
+    """Historical discovery remains usable; Rust owns process control."""
     caps = _adapter(lambda r: httpx.Response(200, json=MODELS_PAYLOAD)).capabilities()
-    assert caps["launch_process"] is True
-    assert caps["stop_process"] is True
+    assert caps["launch_process"] is False
+    assert caps["stop_process"] is False
     assert caps["discover_models"] is True
     assert caps["health_check"] is True
     assert caps["version"] is True

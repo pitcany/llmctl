@@ -2,23 +2,18 @@
 
 from __future__ import annotations
 
-import os
 import shlex
 from pathlib import Path
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 from sqlmodel import Session
 
-from llmctl.api.app import create_app
-from llmctl.config import load_settings
 from llmctl.db import get_engine, init_db
-from llmctl.schemas import BenchmarkRunRequest, ModelCreate, SessionStartRequest
+from llmctl.schemas import BenchmarkRunRequest, ModelCreate
 from llmctl.services.benchmarks import BenchmarkService
 from llmctl.services.registry import RegistryService
-from llmctl.services.sessions import SessionService
-from llmctl.services.systemd import render_api_unit, render_session_unit
+from llmctl.services.systemd import render_session_unit
 
 CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 
@@ -394,40 +389,6 @@ def test_benchmark_run_sweep(db: Session) -> None:
     assert len(BenchmarkService(db).list_results()) == 3
 
 
-def test_benchmark_delta_helpers() -> None:
-    from types import SimpleNamespace
-
-    from llmctl.tui.screens_benchmarks import BenchmarksScreen
-
-    def row(rid: str, tps: float, ttft: float, **param_overrides: object):
-        params: dict[str, object] = {"mode": "live"}
-        params.update(param_overrides)
-        return SimpleNamespace(
-            id=rid,
-            tokens_per_second=tps,
-            time_to_first_token_ms=ttft,
-            success=True,
-            kind=None,
-            parameters=params,
-            manifest={},
-        )
-
-    base = row("b", 100.0, 50.0)
-    faster = row("f", 120.0, 40.0)
-    assert "+20.0" in BenchmarksScreen._delta_tps(faster, base, False)
-    assert "-10 ms" in BenchmarksScreen._delta_ttft(faster, base, False)
-    assert "baseline" in BenchmarksScreen._delta_tps(base, base, True)
-    assert BenchmarksScreen._delta_tps(faster, None, False) == "-"
-
-    # FIXPLAN §1D: never a green delta for incomparable runs.
-    synthetic = row("s", 999.0, 1.0, mode="mock")
-    assert "n/c" in BenchmarksScreen._delta_tps(synthetic, base, False)
-    assert "n/c" in BenchmarksScreen._delta_ttft(synthetic, base, False)
-    failed = row("x", 999.0, 1.0)
-    failed.success = False
-    assert "n/c" in BenchmarksScreen._delta_tps(failed, base, False)
-
-
 def test_benchmark_mock_has_samples_and_ttft(db: Session) -> None:
     model_id = _ollama_model(db)
     result = BenchmarkService(db).run(
@@ -485,69 +446,6 @@ def _exec_start(content: str) -> list[str]:
     return shlex.split(line.removeprefix("ExecStart="))
 
 
-def test_render_api_unit_contains_execstart() -> None:
-    unit = render_api_unit(load_settings(), user=True)
-    assert unit.name == "llm-mission-control.service"
-    argv = _exec_start(unit.content)
-    assert argv[argv.index("serve") :][:3] == ["serve", "--host", "127.0.0.1"]
-    assert "WantedBy=default.target" in unit.content
-    assert any("systemctl --user" in cmd for cmd in unit.install_commands())
-
-
-def test_execstart_is_an_absolute_runnable_path() -> None:
-    """systemd does not search ~/.local/bin or a venv: a bare `llmctl` fails
-    with "Executable path is not absolute"."""
-    argv = _exec_start(render_api_unit(load_settings(), user=True).content)
-    exe = Path(argv[0])
-    assert exe.is_absolute() and os.access(exe, os.X_OK), argv
-
-
-def test_without_a_console_script_it_runs_the_module(tmp_path, monkeypatch) -> None:
-    from llmctl.services import systemd
-
-    python = tmp_path / "bin" / "python"  # a bin/ with no llmctl script in it
-    python.parent.mkdir()
-    python.touch()
-    monkeypatch.setattr(systemd.sys, "executable", str(python))
-    assert systemd.llmctl_command() == [str(python), "-m", "llmctl.main"]
-
-
-def test_render_session_unit_process_runtime_embeds_command(
-    db: Session, tmp_path: Path
-) -> None:
-    script = tmp_path / "serve.py"
-    script.write_text("print('hi')")
-    model_id = RegistryService(db).add_model(
-        ModelCreate(name="s", runtime="python_script", path=str(script))
-    ).id
-    request = SessionStartRequest(
-        model_id=model_id or "",
-        runtime="python_script",
-        gpu_mode="cpu",
-        allow_cpu=True,
-        dry_run=True,
-        force=True,
-    )
-    session = SessionService(db).start(request)
-    unit = render_session_unit(session, user=False)
-    assert unit.name.startswith("llmctl-session-")
-    assert "ExecStart=" in unit.content
-    assert "serve.py" in unit.content
-    assert "WantedBy=multi-user.target" in unit.content
-
-
-def test_render_session_unit_server_runtime_warns(db: Session) -> None:
-    model_id = _ollama_model(db)
-    request = SessionStartRequest(
-        model_id=model_id, runtime="ollama", dry_run=True, force=True
-    )
-    session = SessionService(db).start(request)
-    unit = render_session_unit(session, user=True)
-    assert any("daemon" in warning for warning in unit.warnings)
-    argv = _exec_start(unit.content)
-    assert Path(argv[0]).is_absolute() and "start" in argv, argv
-
-
 def test_render_session_unit_refuses_adopted(db: Session) -> None:
     """ADOPTED sessions have no llmctl-issued launch command; refuse loudly."""
     from llmctl.db import RuntimeName as _Rt
@@ -577,187 +475,6 @@ def test_render_session_unit_refuses_adopted(db: Session) -> None:
     schema = record_to_session(record)
     with pytest.raises(AdoptError, match="adopted"):
         render_session_unit(schema, user=True)
-
-
-def test_api_systemd_unit_returns_409_for_adopted(tmp_path: Path) -> None:
-    """API /sessions/{id}/systemd-unit returns 409 for adopted sessions."""
-    from sqlmodel import Session as DBSession
-
-    from llmctl.db import (
-        RuntimeName as _Rt,
-    )
-    from llmctl.db import (
-        SessionKind as _Kind,
-    )
-    from llmctl.db import (
-        SessionRecord,
-        SessionStatus,
-        get_engine,
-        init_db,
-        utcnow,
-    )
-
-    db_url = f"sqlite:///{tmp_path / 'systemd-adopt.db'}"
-    init_db(db_url)
-    with DBSession(get_engine(db_url)) as db:
-        record = SessionRecord(
-            runtime=_Rt.VLLM,
-            status=SessionStatus.RUNNING,
-            kind=_Kind.ADOPTED,
-            endpoint_url="http://127.0.0.1:8003",
-            port=8003,
-            served_name="llama-3.3-70b",
-            systemd_unit="vllm-tp.service",
-            adopted_at=utcnow(),
-            launch_plan={
-                "runtime": "vllm",
-                "command": [],
-                "endpoint_url": "http://127.0.0.1:8003",
-                "dry_run": False,
-            },
-        )
-        db.add(record)
-        db.commit()
-        db.refresh(record)
-        session_id = record.id
-    client = TestClient(create_app(database_url=db_url))
-    resp = client.get(f"/sessions/{session_id}/systemd-unit")
-    assert resp.status_code == 409
-    assert "adopted" in resp.json()["detail"].lower()
-
-
-def test_session_systemd_unit_endpoint(tmp_path: Path) -> None:
-    client = TestClient(create_app(database_url=f"sqlite:///{tmp_path / 'api.db'}"))
-    model = client.post(
-        "/models", json={"name": "o", "runtime": "ollama", "source": "o:latest"}
-    )
-    model_id = model.json()["id"]
-    started = client.post(
-        "/sessions/start",
-        json={"model_id": model_id, "runtime": "ollama", "dry_run": True},
-    )
-    session_id = started.json()["id"]
-    response = client.get(f"/sessions/{session_id}/systemd-unit")
-    assert response.status_code == 200
-    body = response.json()
-    assert body["name"].startswith("llmctl-session-")
-    assert "ExecStart" in body["content"]
-    assert isinstance(body["install_commands"], list)
-
-    missing = client.get("/sessions/does-not-exist/systemd-unit")
-    assert missing.status_code == 404
-
-
-def test_install_unit_dry_run_makes_no_changes() -> None:
-    from llmctl.services.systemd import install_unit, unit_install_path
-
-    unit = render_api_unit(load_settings(), user=True)
-    report = install_unit(unit, dry_run=True)
-    assert report.dry_run is True
-    assert report.written is False
-    assert report.enabled is False
-    assert any("daemon-reload" in action for action in report.actions)
-    # Nothing should have been written to disk.
-    assert not unit_install_path(unit).exists() or report.written is False
-
-
-def test_install_unit_writes_file(tmp_path: Path, monkeypatch) -> None:
-    from llmctl.services import systemd
-
-    unit = render_api_unit(load_settings(), user=True)
-    target = tmp_path / "units" / unit.name
-    monkeypatch.setattr(systemd, "unit_install_path", lambda _unit: target)
-    report = systemd.install_unit(unit, dry_run=False, enable=False)
-    assert report.written is True
-    assert target.exists()
-    assert "serve" in _exec_start(target.read_text())
-
-
-def test_benchmark_rerun_endpoint(tmp_path: Path) -> None:
-    client = TestClient(create_app(database_url=f"sqlite:///{tmp_path / 'b.db'}"))
-    model = client.post(
-        "/models", json={"name": "o", "runtime": "ollama", "source": "o:latest"}
-    )
-    model_id = model.json()["id"]
-    first = client.post(
-        "/benchmarks/run",
-        json={"model_id": model_id, "name": "smoke", "dry_run": True},
-    )
-    assert first.status_code == 201
-    benchmark_id = first.json()["id"]
-
-    rerun = client.post(f"/benchmarks/{benchmark_id}/rerun")
-    assert rerun.status_code == 200
-    assert rerun.json()["id"] != benchmark_id
-    assert len(client.get("/benchmarks").json()) == 2
-
-    missing = client.post("/benchmarks/does-not-exist/rerun")
-    assert missing.status_code == 404
-
-
-def test_benchmark_delete_endpoint(tmp_path: Path) -> None:
-    client = TestClient(create_app(database_url=f"sqlite:///{tmp_path / 'd.db'}"))
-    model = client.post(
-        "/models", json={"name": "o", "runtime": "ollama", "source": "o:latest"}
-    )
-    model_id = model.json()["id"]
-    created = client.post(
-        "/benchmarks/run",
-        json={"model_id": model_id, "name": "prune", "dry_run": True},
-    )
-    benchmark_id = created.json()["id"]
-
-    deleted = client.delete(f"/benchmarks/{benchmark_id}")
-    assert deleted.status_code == 204
-    assert client.get(f"/benchmarks/{benchmark_id}").status_code == 404
-    assert client.get("/benchmarks").json() == []
-
-    missing = client.delete("/benchmarks/does-not-exist")
-    assert missing.status_code == 404
-
-
-def test_benchmark_sweep_endpoint(tmp_path: Path) -> None:
-    client = TestClient(create_app(database_url=f"sqlite:///{tmp_path / 'sweep.db'}"))
-    model = client.post(
-        "/models", json={"name": "o", "runtime": "ollama", "source": "o:latest"}
-    )
-    model_id = model.json()["id"]
-    response = client.post(
-        "/benchmarks/sweep",
-        json={"model_id": model_id, "name": "load", "sweep": [1, 2], "dry_run": True},
-    )
-    assert response.status_code == 201
-    body = response.json()
-    assert len(body) == 2
-    assert {item["parameters"]["concurrency"] for item in body} == {1, 2}
-
-
-def test_install_systemd_all(tmp_path: Path, monkeypatch) -> None:
-    from typer.testing import CliRunner
-
-    from llmctl.cli import app as cli_app
-
-    monkeypatch.setenv("LLMCTL_CONFIG_DIR", str(CONFIGS))
-    db_url = f"sqlite:///{tmp_path / 'all.db'}"
-    monkeypatch.setenv("LLMCTL_DB_URL", db_url)
-    init_db(db_url)
-    with Session(get_engine(db_url)) as session:
-        model = RegistryService(session).add_model(
-            ModelCreate(name="o", runtime="ollama", source="o:latest")
-        )
-        SessionService(session).start(
-            SessionStartRequest(
-                model_id=model.id or "", runtime="ollama", dry_run=True, force=True
-            )
-        )
-
-    result = CliRunner().invoke(cli_app, ["install-systemd", "--all", "--dry-run"])
-    assert result.exit_code == 0
-    assert "Persisting 1 owned session" in result.stdout
-    assert "DRY RUN" in result.stdout
-    assert "llmctl-session-" in result.stdout
-
-
 
 
 # --- systemd quoting in generated session units (FIXPLAN §2.4) ------------

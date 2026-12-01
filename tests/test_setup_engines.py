@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
-from typer.testing import CliRunner
 
 from llmctl.config import Settings
 from llmctl.services import engines as eng
@@ -132,63 +131,6 @@ def test_ollama_uses_its_installer_and_needs_sudo(tmp_path) -> None:
         "ollama", settings=_settings(tmp_path), deps=_deps(which=lambda b: "/usr/local/bin/ollama")
     )
     assert "already installed" in found.steps[0] and not found.steps[1:]
-
-
-def test_run_setup_records_the_engine_and_runtime_config_picks_it_up(tmp_path) -> None:
-    settings = _settings(tmp_path)
-    plan = eng.plan_setup("vllm", settings=settings, deps=_deps())
-    calls: list[list[str]] = []
-
-    def run(argv):
-        calls.append(list(argv))
-        return subprocess.CompletedProcess(argv, 0, "0.30.0", "")
-
-    def stream(argv):
-        calls.append(list(argv))
-        Path(plan.record["binary"]).parent.mkdir(parents=True, exist_ok=True)
-        Path(plan.record["binary"]).write_text("#!/bin/sh\n")
-        Path(plan.record["binary"]).chmod(0o755)
-        return 0
-
-    record = eng.run_setup(plan, settings=settings, deps=_deps(run=run, stream=stream))
-
-    assert record["version"] == "0.30.0"
-    assert calls[0][:2] == ["/usr/bin/uv", "venv"]
-    written = yaml.safe_load((tmp_path / "cfg" / "engines.yaml").read_text())
-    assert written["vllm"]["binary"] == plan.record["binary"]
-    # No settings.yaml edit needed: the scheduler sees the installed binary.
-    assert settings.runtime_config("vllm").binary == plan.record["binary"]
-    # ... and an explicit settings.yaml entry still wins.
-    settings.runtimes["vllm"] = type(settings.runtime_config("vllm"))(binary="/custom/vllm")
-    assert settings.runtime_config("vllm").binary == "/custom/vllm"
-    statuses = {s.engine: s for s in eng.engine_statuses(settings)}
-    assert statuses["vllm"].source == "llmctl" and statuses["vllm"].version == "0.30.0"
-
-
-def test_a_failing_step_is_a_setup_error_with_the_output(tmp_path) -> None:
-    settings = _settings(tmp_path)
-    plan = eng.plan_setup("vllm", settings=settings, deps=_deps())
-    deps = _deps(run=lambda argv: subprocess.CompletedProcess(argv, 1, "", "no python 3.12"))
-    with pytest.raises(eng.SetupError, match="no python 3.12"):
-        eng.run_setup(plan, settings=settings, deps=deps)
-    assert not (tmp_path / "cfg" / "engines.yaml").exists()
-
-
-def test_cli_setup_lists_engines_and_dry_runs(tmp_path, monkeypatch) -> None:
-    from llmctl.cli import app
-
-    monkeypatch.setenv("LLMCTL_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("LLMCTL_DATA_DIR", str(tmp_path / "data"))
-    runner = CliRunner()
-    listing = runner.invoke(app, ["setup"])
-    assert listing.exit_code == 0, listing.output
-    for engine in eng.ENGINE_NAMES:
-        assert engine in listing.output
-    dry = runner.invoke(app, ["setup", "vllm", "--dry-run"])
-    assert dry.exit_code == 0, dry.output
-    assert "uv venv" in dry.output or "-m venv" in dry.output
-    assert "nothing was done" in dry.output.lower()
-    assert not (tmp_path / "data" / "engines").exists()
 
 
 def test_launcher_python_root_falls_back_to_the_vllm_env_setup_made(tmp_path, monkeypatch) -> None:
@@ -433,36 +375,6 @@ def test_the_default_version_probe_has_a_timeout(monkeypatch) -> None:
     assert seen["timeout"] == eng.VERSION_TIMEOUT_S
 
 
-def test_a_binary_that_cannot_run_is_not_recorded(tmp_path) -> None:
-    """The prebuilt llama.cpp needs glibc 2.38; on an older box say so, record nothing."""
-    settings = _settings(tmp_path)
-    releases = [{"tag_name": "b1", "assets": _ASSETS}]
-    plan = eng.plan_setup(
-        "llama_cpp", settings=settings, deps=_deps(fetch_json=lambda url: releases)
-    )
-    binary = Path(plan.record["binary"])
-
-    def download(url, dest):
-        import tarfile
-
-        src = tmp_path / "pkg" / "build" / "bin"
-        src.mkdir(parents=True, exist_ok=True)
-        (src / "llama-server").write_text("#!/bin/sh\n")
-        with tarfile.open(dest, "w:gz") as tar:
-            tar.add(src.parent, arcname="build")
-
-    glibc = "llama-server: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.38' not found"
-    deps = _deps(
-        download=download,
-        run=lambda argv: subprocess.CompletedProcess(argv, 1, "", glibc),
-    )
-    with pytest.raises(eng.SetupError, match="newer glibc") as err:
-        eng.run_setup(plan, settings=settings, deps=deps)
-    assert "llmctl setup llama.cpp --from-source" in str(err.value)
-    assert binary.exists()  # unpacked, so the operator can inspect it
-    assert not (tmp_path / "cfg" / "engines.yaml").exists()
-
-
 # --- llama.cpp from source ------------------------------------------------------------
 
 _TOOLS = {"git": "/usr/bin/git", "cmake": "/usr/bin/cmake", "g++": "/usr/bin/g++"}
@@ -556,78 +468,6 @@ def _fake_build(plan, ran=None, *, binary_runs=True):
     return stream, run
 
 
-def test_run_setup_builds_aside_and_moves_the_build_into_place(tmp_path) -> None:
-    settings = _settings(tmp_path)
-    plan = eng.plan_setup("llama_cpp", settings=settings, deps=_source_deps(), from_source=True)
-    stage = Path(plan.commands[0][-1])
-    stage.mkdir(parents=True)
-    (stage / "stale").write_text("from a failed build")
-    src = stage.with_name("src")
-    (src / "build" / "bin").mkdir(parents=True)
-    (src / "build" / "bin" / "llama-server").write_text("old")
-    ran: list[list[str]] = []
-    stream, run = _fake_build(plan, ran)
-    record = eng.run_setup(plan, settings=settings, deps=_source_deps(stream=stream, run=run))
-    assert ran == plan.commands
-    assert record["binary"] == str(src / "build" / "bin" / "llama-server")
-    assert Path(record["binary"]).read_text() == "new"
-    assert not stage.exists()
-    saved = yaml.safe_load((tmp_path / "cfg" / "engines.yaml").read_text())
-    assert saved["llama_cpp"]["flavour"] == "source, CUDA sm 120"
-
-
-def test_a_new_build_that_does_not_run_leaves_the_installed_one(tmp_path) -> None:
-    settings = _settings(tmp_path)
-    plan = eng.plan_setup("llama_cpp", settings=settings, deps=_source_deps(), from_source=True)
-    installed = Path(plan.record["binary"])
-    installed.parent.mkdir(parents=True)
-    installed.write_text("old")
-    stream, run = _fake_build(plan, binary_runs=False)
-    with pytest.raises(eng.SetupError, match="left in place"):
-        eng.run_setup(plan, settings=settings, deps=_source_deps(stream=stream, run=run))
-    assert installed.read_text() == "old"
-
-
-def test_a_failed_build_records_nothing_and_keeps_the_install(tmp_path) -> None:
-    settings = _settings(tmp_path)
-    plan = eng.plan_setup("llama_cpp", settings=settings, deps=_source_deps(), from_source=True)
-    installed = Path(plan.record["binary"])
-    installed.parent.mkdir(parents=True)
-    installed.write_text("old")
-    deps = _source_deps(stream=lambda argv: 2 if argv[:2] == ["cmake", "--build"] else 0)
-    with pytest.raises(eng.SetupError, match="exit 2"):
-        eng.run_setup(plan, settings=settings, deps=deps)
-    assert not (tmp_path / "cfg" / "engines.yaml").exists()
-    assert installed.read_text() == "old"
-
-
-def test_a_linker_from_another_toolchain_is_kept_out_of_the_build(tmp_path) -> None:
-    tools = {**_TOOLS, "c++": "/usr/bin/c++", "ld": "/home/linuxbrew/.linuxbrew/bin/ld"}
-    settings = _settings(tmp_path)
-    plan = eng.plan_setup(
-        "llama_cpp", settings=settings, deps=_source_deps(which=tools.get), from_source=True
-    )
-    assert plan.env["PATH"].startswith("/usr/bin:")
-    assert any("links with its own linker" in step for step in plan.steps)
-    seen: list[str] = []
-
-    def stream(argv, env=None):
-        seen.append(env["PATH"] if env else "")
-        if argv[:2] == ["cmake", "--build"]:
-            built = Path(plan.commands[0][-1]) / "build" / "bin" / "llama-server"
-            built.parent.mkdir(parents=True)
-            built.write_text("")
-        return 0
-
-    deps = _source_deps(
-        which=tools.get,
-        stream=stream,
-        run=lambda argv: subprocess.CompletedProcess(argv, 0, "version: 1\n", ""),
-    )
-    eng.run_setup(plan, settings=settings, deps=deps)
-    assert seen and all(path.startswith("/usr/bin:") for path in seen)
-
-
 def test_the_system_linker_needs_no_path_change(tmp_path) -> None:
     tools = {**_TOOLS, "c++": "/usr/bin/c++", "ld": "/usr/bin/ld"}
     plan = eng.plan_setup(
@@ -659,24 +499,3 @@ def test_a_release_without_builds_is_reported_not_skipped(tmp_path) -> None:
         "llama_cpp", settings=_settings(tmp_path), deps=_deps(fetch_json=lambda url: releases)
     )
     assert plan.problem and "b2 has no downloadable builds" in plan.problem
-
-
-def test_a_failed_swap_puts_the_old_install_back(tmp_path, monkeypatch) -> None:
-    settings = _settings(tmp_path)
-    plan = eng.plan_setup("llama_cpp", settings=settings, deps=_source_deps(), from_source=True)
-    installed = Path(plan.record["binary"])
-    installed.parent.mkdir(parents=True)
-    installed.write_text("old")
-    stream, run = _fake_build(plan)
-    real_rename = Path.rename
-
-    def rename(self, target):
-        if self.name == "src.new":
-            raise OSError("disk full")
-        return real_rename(self, target)
-
-    monkeypatch.setattr(Path, "rename", rename)
-    with pytest.raises(OSError, match="disk full"):
-        eng.run_setup(plan, settings=settings, deps=_source_deps(stream=stream, run=run))
-    assert installed.read_text() == "old"
-    assert not installed.parents[2].with_name("src.old").exists()

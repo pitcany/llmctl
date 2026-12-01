@@ -7,13 +7,9 @@ import json
 
 import httpx
 import pytest
-from typer.testing import CliRunner
 
 from llmctl.adapters.ollama import OllamaAdapter
-from llmctl.cli import app as cli_app
 from llmctl.schemas import AdapterStatus, HealthState
-
-runner = CliRunner()
 
 
 def _factory(handler):
@@ -137,22 +133,3 @@ def _patch_router(monkeypatch: pytest.MonkeyPatch, adapter: OllamaAdapter) -> No
     monkeypatch.setattr(
         router_mod.RuntimeRouter, "get_adapter", lambda self, runtime: adapter
     )
-
-
-def test_cli_pull_prints_progress(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    monkeypatch.setenv("LLMCTL_DB_URL", f"sqlite:///{tmp_path / 'pull.sqlite3'}")
-    _patch_router(monkeypatch, _FakePullAdapter(HealthState.OK))
-    result = runner.invoke(cli_app, ["pull", "qwen3:32b"])
-    assert result.exit_code == 0
-    assert "pulling manifest" in result.output
-    assert "50%" in result.output
-    # pull registers the model itself now; no "run llmctl scan" follow-up.
-    assert "Added" in result.output
-    assert "llmctl scan" not in result.output
-
-
-def test_cli_pull_failure_exits_nonzero(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    monkeypatch.setenv("LLMCTL_DB_URL", f"sqlite:///{tmp_path / 'pull2.sqlite3'}")
-    _patch_router(monkeypatch, _FakePullAdapter(HealthState.DEGRADED))
-    result = runner.invoke(cli_app, ["pull", "nope:latest"])
-    assert result.exit_code == 1

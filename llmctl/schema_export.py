@@ -1,10 +1,7 @@
 """llmctl's vocabularies and models as one JSON document.
 
-``llmctl schema`` and ``GET /schema`` serve :func:`build_schema` so a script
-or an agent can read every state name, the session transition table, the
-phase renderings and the API models from the running version instead of
-from this source tree. The enums are the source of truth; nothing here is
-hand-maintained.
+This data helper describes historical Python records for analysis. It is not
+a serving API; current protocol schemas live in the Rust client crate.
 """
 
 from __future__ import annotations
@@ -71,8 +68,6 @@ def _sorted(statuses: frozenset[SessionStatus]) -> list[str]:
 
 def build_schema() -> dict[str, Any]:
     """The schema document; see the module docstring for who reads it."""
-    from llmctl.api.routes_swap import SwapJobDetail, SwapJobSummary, SwapList
-
     models = {
         model.__name__: model.model_json_schema()
         for model in (
@@ -81,9 +76,6 @@ def build_schema() -> dict[str, Any]:
             SessionStartRequest,
             LaunchPlan,
             Model,
-            SwapJobSummary,
-            SwapJobDetail,
-            SwapList,
         )
     }
     return {

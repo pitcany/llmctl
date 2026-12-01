@@ -163,9 +163,10 @@ def test_strata_request_parameters_cannot_pick_the_script_or_leak_a_key(
 
 
 @pytest.mark.parametrize("adapter_cls", [SGLangAdapter, FreeTokenAdapter, StrataAdapter])
-def test_adapters_can_launch_and_stop(adapter_cls) -> None:
+def test_adapters_report_lifecycle_as_retired(adapter_cls) -> None:
     caps = adapter_cls().capabilities()
-    assert caps["launch_process"] and caps["stop_process"] and caps["logs"]
+    assert not caps["launch_process"] and not caps["stop_process"]
+    assert caps["logs"]
 
 
 @pytest.mark.parametrize("adapter_cls", [SGLangAdapter, FreeTokenAdapter])

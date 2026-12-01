@@ -1,4 +1,4 @@
-//! `llmctl-next` — CLI for the Rust successor control plane (dev stage).
+//! `llmctl-next` — the canonical CLI, TUI and host daemon.
 //! Clients never start engines directly: everything mutating goes through
 //! the daemon's local API over the Unix socket; a missing daemon is a
 //! distinct error, never a silent fallback.
@@ -30,7 +30,7 @@ mod tui_cmd;
 #[command(
     name = "llmctl-next",
     version,
-    about = "llmctl successor control plane (Rust, dev stage) — talks to the local daemon over a Unix socket"
+    about = "Manage local and enrolled LLM hosts through the Rust control-plane daemon"
 )]
 struct Cli {
     /// Control socket path (default: <data-dir>/control.sock)

@@ -9,12 +9,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-import pytest
-from typer.testing import CliRunner
-
-from llmctl.cli import app
 from llmctl.config import ManagedUnitConfig
-from llmctl.services.systemd import install_unit, launcher_path, render_vllm_unit
+from llmctl.services.systemd import launcher_path, render_vllm_unit
 
 
 def test_the_shipped_launcher_exists_and_is_executable() -> None:
@@ -51,40 +47,3 @@ def test_render_vllm_unit_warns_when_the_marker_would_refuse_it(tmp_path: Path) 
     )
     rendered = render_vllm_unit(unit, user_name="alice", launcher=Path("/opt/vllm-launcher.sh"))
     assert rendered.warnings and "launcher_marker" in rendered.warnings[0]
-
-
-def test_install_dry_run_for_a_system_unit_writes_nothing(tmp_path: Path) -> None:
-    unit = render_vllm_unit(
-        ManagedUnitConfig(unit_name="vllm-tp", env_file_path=tmp_path / "e"),
-        user_name="alice",
-        launcher=Path("/opt/vllm-launcher.sh"),
-    )
-    report = install_unit(unit, dry_run=True)
-    assert report.written is False and report.dry_run is True
-    assert report.unit_path == "/etc/systemd/system/vllm-tp.service"
-    assert report.actions[0] == "sudo tee /etc/systemd/system/vllm-tp.service"
-    assert "sudo systemctl daemon-reload" in report.actions
-
-
-def test_cli_install_vllm_unit_defaults_to_a_dry_run(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    monkeypatch.setenv("LLMCTL_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    monkeypatch.delenv("AI_HOME", raising=False)
-    monkeypatch.delenv("LLMCTL_VLLM_ENV_FILE", raising=False)
-
-    res = CliRunner().invoke(app, ["install-vllm-unit"], env={"COLUMNS": "200"})
-
-    assert res.exit_code == 0, res.output
-    assert "DRY RUN" in res.output
-    assert str(launcher_path()) in res.output
-    assert str(tmp_path / "state" / "llmctl" / "units" / "vllm-engine.env") in res.output
-    assert "--no-dry-run" in res.output
-
-
-def test_cli_install_vllm_unit_rejects_an_unknown_role(monkeypatch, tmp_path) -> None:
-    monkeypatch.setenv("LLMCTL_CONFIG_DIR", str(tmp_path / "cfg"))
-    res = CliRunner().invoke(app, ["install-vllm-unit", "--role", "nope"])
-    assert res.exit_code == 2
-    assert "nope" in res.output and "vllm-engine" in res.output

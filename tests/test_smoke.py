@@ -6,7 +6,6 @@ from pathlib import Path
 
 from sqlmodel import inspect
 
-from llmctl.api.app import create_app
 from llmctl.config import load_model_dirs, load_profiles, load_settings
 from llmctl.db import get_engine, init_db
 from llmctl.services.router import RuntimeRouter
@@ -62,18 +61,3 @@ def _collect_route_paths(routes: object) -> set[str]:
         if original is not None and hasattr(original, "routes"):
             paths |= _collect_route_paths(original.routes)
     return paths
-
-
-def test_api_app_routes(tmp_path: Path) -> None:
-    app = create_app(database_url=f"sqlite:///{tmp_path / 'api.sqlite3'}")
-    routes = _collect_route_paths(app.routes)
-    assert "/health" in routes
-    assert "/models" in routes
-    assert "/models/{model_id}" in routes
-    assert "/sessions" in routes
-    assert "/sessions/start" in routes
-    assert "/sessions/{session_id}/stop" in routes
-    assert "/sessions/{session_id}/restart" in routes
-    assert "/gpus" in routes
-    assert "/benchmarks" in routes
-    assert "/benchmarks/run" in routes

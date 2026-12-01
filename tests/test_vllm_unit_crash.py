@@ -71,27 +71,3 @@ def _adapter(tmp_path: Path, show_outputs: list[str]):
 
 def _spec() -> VLLMLaunchSpec:
     return VLLMLaunchSpec(model="m", served_name="m", port=8003)
-
-
-def test_a_crashed_unit_ends_the_wait_with_the_reason(tmp_path: Path) -> None:
-    adapter, sleeps = _adapter(
-        tmp_path,
-        [
-            "ActiveState=active\nSubState=running\nNRestarts=0\n",  # before the restart
-            "ActiveState=activating\nSubState=start\nNRestarts=0\n",  # still loading
-            "ActiveState=activating\nSubState=auto-restart\nNRestarts=0\n",  # died
-        ],
-    )
-    result = adapter.restart_with_spec(_spec(), timeout_s=900, poll_interval_s=3)
-    assert result.ready is False
-    assert "about to restart it" in (result.error or "")
-    assert len(sleeps) <= 3, "kept waiting after the unit was known dead"
-
-
-def test_restarts_from_before_the_swap_are_not_a_crash(tmp_path: Path) -> None:
-    adapter, _ = _adapter(
-        tmp_path, ["NRestarts=2\n"] + ["ActiveState=activating\nNRestarts=2\n"] * 50
-    )
-    result = adapter.restart_with_spec(_spec(), timeout_s=60, poll_interval_s=3)
-    assert result.ready is False
-    assert "did not become ready within 60s" in (result.error or "")

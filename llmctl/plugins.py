@@ -1,49 +1,7 @@
-"""Plugin seam: how a host-specific package extends llmctl.
+"""Historical plugin metadata for optional data helpers.
 
-llmctl's core knows the engines (vLLM, llama.cpp, Ollama, LM Studio,
-SGLang), GPUs, presets, sessions and systemd units. Anything tied to one
-particular machine's stack — a Docker container that must be stopped before
-vLLM claims the GPUs, an agent framework whose config is checked after a
-launch, a router whose config file lists extra servers, a model lab with
-its own CLI verb — lives in a *plugin* package and registers through this
-module.
-
-A plugin is a distribution with an entry point in the ``llmctl.plugins``
-group whose target is a ``register(registry)`` callable::
-
-    [project.entry-points."llmctl.plugins"]
-    mystack = "llmctl_mystack:register"
-
-``register`` receives the :class:`PluginRegistry` and appends to its lists.
-Every extension point is optional and every list may stay empty: with no
-plugins installed llmctl behaves as a plain control plane.
-
-Extension points
-----------------
-
-* :class:`Companion` — a service that holds GPU memory and is stopped
-  before a vLLM launch, then started again once vLLM is ready (or on
-  rollback). systemd units are already covered by
-  ``managed_units.fleet``; companions cover everything else (containers,
-  user services, remote hooks).
-* :class:`PostStartCheck` — runs once the launched model answers; returns
-  a status the CLI prints. Must never mutate anything.
-* :data:`LaneSource` — returns extra :class:`~llmctl.services.lanes.Lane`
-  rows for ``llmctl run`` (servers with their own start script and unit).
-* :data:`CommandHook` — adds Typer commands to the ``llmctl`` app.
-* :data:`DoctorHook` — returns extra ``llmctl doctor`` findings
-  (:class:`~llmctl.services.doctor.DoctorCheck`). Read-only, like doctor.
-* :data:`StatusHook` — returns a Rich renderable (a string is read as Rich
-  markup; escape untrusted text) that ``llmctl status``
-  prints after the units table (not part of ``--json``).
-* :class:`TuiScreen` — a Textual screen ``llmctl tui`` installs next to its
-  own: a key to show it, a line in the help and the palette, and (``start``)
-  optionally the screen the TUI opens on.
-
-``LLMCTL_PLUGINS=none`` disables plugin discovery (tests, debugging); a
-plugin that fails to import is reported on stderr and skipped so one broken
-package cannot take the CLI down.
-"""
+The canonical Rust CLI/TUI does not discover Python command, companion or
+Textual hooks. SystemdCompanion lifecycle methods are retired."""
 
 from __future__ import annotations
 
@@ -235,20 +193,16 @@ class SystemdCompanion:
         return self.systemctl
 
     def stop(self, *, logger: Logger) -> bool | None:
-        runner = self._runner()
-        if not runner.is_active(self.unit, user=self.user):
-            return None
-        result = runner.stop(self.unit, user=self.user)
-        if result.ok:
-            logger(f"  stopped {self.unit}")
-            return True
-        logger(f"  FAILED to stop {self.unit}: {result.stderr.strip() or result.stdout.strip()}")
-        return False
+        """Retired Python lifecycle entrypoint; use llmctl-next."""
+        from llmctl.retired import refuse
+
+        refuse('SystemdCompanion.stop')
 
     def start(self, *, logger: Logger) -> bool:
-        ok = bool(self._runner().start(self.unit, user=self.user).ok)
-        logger(f"  started {self.unit} again" if ok else f"  could not start {self.unit}")
-        return ok
+        """Retired Python lifecycle entrypoint; use llmctl-next."""
+        from llmctl.retired import refuse
+
+        refuse('SystemdCompanion.start')
 
     def describe(self) -> str:
         return f"stops {self.unit} (to free VRAM)"

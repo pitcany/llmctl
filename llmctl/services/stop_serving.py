@@ -1,22 +1,11 @@
-"""``llmctl stop`` without a session ID: stop what is serving.
-
-``run`` starts one of three things: the vLLM unit on a preset, a router lane
-(a systemd user unit), or a process llmctl starts itself (llama.cpp and the
-other session engines). ``stop`` with no ID, or with a name from ``llmctl
-ls``, stops the same three, so the operator never has to look up an ID.
-Ollama and LM Studio models are left alone: their servers unload on their own.
-"""
+"""Read-only views of historical serving state. Python stop orchestration is retired."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
-from llmctl.db import SessionStatus
 from llmctl.services.lanes import Gpus, format_gpus
-from llmctl.services.op_lock import gpu_operation_lock, handed_off
 
 
 @dataclass(frozen=True)
@@ -119,86 +108,3 @@ def pick(items: list[Serving], name: str) -> list[Serving]:
     # never stop several sessions that happen to share a first character.
     prefixed = [i for i in items if i.kind == "session" and i.ref.startswith(name)]
     return prefixed if len(prefixed) == 1 else []
-
-
-def _run_stop_cmd(argv: Sequence[str]) -> bool:
-    from llmctl.services.lane_swap import LaneSwapDeps
-
-    return LaneSwapDeps().run_quiet(argv) == 0
-
-
-@dataclass
-class StopDeps:
-    """Side-effect seams; the defaults act on the real machine."""
-
-    stop_vllm: Callable[[str], bool]
-    stop_lane: Callable[[str], bool]
-    stop_session: Callable[[str], bool]
-    #: Runs a unitless lane's ``stop_cmd``; True when it exits 0.
-    run_cmd: Callable[[Sequence[str]], bool] = _run_stop_cmd
-
-
-def stop_items(
-    items: list[Serving], deps: StopDeps, *, settings: Any = None,
-    refresh: Callable[[], list[Serving]] | None = None,
-) -> list[tuple[Serving, bool]]:
-    """Stop each item; returns ``(item, stopped)`` pairs in order."""
-
-    with gpu_operation_lock(
-        purpose=f"stop {len(items)} serving item(s)", interface="llmctl", settings=settings,
-    ):
-        current = None
-        if refresh is not None:
-            current = refresh()
-        elif settings is not None:
-            from llmctl.services.lanes import gather_state
-
-            current = serving_now(gather_state(settings))
-        results = []
-        for item in items:
-            if current is not None and item not in current:
-                # A unit may now serve another model. Never stop its replacement
-                # based on the preview that preceded lock acquisition.
-                results.append((item, False))
-                continue
-            fn = {"vllm": deps.stop_vllm, "lane": deps.stop_lane, "session": deps.stop_session}[
-                item.kind
-            ]
-            try:
-                if item.cmd:
-                    with handed_off() if item.handoff else nullcontext():
-                        ok = bool(deps.run_cmd(item.cmd))
-                else:
-                    ok = bool(fn(item.ref))
-            except Exception:  # noqa: BLE001 - reported as not stopped
-                ok = False
-            results.append((item, ok))
-        return results
-
-
-def real_deps(settings: Any) -> StopDeps:
-    """Stops through systemd and the session service."""
-    from llmctl.adapters.vllm_systemd import VLLMSystemdAdapter
-    from llmctl.services.lane_swap import LaneSwapDeps, stop_user_unit
-
-    def stop_vllm(unit: str) -> bool:
-        adapter = VLLMSystemdAdapter(config=settings.managed_units.vllm_engine)
-        adapter.stop()
-        return not adapter.is_active()
-
-    def stop_session(session_id: str) -> bool:
-        from sqlmodel import Session
-
-        from llmctl.db import get_engine, init_db
-        from llmctl.services.sessions import SessionService
-
-        init_db(settings.database_url)
-        with Session(get_engine(settings.database_url)) as db:
-            session = SessionService(db, settings).stop(session_id)
-        return session is not None and session.status == SessionStatus.STOPPED
-
-    return StopDeps(
-        stop_vllm=stop_vllm,
-        stop_lane=lambda unit: stop_user_unit(unit, LaneSwapDeps()),
-        stop_session=stop_session,
-    )

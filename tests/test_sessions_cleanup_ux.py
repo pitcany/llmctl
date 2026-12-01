@@ -19,48 +19,6 @@ from sqlmodel import Session
 
 from llmctl.db import RuntimeName, SessionRecord, SessionStatus, get_engine, init_db
 from llmctl.services.health import HealthService
-from llmctl.tui.screens_sessions import SessionsScreen
-
-
-def test_cleanup_notification_says_nothing_was_removed() -> None:
-    """The `c` action must not imply it deleted rows — it does not."""
-    captured: dict[str, Any] = {}
-
-    class _App:
-        def notify(self, message: str, **kw: Any) -> None:
-            captured["message"] = message
-
-    class _Screen(SessionsScreen):
-        """Test double: Textual's `app` is a read-only property, so shadow it."""
-
-        def __init__(self) -> None:
-            self._stub_app = _App()
-
-        @property
-        def app(self) -> Any:  # type: ignore[override]
-            return self._stub_app
-
-        def refresh_data(self) -> None:
-            captured["refreshed"] = True
-
-    _Screen()._after_cleanup(
-        {"dead_marked": 2, "freed_ports": [8000], "stale_removed": 0}
-    )
-    msg = captured["message"]
-    assert "No records removed" in msg
-    assert "shift+C" in msg
-    assert captured["refreshed"] is True
-
-
-def test_purge_binding_is_registered() -> None:
-    """shift+C must exist, or the cleanup message points at nothing."""
-    keys = {b.key for b in SessionsScreen.BINDINGS}
-    assert "C" in keys
-    assert "c" in keys
-    actions = {b.key: b.action for b in SessionsScreen.BINDINGS}
-    assert actions["C"] == "purge_stale"
-    assert actions["c"] == "cleanup"
-    assert hasattr(SessionsScreen, "action_purge_stale")
 
 
 def _db_with(tmp_path: Path, *records: SessionRecord) -> Session:

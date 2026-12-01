@@ -2,20 +2,15 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
-from typer.testing import CliRunner
 
 from llmctl.adapters.llama_cpp import LlamaCppAdapter
 from llmctl.adapters.lmstudio import LMStudioAdapter
 from llmctl.adapters.ollama import OllamaAdapter
 from llmctl.adapters.python_script import PythonScriptAdapter
-from llmctl.cli import app
 from llmctl.config import RuntimeConfig
-
-runner = CliRunner()
 
 CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 
@@ -38,13 +33,14 @@ def test_capability_honesty_per_adapter() -> None:
     assert not lmstudio["delete_model"] and not lmstudio["launch_process"]
 
     llama = LlamaCppAdapter(RuntimeConfig()).capabilities()
-    assert llama["launch_process"] and llama["stop_process"] and llama["logs"]
+    assert not llama["launch_process"] and not llama["stop_process"]
+    assert llama["logs"]
     assert llama["version"] and llama["discover_models"]
     assert not llama["delete_model"]
 
     script = PythonScriptAdapter(RuntimeConfig()).capabilities()
     assert not script["discover_models"]  # no filesystem discovery for scripts
-    assert script["launch_process"]
+    assert not script["launch_process"]
 
 
 def test_capability_keys_are_stable() -> None:
@@ -112,37 +108,6 @@ def test_runtime_inventory_degrades_on_probe_errors(monkeypatch) -> None:
     assert rows[0]["loaded"] is None
 
 
-def test_runtimes_json_is_parseable(isolated_env) -> None:
-    result = runner.invoke(app, ["runtimes", "--json"])
-    assert result.exit_code == 0, result.output
-    rows = json.loads(result.output)
-    names = {row["runtime"] for row in rows}
-    assert {"vllm", "llama_cpp", "lmstudio", "ollama", "python_script"} <= names
-    for row in rows:
-        assert set(row) >= {"runtime", "state", "version", "capabilities", "loaded"}
-
-
-def test_runtimes_inspect_unknown_is_usage_error(isolated_env) -> None:
-    result = runner.invoke(app, ["runtimes", "inspect", "nope"])
-    assert result.exit_code == 2
-
-
-def test_models_and_sessions_json(isolated_env) -> None:
-    result = runner.invoke(app, ["model", "list", "--json"])
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output) == []
-
-    # The deprecated spelling still works; its note goes to stderr only.
-    result = runner.invoke(app, ["models", "--json"])
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout) == []
-    assert "model list" in result.stderr
-
-    result = runner.invoke(app, ["sessions", "--no-fresh", "--json"])
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output) == []
-
-
 def test_doctor_reports_sections(isolated_env) -> None:
     from llmctl.config import load_settings
     from llmctl.services.doctor import run_doctor
@@ -183,12 +148,6 @@ def test_doctor_flags_port_collisions(isolated_env, tmp_path) -> None:
     report = run_doctor(settings)
     assert not report["ok"]
     assert any(c["name"] == "port-collisions" for c in report["failures"])
-
-
-def test_doctor_json_exit_code(isolated_env) -> None:
-    result = runner.invoke(app, ["doctor", "--json"])
-    report = json.loads(result.output)
-    assert result.exit_code == (0 if report["ok"] else 1)
 
 
 def test_doctor_flags_orphan_discoveries(isolated_env) -> None:

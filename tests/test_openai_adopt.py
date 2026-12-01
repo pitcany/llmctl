@@ -4,21 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import httpx
 import pytest
-import respx
-from fastapi.testclient import TestClient
 from sqlmodel import Session
 
-from llmctl.api.gateway import create_gateway_app
-from llmctl.config import RouterSettings, Settings
+from llmctl.config import Settings
 from llmctl.db import (
     RuntimeName,
     SessionKind,
     SessionStatus,
     get_engine,
     init_db,
-    utcnow,
 )
 from llmctl.schemas import SessionStartRequest
 from llmctl.services.scheduler import SchedulerError, SchedulerService
@@ -80,83 +75,3 @@ def test_scheduler_records_openai_refusal_without_raising(tmp_path: Path) -> Non
         with pytest.raises(SchedulerError, match="adopt-only"):
             scheduler.validate(plan, force=False, dry_run=False)
         scheduler.validate(plan, force=True, dry_run=False)  # must not raise
-
-
-def test_api_plan_route_previews_openai_refusal(tmp_path: Path) -> None:
-    from fastapi.testclient import TestClient
-
-    from llmctl.api.app import create_app
-
-    client = TestClient(
-        create_app(database_url=f"sqlite:///{tmp_path / 'planapi.sqlite3'}")
-    )
-    response = client.post(
-        "/sessions/plan",
-        json={"model_id": "whatever", "runtime": "openai"},
-    )
-    assert response.status_code == 200
-    assert any("adopt-only" in r for r in response.json()["refusal_reasons"])
-
-
-def test_forced_openai_start_fails_cleanly(tmp_path: Path) -> None:
-    """--force past the refusal must record FAILED, not crash on KeyError."""
-    from llmctl.db import ModelRecord
-
-    url = f"sqlite:///{tmp_path / 'forced.sqlite3'}"
-    init_db(url)
-    with Session(get_engine(url)) as db:
-        model = ModelRecord(name="remote", runtime=RuntimeName.OPENAI, source="remote")
-        db.add(model)
-        db.commit()
-        db.refresh(model)
-        service = SessionService(db)
-        session = service.start(
-            SessionStartRequest(
-                model_id=model.id,
-                runtime=RuntimeName.OPENAI,
-                dry_run=False,
-                force=True,
-            )
-        )
-        assert session.status == SessionStatus.FAILED
-        assert session.error is not None and "no launch adapter" in session.error
-
-
-def test_gateway_routes_to_openai_adopted_session(tmp_path: Path) -> None:
-    db_url = f"sqlite:///{tmp_path / 'gateway.sqlite3'}"
-    init_db(db_url)
-    settings = Settings()
-    settings.database.url = db_url
-    settings.paths.config_dir = tmp_path / "cfg"
-    settings.paths.config_dir.mkdir(exist_ok=True)
-    settings.router = RouterSettings(aliases={})
-
-    from llmctl.db import SessionRecord
-
-    with Session(get_engine(db_url)) as db:
-        db.add(
-            SessionRecord(
-                runtime=RuntimeName.OPENAI,
-                status=SessionStatus.RUNNING,
-                kind=SessionKind.ADOPTED,
-                endpoint_url="http://100.71.53.54:8080",
-                health_url="http://100.71.53.54:8080/v1/models",
-                port=8080,
-                served_name="mac-qwen-235b",
-                adopted_at=utcnow(),
-                started_at=utcnow(),
-            )
-        )
-        db.commit()
-
-    client = TestClient(create_gateway_app(settings, database_url=db_url))
-    with respx.mock(assert_all_called=True) as router:
-        router.post("http://100.71.53.54:8080/v1/chat/completions").mock(
-            return_value=httpx.Response(200, json={"choices": [{"index": 0}]})
-        )
-        response = client.post(
-            "/v1/chat/completions",
-            json={"model": "mac-qwen-235b", "messages": [{"role": "user", "content": "hi"}]},
-        )
-    assert response.status_code == 200
-    assert response.headers["x-llmctl-route"] == "explicit"

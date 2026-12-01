@@ -1386,10 +1386,43 @@ pub struct SwapPrediction {
     pub already_loaded: bool,
 }
 
-/// Predict a lane swap (M4c): which of `running` llama-swap evicts to load
-/// `target`. With a `matrix:` this is its solver; without one llama-swap
-/// keeps a single lane, so everything else goes. A config that still uses
-/// `groups:` is not modelled and gets no prediction rather than a wrong one.
+/// Refuse a prediction when native configuration selects semantics this
+/// compatibility predictor does not implement. Import and round-trip remain
+/// lossless for these fields; preserving YAML is not proof of its behavior.
+fn require_supported_prediction(cfg: &SwapConfig) -> Result<(), String> {
+    for (key, _) in &cfg.globals {
+        if matches!(key.as_str(), "groups" | "routing" | "selectors" | "profiles" | "capacity") {
+            return Err(format!(
+                "cannot predict a lane swap with `{key}:`: the predictor supports only \
+                 the v230 default and top-level matrix policy; native configuration is preserved"
+            ));
+        }
+    }
+    if let Some(matrix) = &cfg.matrix {
+        if let Some((key, _)) = matrix.extra.first() {
+            return Err(format!(
+                "cannot predict a lane swap with unsupported `matrix.{key}`; \
+                 native configuration is preserved"
+            ));
+        }
+    }
+    for lane in &cfg.lanes {
+        for key in ["capacities", "evict_cost"] {
+            if lane.get(key).is_some() {
+                return Err(format!(
+                    "cannot predict a lane swap with `models.{}.{key}`: \
+                     native capacity policy is not modeled; native configuration is preserved",
+                    lane.id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Predict a lane swap for the supported v230 default/top-level matrix
+/// policy. New routing, selector, profile and capacity semantics are refused
+/// before the daemon can admit a load, including an already-loaded target.
 pub fn predict_swap(
     cfg: &SwapConfig,
     target: &str,
@@ -1398,11 +1431,9 @@ pub fn predict_swap(
     if cfg.lane(target).is_none() {
         return Err(format!("no lane {target:?} in the records"));
     }
+    require_supported_prediction(cfg)?;
     let already_loaded = running.iter().any(|r| r == target);
     let Some(matrix) = &cfg.matrix else {
-        if cfg.globals.iter().any(|(k, _)| k == "groups") {
-            return Err("this config uses `groups:`, which the lane records do not model".into());
-        }
         let evicts: Vec<String> = running.iter().filter(|r| *r != target).cloned().collect();
         let evicts = if already_loaded { Vec::new() } else { evicts };
         return Ok(SwapPrediction {

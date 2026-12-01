@@ -1,27 +1,4 @@
-"""Adapter that manages an externally-installed vLLM systemd unit
-(``vllm-engine.service`` by default; ``managed_units.vllm_engine.unit_name``
-overrides it).
-
-Unlike :class:`llmctl.adapters.vllm.VLLMAdapter`, this adapter does not
-launch processes directly. The vLLM process is owned by systemd via a
-unit (``vllm-engine.service`` by default) installed in ``/etc/systemd/system``. The
-adapter's responsibilities are:
-
-1. Render a :class:`~llmctl.integrations.vllm_env.VLLMLaunchSpec` to
-   the ``EnvironmentFile`` body consumed by the unit's ExecStart
-   (``scripts/vllm-launcher.sh``).
-2. Write that body to ``services/vllm-tp.env``.
-3. Ask systemd to restart the unit so it picks up the new env.
-4. Poll ``/v1/models`` on the configured port until the server is ready.
-
-The ``EnvironmentFile`` is re-read by systemd on every restart, so a
-``daemon-reload`` is not needed — keeping the NOPASSWD contract narrow
-(``start``/``stop``/``restart`` only, no privileged config reloads).
-
-This adapter intentionally refuses to operate against the legacy
-inline-ExecStart unit (the older ``VLLM_TP_*`` schema that can't pass
-JSON args). The check mirrors gpu-models's ``_ensure_launcher_unit``.
-"""
+"""Historical vLLM unit inspection helpers. All runtime writes are retired."""
 
 from __future__ import annotations
 
@@ -32,7 +9,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from llmctl._fsutil import atomic_write_text
 from llmctl.config import ManagedUnitConfig
 from llmctl.integrations.systemctl import SystemctlRunner
 from llmctl.integrations.vllm_env import VLLMLaunchSpec, render_vllm_env
@@ -179,18 +155,16 @@ class VLLMSystemdAdapter:
             )
 
     def write_env(self, spec: VLLMLaunchSpec) -> tuple[Path, str]:
-        """Render ``spec`` and write it to :attr:`env_file_path`.
+        """Retired Python lifecycle entrypoint; use llmctl-next."""
+        from llmctl.retired import refuse
 
-        Returns the (path, body) pair so callers can assert byte-equality
-        in tests without re-reading from disk.
-        """
-        body = self.renderer(spec)
-        atomic_write_text(self.env_file_path, body)
-        return self.env_file_path, body
+        refuse('VLLMSystemdAdapter.write_env')
 
     def stop(self) -> bool:
-        """Stop the managed unit if it's active. Returns ``True`` on stop."""
-        return self.systemctl.try_stop(self.unit_name)
+        """Retired Python lifecycle entrypoint; use llmctl-next."""
+        from llmctl.retired import refuse
+
+        refuse('VLLMSystemdAdapter.stop')
 
     def is_active(self) -> bool:
         """Proxy to :meth:`SystemctlRunner.is_active`."""
@@ -204,105 +178,10 @@ class VLLMSystemdAdapter:
         timeout_s: float = 300.0,
         poll_interval_s: float = 5.0,
     ) -> ManagedRestartResult:
-        """Write env, restart the unit, optionally wait for readiness.
+        """Retired Python lifecycle entrypoint; use llmctl-next."""
+        from llmctl.retired import refuse
 
-        Refuses against a legacy unit (see :meth:`ensure_launcher_unit`).
-        The 300s default timeout covers slow cold-starts (Qwen3-Next-80B
-        with CUDA-graph capture needs ~3min on 2x5090 — verified
-        empirically; values shorter than that gave up before the server
-        was up even though it eventually started cleanly).
-
-        Args:
-            wait_for_ready: When ``True``, poll ``/v1/models`` until
-                reachable or timeout. When ``False``, return immediately
-                after the restart call returns.
-            timeout_s: Readiness poll timeout.
-            poll_interval_s: Seconds between readiness polls.
-
-        Returns:
-            A :class:`ManagedRestartResult` carrying the written env path,
-            the body string (for tests), readiness flag, and any error.
-        """
-        self.ensure_launcher_unit()
-        for hook in self.pre_start_hooks:
-            hook(spec)
-        env_path, body = self.write_env(spec)
-
-        restarts_before = _restarts(self.systemctl.unit_state(self.unit_name))
-        restart_result = self.systemctl.restart(self.unit_name)
-        if not restart_result.ok:
-            return ManagedRestartResult(
-                env_path=env_path,
-                env_body=body,
-                ready=False,
-                error=(
-                    f"systemctl restart {self.unit_name} failed "
-                    f"(exit {restart_result.returncode}): "
-                    f"{restart_result.stderr.strip() or restart_result.stdout.strip()}"
-                ),
-            )
-
-        if not wait_for_ready:
-            # Hooks still fire: opting out of the poll is the caller's signal
-            # that they have intentionally skipped verification. But readiness
-            # is reported as unknown, not as success.
-            for hook in self.post_start_hooks:
-                hook(spec)
-            return ManagedRestartResult(env_path=env_path, env_body=body, ready=None)
-
-        ready, crashed = self._wait_for_ready(
-            spec.port,
-            timeout_s=timeout_s,
-            poll_interval_s=poll_interval_s,
-            restarts_before=restarts_before,
-        )
-        # Post-start hooks fire only when ready — verification against a
-        # half-started service produces misleading diagnostics.
-        if ready:
-            for hook in self.post_start_hooks:
-                hook(spec)
-        return ManagedRestartResult(
-            env_path=env_path,
-            env_body=body,
-            ready=ready,
-            error=(
-                None
-                if ready
-                else f"vLLM did not start: {crashed} (journalctl -u {self.unit_name} -n 80)"
-                if crashed
-                else f"vLLM did not become ready within {timeout_s:.0f}s"
-            ),
-        )
-
-    def _wait_for_ready(
-        self,
-        port: int,
-        *,
-        timeout_s: float,
-        poll_interval_s: float,
-        restarts_before: int = 0,
-    ) -> tuple[bool, str | None]:
-        """Poll ``http://localhost:<port>/v1/models`` until it responds.
-
-        Returns ``(ready, crash)``: stops early with the reason once the unit
-        is known dead (see :func:`unit_crash`).
-        """
-        url = f"http://localhost:{port}/v1/models"
-        deadline = self._clock() + timeout_s
-        # Initial pause matches gpu-models: gives the worker time to
-        # bind the port before the first request, avoiding a noisy
-        # ConnectionRefused on the first try.
-        self._sleep(5.0)
-        while self._clock() < deadline:
-            try:
-                self._http_get(url, 5.0)
-                return True, None
-            except (urllib.error.URLError, OSError):
-                crash = unit_crash(self.systemctl.unit_state(self.unit_name), restarts_before)
-                if crash:
-                    return False, crash
-                self._sleep(poll_interval_s)
-        return False, None
+        refuse('VLLMSystemdAdapter.restart_with_spec')
 
 
 def _default_http_get(url: str, timeout: float) -> object:

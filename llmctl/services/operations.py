@@ -31,9 +31,6 @@ import json
 import os
 import re
 import socket
-import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -41,7 +38,6 @@ from typing import Any
 
 from sqlalchemy import update
 from sqlmodel import Session, select
-from typer import Exit as TyperExit
 
 from llmctl.db import OperationRecord, ensure_tables, get_engine, new_id
 from llmctl.telemetry.process import pid_start_time as _pid_start_time
@@ -469,150 +465,3 @@ class OperationStore:
                 )
             )
         return results
-
-
-# -- executor-side helpers (used by the CLI run path) ------------------------
-#
-# A thread-local "current operation" lets cli_swap helpers mark phases
-# without threading the record through every signature. Without a bound
-# operation every helper is a no-op, so unchanged call sites stay safe.
-
-_current = threading.local()
-
-
-def bind_current(store: OperationStore, operation_id: str) -> None:
-    """Make ``operation_id`` the current operation for this thread."""
-    _current.store = store
-    _current.operation_id = operation_id
-    _current.restore_failed = []
-
-
-def clear_current() -> None:
-    _current.__dict__.clear()
-
-
-def current_operation_id() -> str | None:
-    return getattr(_current, "operation_id", None)
-
-
-def mark_phase(phase: OperationPhase) -> None:
-    """Update the current operation's phase (no-op when none is bound)."""
-    store = getattr(_current, "store", None)
-    op_id = getattr(_current, "operation_id", None)
-    if store is None or op_id is None:
-        return
-    store.set_phase(op_id, phase)
-
-
-def note_restore_failure(labels: list[str] | tuple[str, ...]) -> None:
-    """Record that rollback could not restart ``labels``."""
-    if labels:
-        _current.restore_failed = list(getattr(_current, "restore_failed", [])) + list(
-            labels
-        )
-
-
-def restore_failures() -> list[str]:
-    return list(getattr(_current, "restore_failed", []))
-
-
-def finish_current(
-    ok_phase: OperationPhase = OperationPhase.COMPLETED,
-    failed_phase: OperationPhase = OperationPhase.FAILED,
-    *,
-    error: str | None = None,
-) -> None:
-    """Finalize the current operation (failed-with-bad-rollback upgrades to
-    ``needs_attention`` so failed restoration never reads as a clean fail)."""
-    store = getattr(_current, "store", None)
-    op_id = getattr(_current, "operation_id", None)
-    if store is None or op_id is None:
-        return
-    if failed_phase == OperationPhase.FAILED and restore_failures():
-        failed_phase = OperationPhase.NEEDS_ATTENTION
-    recovery = {}
-    if restore_failures():
-        recovery["not_restored"] = restore_failures()
-    store.finish(
-        op_id, ok_phase if error is None else failed_phase, error=error, recovery=recovery
-    )
-
-
-def interrupt_current(error: str) -> None:
-    """Finalize the bound operation after an exception, retaining recovery facts."""
-    store = getattr(_current, "store", None)
-    op_id = current_operation_id()
-    if store is None or op_id is None:
-        return
-    record = store.get(op_id)
-    restoring = record is not None and record.phase == OperationPhase.RESTORING.value
-    failed = restore_failures()
-    recovery: dict[str, Any] = {
-        "guidance": "The runner was interrupted; check `llmctl status` and the serving "
-        "endpoint before retrying. Nothing was auto-replayed.",
-    }
-    if failed:
-        recovery["not_restored"] = failed
-    store.finish(
-        op_id,
-        OperationPhase.NEEDS_ATTENTION if failed or restoring else OperationPhase.INTERRUPTED,
-        error=error,
-        recovery=recovery,
-    )
-
-
-@contextmanager
-def cli_operation_guard(
-    *,
-    db_url: str,
-    kind: str,
-    target: str,
-    model: str,
-) -> Iterator[OperationRecord]:
-    """Bind one persistent operation to a CLI mutation (``llmctl run``).
-
-    Adopts the record a parent API handed over via environment when present,
-    otherwise creates one. The record is finalized on every exit path:
-    SystemExit(0) completes, SystemExit(non-zero) fails (upgraded to
-    needs_attention when rollback could not restore), a crash or Ctrl-C is
-    recorded as interrupted with recovery guidance — never silently dropped.
-    """
-    store = OperationStore(db_url)
-    handed_over = os.environ.get(OP_ID_ENV)
-    record: OperationRecord | None = None
-    if handed_over:
-        record = store.adopt(handed_over, interface="cli", purpose=f"run {model}")
-    if record is None:
-        record, _ = store.begin(
-            kind=kind,
-            target=target,
-            interface="cli",
-            purpose=f"run {model}",
-            request={"target": target, "model": model},
-        )
-    bind_current(store, record.id or "")
-    try:
-        yield record
-    except KeyboardInterrupt:
-        interrupt_current("interrupted (Ctrl-C)")
-        raise
-    except SystemExit as exc:
-        if exc.code in (None, 0):
-            finish_current(OperationPhase.COMPLETED)
-        else:
-            finish_current(OperationPhase.FAILED, error=f"exit {exc.code}")
-        raise
-    except TyperExit as exc:  # typer command exit: same semantics as SystemExit
-        code = getattr(exc, "exit_code", 1)
-        if code in (None, 0):
-            finish_current(OperationPhase.COMPLETED)
-        else:
-            finish_current(OperationPhase.FAILED, error=f"exit {code}")
-        raise
-    except BaseException as exc:  # noqa: BLE001 - crash: record, then propagate
-        interrupt_current(f"{type(exc).__name__}: {exc}")
-        raise
-    else:
-        finish_current(OperationPhase.COMPLETED)
-    finally:
-        clear_current()

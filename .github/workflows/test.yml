@@ -6,7 +6,19 @@ on:
   pull_request:
 
 jobs:
-  test:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Test the canonical CLI, TUI and daemon
+        working-directory: rust
+        run: cargo +stable test --locked --workspace
+
+  python-compatibility-and-helpers:
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -20,13 +32,16 @@ jobs:
       - name: Set up Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
 
-      - name: Install dependencies
-        run: uv sync --extra dev
+      - name: Install optional helper and test dependencies
+        run: uv sync --locked --extra helpers --extra dev
+
+      - name: Test compatibility without site packages
+        run: uv run --extra helpers --extra dev python -S -m unittest discover -s compat_tests -v
 
       - name: Lint
-        run: uv run ruff check .
+        run: uv run --extra helpers --extra dev ruff check .
 
       - name: Test
         env:
           LLMCTL_PLUGINS: none
-        run: uv run pytest -q
+        run: uv run --extra helpers --extra dev pytest -q

@@ -124,23 +124,6 @@ def _blocked_preview_state():
     return SimpleNamespace(preview=lambda target: preview)
 
 
-def test_run_force_passes_a_blocked_vllm_preset_only() -> None:
-    import pytest
-    import typer
-    from rich.console import Console
-
-    from llmctl.cli_swap import SwapTarget, print_preview
-
-    state, console = _blocked_preview_state(), Console(quiet=True)
-    vllm = SwapTarget(key="m", kind="vllm", model="m", engine="vLLM", upstream="")
-    lane = SwapTarget(key="m", kind="lane", model="m", engine="Ollama", upstream="")
-    assert print_preview(state, vllm, console, force=True) is True
-    with pytest.raises(typer.Exit):
-        print_preview(state, vllm, console)
-    with pytest.raises(typer.Exit):
-        print_preview(state, lane, console, force=True)
-
-
 def test_unset_hf_home_resolves_a_symlinked_default(tmp_path: Path, monkeypatch) -> None:
     """From systemd or a bare ssh (unset), the render matches a shell that sets the target."""
     target = tmp_path / "AI" / "cache" / "huggingface"

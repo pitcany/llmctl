@@ -1,14 +1,6 @@
-"""Top-level package entrypoints."""
+"""Compatibility for ``python -m llmctl.main``; all work belongs to Rust."""
 
-from __future__ import annotations
-
-from llmctl.cli import app
-
-
-def main() -> None:
-    """Run the Typer CLI application."""
-    app()
-
+from llmctl.compat import main
 
 if __name__ == "__main__":
     main()

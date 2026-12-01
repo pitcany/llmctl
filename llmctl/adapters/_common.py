@@ -1,22 +1,11 @@
-"""Shared base classes for runtime adapters.
+"""Runtime discovery and health adapters retained for data helpers.
 
-Two reusable bases cover the two integration styles:
-
-* :class:`HttpRuntimeAdapter` — runtimes exposed as long-lived HTTP servers
-  (Ollama, LM Studio). Discovery and health use ``httpx``.
-* :class:`ProcessRuntimeAdapter` — runtimes launched as child processes
-  (vLLM, llama.cpp, arbitrary python scripts) supervised by
-  :class:`~llmctl.telemetry.process.ProcessSupervisor`.
-
-Every method degrades gracefully when the backing runtime is unavailable so the
-control plane stays responsive on hosts without GPUs or installed runtimes.
-"""
+Process launch and stop are owned by the Rust daemon. All Python adapter
+lifecycle methods refuse rather than controlling an engine."""
 
 from __future__ import annotations
 
-import asyncio
 import shutil
-import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -24,7 +13,7 @@ import httpx
 
 from llmctl.adapters.base import ModelListing, RuntimeAdapter, SpawnCallback
 from llmctl.config import RuntimeConfig
-from llmctl.db import RuntimeName, SessionStatus, utcnow
+from llmctl.db import RuntimeName
 from llmctl.discovery import discover_filesystem_models
 from llmctl.schemas import AdapterStatus, HealthState, LaunchPlan, Model, Session
 from llmctl.telemetry.process import ProcessSupervisor, is_same_process
@@ -147,45 +136,16 @@ class HttpRuntimeAdapter(RuntimeAdapter):
         )
 
     async def start(self, plan: LaunchPlan, on_spawn: SpawnCallback | None = None) -> Session:
-        """Attach a session to the shared server endpoint.
+        """Retired Python lifecycle entrypoint; use llmctl-next."""
+        from llmctl.retired import refuse
 
-        HTTP runtimes manage their own processes, so no child process is
-        spawned and ``on_spawn`` is never invoked.
-        """
-        if plan.dry_run:
-            return Session(
-                model_id=plan.model_id,
-                profile_id=plan.profile_id,
-                runtime=self.runtime,
-                status=SessionStatus.PLANNED,
-                endpoint_url=plan.endpoint_url or self.endpoint,
-                gpu_ids=plan.gpu_ids,
-                launch_plan=plan,
-            )
-        health = await self.health_check()
-        running = health.state == HealthState.OK
-        return Session(
-            model_id=plan.model_id,
-            profile_id=plan.profile_id,
-            runtime=self.runtime,
-            status=SessionStatus.RUNNING if running else SessionStatus.FAILED,
-            endpoint_url=plan.endpoint_url or self.endpoint,
-            gpu_ids=plan.gpu_ids,
-            launch_plan=plan,
-            error=None if running else health.message,
-            started_at=utcnow() if running else None,
-        )
+        refuse('HttpRuntimeAdapter.start')
 
     async def stop(self, session: Session) -> AdapterStatus:
-        """Detach from the shared server without stopping the daemon."""
-        return AdapterStatus(
-            runtime=self.runtime,
-            state=HealthState.OK,
-            message=(
-                f"{self.display_name} is a shared server; session detached "
-                "without stopping the daemon."
-            ),
-        )
+        """Retired Python lifecycle entrypoint; use llmctl-next."""
+        from llmctl.retired import refuse
+
+        refuse('HttpRuntimeAdapter.stop')
 
     async def status(self, session: Session | None = None) -> AdapterStatus:
         """Return endpoint reachability as session status."""
@@ -221,62 +181,10 @@ class ProcessControlMixin:
     supervisor: ProcessSupervisor
 
     async def start(self, plan: LaunchPlan, on_spawn: SpawnCallback | None = None) -> Session:
-        """Launch the planned command as a supervised child process."""
-        if plan.dry_run:
-            return Session(
-                model_id=plan.model_id,
-                profile_id=plan.profile_id,
-                runtime=self.runtime,
-                status=SessionStatus.PLANNED,
-                endpoint_url=plan.endpoint_url,
-                gpu_ids=plan.gpu_ids,
-                launch_plan=plan,
-            )
-        if not plan.command:
-            return Session(
-                model_id=plan.model_id,
-                profile_id=plan.profile_id,
-                runtime=self.runtime,
-                status=SessionStatus.FAILED,
-                gpu_ids=plan.gpu_ids,
-                launch_plan=plan,
-                error="Launch plan has no command to execute.",
-            )
-        try:
-            log_name = plan.log_name or f"{self.runtime.value}-{plan.model_id or 'session'}"
-            result = self.supervisor.launch(
-                plan.command,
-                env=plan.env,
-                log_name=log_name,
-            )
-        except (FileNotFoundError, ValueError, OSError) as exc:
-            return Session(
-                model_id=plan.model_id,
-                profile_id=plan.profile_id,
-                runtime=self.runtime,
-                status=SessionStatus.FAILED,
-                gpu_ids=plan.gpu_ids,
-                launch_plan=plan,
-                error=f"Failed to launch {self.display_name}: {exc}",
-            )
-        if on_spawn is not None:
-            on_spawn(result.pid, result.log_path)
-        session = Session(
-            model_id=plan.model_id,
-            profile_id=plan.profile_id,
-            runtime=self.runtime,
-            status=SessionStatus.RUNNING,
-            pid=result.pid,
-            pid_start_time=result.pid_start_time,
-            endpoint_url=plan.endpoint_url,
-            log_path=result.log_path,
-            gpu_ids=plan.gpu_ids,
-            launch_plan=plan,
-            started_at=result.started_at,
-        )
-        if plan.endpoint_url and self.readiness_gated:
-            session = await self._await_readiness(session, plan)
-        return session
+        """Retired Python lifecycle entrypoint; use llmctl-next."""
+        from llmctl.retired import refuse
+
+        refuse('ProcessControlMixin.start')
 
     def _process_alive(self, session: Session) -> bool:
         """True while ``session.pid`` is alive and still the process we started.
@@ -291,62 +199,12 @@ class ProcessControlMixin:
             and is_same_process(session.pid, session.pid_start_time)
         )
 
-    async def _await_readiness(self, session: Session, plan: LaunchPlan) -> Session:
-        """Wait for the launched endpoint to answer before declaring RUNNING.
-
-        Success is a real readiness signal, not a spawned PID. Three outcomes:
-
-        * endpoint answers → ``RUNNING``;
-        * process dies while waiting → ``FAILED`` with a log-tail excerpt;
-        * timeout with the process still alive → ``STARTING`` (large models
-          legitimately load for minutes; reconcile promotes the session once
-          the endpoint responds).
-        """
-        deadline = time.monotonic() + max(self.config.readiness_timeout_s, 0.0)
-        interval = max(self.config.readiness_poll_interval_s, 0.05)
-        while True:
-            if session.pid and not self._process_alive(session):
-                session.status = SessionStatus.FAILED
-                session.error = self._startup_failure_message(session)
-                session.started_at = None
-                session.pid = None  # dead; a stale pid would invite killing a reused one
-                return session
-            if await self._endpoint_alive(plan.endpoint_url):
-                session.status = SessionStatus.RUNNING
-                session.error = None
-                return session
-            if time.monotonic() >= deadline:
-                session.status = SessionStatus.STARTING
-                session.error = None
-                return session
-            await asyncio.sleep(interval)
-
-    def _startup_failure_message(self, session: Session) -> str:
-        """Describe a startup death, including a short log tail when available."""
-        message = f"{self.display_name} process exited before becoming ready."
-        tail = _tail_log(session.log_path)
-        if tail:
-            message += f" Last log lines:\n{tail}"
-        return message
 
     async def stop(self, session: Session) -> AdapterStatus:
-        """Terminate the supervised process for ``session``."""
-        if not self._process_alive(session):
-            return AdapterStatus(
-                runtime=self.runtime,
-                state=HealthState.OK,
-                message=f"{self.display_name} process is not running.",
-            )
-        stopped = self.supervisor.terminate(session.pid, start_time=session.pid_start_time)
-        return AdapterStatus(
-            runtime=self.runtime,
-            state=HealthState.OK if stopped else HealthState.DEGRADED,
-            message=(
-                f"{self.display_name} process {session.pid} "
-                f"{'terminated' if stopped else 'did not terminate cleanly'}."
-            ),
-            details={"pid": session.pid, "stopped": stopped},
-        )
+        """Retired Python lifecycle entrypoint; use llmctl-next."""
+        from llmctl.retired import refuse
+
+        refuse('ProcessControlMixin.stop')
 
     async def status(self, session: Session | None = None) -> AdapterStatus:
         """Return session status from HTTP health (if any) then process liveness."""
@@ -435,7 +293,7 @@ class LaunchableHttpAdapter(ProcessControlMixin, HttpRuntimeAdapter):
 
     def capabilities(self) -> dict[str, bool]:
         caps = HttpRuntimeAdapter.capabilities(self)
-        caps.update({"launch_process": True, "stop_process": True, "logs": True})
+        caps.update({"launch_process": False, "stop_process": False, "logs": True})
         return caps
 
     def installed_binary(self) -> str | None:
@@ -480,10 +338,10 @@ class LaunchableHttpAdapter(ProcessControlMixin, HttpRuntimeAdapter):
         return await ProcessControlMixin.status(self, session)
 
     async def stop(self, session: Session) -> AdapterStatus:
-        """Stop the process llmctl started; an adopted server is only detached."""
-        if not session.pid:
-            return await HttpRuntimeAdapter.stop(self, session)
-        return await ProcessControlMixin.stop(self, session)
+        """Retired Python lifecycle entrypoint; use llmctl-next."""
+        from llmctl.retired import refuse
+
+        refuse('LaunchableHttpAdapter.stop')
 
 
 class ProcessRuntimeAdapter(ProcessControlMixin, RuntimeAdapter):
@@ -511,8 +369,8 @@ class ProcessRuntimeAdapter(ProcessControlMixin, RuntimeAdapter):
         caps.update(
             {
                 "discover_models": self.filesystem_discovery,
-                "launch_process": True,
-                "stop_process": True,
+                "launch_process": False,
+                "stop_process": False,
                 "logs": True,
             }
         )

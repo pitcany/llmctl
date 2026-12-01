@@ -79,7 +79,8 @@ def study(screen: curses.window) -> None:
             elif key == curses.KEY_UP:
                 positions[-1] = max(positions[-1] - 1, 0)
             elif key in (10, 13, curses.KEY_ENTER):
-                name = engine_models[positions[-1]].model_id if len(path) == 2 else rows[positions[-1]]
+                selected = positions[-1]
+                name = engine_models[selected].model_id if len(path) == 2 else rows[selected]
                 path.append(name)
                 positions.append(0)
         elif key == ord("s") and item.state.startswith("Running"):

@@ -1,41 +1,6 @@
-"""``llmctl setup ENGINE``: install an inference engine so ``llmctl run`` can use it.
+"""Engine inventory and installation-plan data helpers.
 
-Each engine installs into its own place under llmctl's data directory
-(``<data_dir>/engines/<engine>/``) and is recorded in ``engines.yaml`` next
-to ``settings.yaml``::
-
-    vllm:
-      binary: /home/me/.local/share/llmctl/engines/vllm/.venv/bin/vllm
-      python_root: /home/me/.local/share/llmctl/engines/vllm/.venv
-      installed_at: "2026-10-14T21:03:11"
-      version: "0.30.0"
-
-:meth:`llmctl.config.Settings.runtime_config` reads that record, so an
-engine installed here is found without any ``settings.yaml`` edit, and a
-``runtimes.<engine>.binary`` the operator wrote still wins. The vLLM
-launcher's interpreter (``LLMCTL_PYTHON_ROOT`` and friends) falls back to
-the recorded ``python_root`` the same way.
-
-How each engine is installed:
-
-* vLLM, SGLang, FreeToken: a Python venv (``uv venv``, or ``python -m venv``
-  when uv is missing) with the engine's wheel in it.
-* llama.cpp: the prebuilt ``llama-server`` from the latest GitHub release,
-  CUDA build matched to the driver when there is an NVIDIA GPU, CPU build
-  otherwise. Those builds need glibc 2.38 (Ubuntu 24.04); on an older
-  system, or with ``--from-source``, the same release is cloned and built
-  with cmake instead (CUDA for this machine's GPUs when nvcc is present).
-* Strata: ``git clone`` of github.com/Niko1221/Strata plus its own
-  ``setup.sh --yes --no-start`` (builds the engine, downloads the model it
-  picks for the machine's RAM — 70-120 GB, an hour or more). The config
-  JSON setup writes is registered as a model, so ``llmctl run`` can serve it.
-* Ollama: its official installer script (``curl -fsSL
-  https://ollama.com/install.sh | sh``), which uses sudo; llmctl shows the
-  command and runs it only after confirmation.
-
-Everything that touches the network or the filesystem goes through
-:class:`SetupDeps` so the planning and the tests run without either.
-"""
+Python installation execution is retired; current lifecycle belongs to llmctl-next."""
 
 from __future__ import annotations
 
@@ -46,11 +11,9 @@ import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -522,159 +485,10 @@ def run_setup(
     deps: SetupDeps | None = None,
     record_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Execute ``plan``; returns the record written to ``engines.yaml``.
+    """Retired Python lifecycle entrypoint; use llmctl-next."""
+    from llmctl.retired import refuse
 
-    Raises :class:`SetupError` with the failing step's output on any error.
-    """
-    deps = deps or SetupDeps()
-    if plan.problem:
-        raise SetupError(plan.problem)
-    if plan.engine in _PYTHON_ENGINES:
-        _install_python_engine(plan, deps)
-    elif plan.engine == "llama_cpp":
-        _install_llama_cpp(plan, deps)
-    elif plan.engine == "strata":
-        _install_strata(plan, deps)
-    else:
-        _install_ollama(plan, deps)
-    record = dict(plan.record)
-    record["installed_at"] = datetime.now().isoformat(timespec="seconds")
-    if plan.install_dir is not None:
-        record["install_dir"] = str(plan.install_dir)
-    version, failure = _version_of(plan.engine, record.get("binary"), deps)
-    if failure:
-        # Recording a binary that cannot run would make `run` fail later with
-        # a worse message; say now what is wrong and leave engines.yaml alone.
-        raise SetupError(_explain_binary_failure(plan.engine, failure))
-    if version:
-        record["version"] = version
-    path = record_path or engines_file(settings)
-    record_engine(plan.engine, record, path)
-    return record
-
-
-def _install_python_engine(plan: SetupPlan, deps: SetupDeps) -> None:
-    assert plan.install_dir is not None
-    plan.install_dir.mkdir(parents=True, exist_ok=True)
-    venv = plan.install_dir / ".venv"
-    requirement = plan.record["requirement"]
-    uv = deps.which("uv")
-    if uv:
-        python = plan.steps[0].split("--python ", 1)[1] if "--python " in plan.steps[0] else None
-        argv = [uv, "venv", str(venv)] + (["--python", python] if python else [])
-        _must(deps, argv)
-        _must_stream(
-            deps, [uv, "pip", "install", "--python", str(venv / "bin" / "python"), requirement]
-        )
-    else:
-        base = plan.steps[0].split(" -m venv ", 1)[0]
-        _must(deps, [base, "-m", "venv", str(venv)])
-        _must_stream(deps, [str(venv / "bin" / "python"), "-m", "pip", "install", requirement])
-    binary = Path(plan.record["binary"])
-    if not binary.exists():
-        raise SetupError(f"{plan.engine} installed but {binary} is missing; the wheel changed?")
-
-
-def _install_llama_cpp(plan: SetupPlan, deps: SetupDeps) -> None:
-    assert plan.install_dir is not None
-    if plan.commands:
-        _build_llama_cpp(plan, deps)
-        return
-    target = plan.install_dir
-    target.mkdir(parents=True, exist_ok=True)
-    downloads = target / "downloads"
-    downloads.mkdir(exist_ok=True)
-    for url, name in plan.downloads:
-        archive = downloads / name
-        deps.log(f"  downloading {name} ...")
-        deps.download(url, archive)
-        with tarfile.open(archive) as tar:
-            tar.extractall(target, filter="data")
-    binary = _find_file(target, "llama-server")
-    if binary is None:
-        raise SetupError(f"llama-server was not in the archive(s) unpacked under {target}.")
-    bin_dir = target / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    final = bin_dir / "llama-server"
-    if binary.resolve() != final.resolve():
-        # Keep the libraries next to the binary: the release layout puts both
-        # in one folder and llama-server finds libggml via RPATH ($ORIGIN).
-        for item in binary.parent.iterdir():
-            dest = bin_dir / item.name
-            if item.is_dir():
-                shutil.copytree(item, dest, dirs_exist_ok=True)
-            else:
-                shutil.copy2(item, dest)
-    final.chmod(final.stat().st_mode | 0o111)
-    shutil.rmtree(downloads, ignore_errors=True)
-
-
-def _build_llama_cpp(plan: SetupPlan, deps: SetupDeps) -> None:
-    assert plan.install_dir is not None
-    plan.install_dir.mkdir(parents=True, exist_ok=True)
-    src = plan.install_dir / _SRC
-    stage = plan.install_dir / _STAGE
-    if stage.exists():
-        # Left by an earlier failed build: `git clone` refuses a non-empty folder.
-        shutil.rmtree(stage)
-    env = {**os.environ, **plan.env} if plan.env else None
-    for argv in plan.commands:
-        _must_stream(deps, argv, env=env)
-    staged = stage / "build" / "bin" / "llama-server"
-    if not staged.is_file():
-        raise SetupError(f"The build finished but {staged} is missing.")
-    check = deps.run([str(staged), "--version"])
-    if check.returncode != 0:
-        detail = (check.stderr or check.stdout or "").strip()[-400:]
-        raise SetupError(
-            f"The new build does not run ({detail}); the installed one was left in place."
-        )
-    # Swap by renames: the old tree is set aside, not deleted, until the new
-    # one is in place, so no moment leaves engines.yaml pointing at nothing.
-    backup = plan.install_dir / "src.old"
-    if backup.exists():
-        shutil.rmtree(backup)
-    if src.exists():
-        src.rename(backup)
-    try:
-        stage.rename(src)
-    except OSError:
-        if backup.exists():
-            backup.rename(src)
-        raise
-    shutil.rmtree(backup, ignore_errors=True)
-
-
-def _install_strata(plan: SetupPlan, deps: SetupDeps) -> None:
-    assert plan.install_dir is not None
-    target = plan.install_dir
-    git = deps.which("git") or "git"
-    if (target / "setup.sh").exists():
-        _must(deps, [git, "-C", str(target), "pull", "--ff-only"])
-    else:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _must_stream(deps, [git, "clone", STRATA_REPO, str(target)])
-    _must_stream(
-        deps, [str(target / "setup.sh"), "--yes", "--no-start", *plan.record["setup_args"]]
-    )
-    python = Path(plan.record["binary"])
-    if not python.exists():
-        raise SetupError(f"Strata's setup finished but {python} is missing.")
-    configs = sorted(target.glob("strata-*.json"), key=lambda p: p.stat().st_mtime)
-    if configs:
-        plan.record["config"] = str(configs[-1])
-
-
-def _install_ollama(plan: SetupPlan, deps: SetupDeps) -> None:
-    if deps.which("ollama"):
-        return
-    rc = deps.stream(["sh", "-c", f"curl -fsSL {OLLAMA_INSTALL_URL} | sh"])
-    if rc != 0:
-        raise SetupError(f"Ollama's installer exited {rc}.")
-    found = deps.which("ollama")
-    if not found:
-        raise SetupError("The installer finished but `ollama` is not on PATH; open a new shell.")
-    plan.record["binary"] = found
+    refuse('run_setup')
 
 
 def _find_file(root: Path, name: str) -> Path | None:
@@ -682,20 +496,6 @@ def _find_file(root: Path, name: str) -> Path | None:
         if path.is_file():
             return path
     return None
-
-
-def _must(deps: SetupDeps, argv: Sequence[str]) -> None:
-    proc = deps.run(argv)
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()[-800:]
-        raise SetupError(f"`{' '.join(argv)}` failed (exit {proc.returncode}): {detail}")
-
-
-def _must_stream(deps: SetupDeps, argv: Sequence[str], env: dict[str, str] | None = None) -> None:
-    deps.log(f"  $ {' '.join(argv)}")
-    rc = deps.stream(argv, env) if env else deps.stream(argv)
-    if rc != 0:
-        raise SetupError(f"`{' '.join(argv)}` failed (exit {rc}).")
 
 
 def _explain_binary_failure(engine: str, failure: str) -> str:

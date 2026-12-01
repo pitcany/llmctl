@@ -1,28 +1,11 @@
-"""Fleet-aware preflight: stop competing units before starting a target.
-
-Multiple GPU-claiming services can't coexist on the same hardware. The
-TP-fleet unit (``vllm-tp``) and ``ollama`` both want the same GPUs, so
-starting one requires stopping the others first.
-
-This module formalises the preflight rules so the adapter and the CLI
-both see the same orchestration logic.
-
-Rules (matching gpu-models behaviour):
-
-* Starting **TP** stops: ollama, then TP itself (idempotent restart).
-* Plugin companions (containers etc.) are stopped by the orchestrator after
-  this preflight (see :mod:`llmctl.plugins`); this module covers systemd
-  units only.
-"""
+"""Pure historical fleet-role data and conflict ordering. Runtime preflight is Rust-owned."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
 from llmctl.config import FleetUnitsConfig
-from llmctl.integrations.systemctl import SystemctlRunner
 
 
 class FleetRole(StrEnum):
@@ -65,39 +48,3 @@ def units_to_stop(target: FleetRole, fleet: FleetUnitsConfig) -> list[str]:
     if target is FleetRole.TP:
         return [fleet.ollama, fleet.tp]
     raise ValueError(f"unknown target {target!r}")
-
-
-def preflight_stop(
-    target: FleetRole,
-    fleet: FleetUnitsConfig,
-    systemctl: SystemctlRunner,
-    *,
-    logger: Callable[[str], None] = print,
-) -> StopReport:
-    """Issue ``systemctl stop`` for every unit that competes with ``target``.
-
-    Uses :meth:`SystemctlRunner.try_stop` so already-inactive units are
-    skipped (avoids spurious sudo prompts for nothing).
-    Returns a typed :class:`StopReport` the caller can use to decide
-    whether to abort the start (``not report.all_clean``).
-    """
-    stopped: list[str] = []
-    skipped: list[str] = []
-    failed: list[str] = []
-
-    for unit in units_to_stop(target, fleet):
-        if not systemctl.is_active(unit):
-            skipped.append(unit)
-            continue
-        result = systemctl.stop(unit)
-        if result.ok:
-            stopped.append(unit)
-            logger(f"  fleet: stopped {unit}")
-        else:
-            failed.append(unit)
-            logger(
-                f"  fleet: FAILED to stop {unit}: "
-                f"{result.stderr.strip() or result.stdout.strip()}"
-            )
-
-    return StopReport(stopped=stopped, skipped=skipped, failed=failed)

@@ -7,10 +7,8 @@ from pathlib import Path
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 from sqlmodel import Session
 
-from llmctl.api.app import create_app
 from llmctl.db import BenchmarkKind, BenchmarkRecord, get_engine, init_db
 from llmctl.schemas import BenchmarkRunRequest, ModelCreate
 from llmctl.services.benchmark_manifest import (
@@ -256,57 +254,6 @@ def test_export_round_trips_effective_settings(db: Session, tmp_path: Path) -> N
     reloaded = json.loads(path.read_text())
     assert reloaded["format"] == "llmctl-benchmark-export"
     assert reloaded["results"][0]["manifest"]["workload"]["hash"]
-
-
-def test_api_export_endpoints(tmp_path: Path) -> None:
-    client = TestClient(create_app(database_url=f"sqlite:///{tmp_path / 'api.db'}"))
-    model = client.post(
-        "/models", json={"name": "o", "runtime": "ollama", "source": "o:latest"}
-    )
-    model_id = model.json()["id"]
-    created = client.post(
-        "/benchmarks/run",
-        json={"model_id": model_id, "name": "smoke", "dry_run": True},
-    )
-    benchmark_id = created.json()["id"]
-
-    one = client.get(f"/benchmarks/{benchmark_id}/export")
-    assert one.status_code == 200
-    assert one.json()["manifest"]["execution"] == "synthetic"
-
-    many = client.get("/benchmarks/export")
-    assert many.status_code == 200
-    assert many.json()["format"] == "llmctl-benchmark-export"
-    assert len(many.json()["results"]) == 1
-
-    missing = client.get("/benchmarks/does-not-exist/export")
-    assert missing.status_code == 404
-
-
-def test_cli_export_writes_file(tmp_path: Path, monkeypatch) -> None:
-    from typer.testing import CliRunner
-
-    from llmctl.cli import app as cli_app
-
-    monkeypatch.setenv("LLMCTL_CONFIG_DIR", str(CONFIGS))
-    db_url = f"sqlite:///{tmp_path / 'cli-export.db'}"
-    monkeypatch.setenv("LLMCTL_DB_URL", db_url)
-    init_db(db_url)
-    with Session(get_engine(db_url)) as session:
-        model_id = RegistryService(session).add_model(
-            ModelCreate(name="o", runtime="ollama", source="o:latest")
-        ).id
-        BenchmarkService(session).run(
-            BenchmarkRunRequest(name="e", model_id=model_id, dry_run=True)
-        )
-
-    out = tmp_path / "export.json"
-    result = CliRunner().invoke(cli_app, ["benchmarks", "--export", str(out)])
-    assert result.exit_code == 0, result.output
-    document = json.loads(out.read_text())
-    assert document["format"] == "llmctl-benchmark-export"
-    assert len(document["results"]) == 1
-    assert document["results"][0]["manifest"]["execution"] == "synthetic"
 
 
 @pytest.mark.parametrize("parameters", [{}, {"max_tokens": 64}, {"temperature": 0.7}])

@@ -7,12 +7,10 @@ and its own picture of what is loaded. They join ``llmctl doctor`` and
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
 import pytest
-from typer.testing import CliRunner
 
 from llmctl import plugins
 from llmctl.plugins import PluginRegistry, load_plugins
@@ -41,7 +39,7 @@ class _EntryPoint:
 
 
 def _install(register: Any) -> None:
-    # Importing llmctl.cli loads (and caches) the registry for plugin commands.
+    # Each helper test receives an explicitly installed metadata registry.
     plugins.reset()
     load_plugins(eps=[_EntryPoint("mac", register)])
 
@@ -116,42 +114,3 @@ def test_a_plugin_check_with_an_unknown_verdict_fails_doctor() -> None:
     assert failure["verdict"] == "fail"
     assert "'failure'" in failure["detail"]
     assert not report["ok"]
-
-
-def test_plugin_status_sections_print_after_the_units_table() -> None:
-    from llmctl.cli import app
-
-    _install(lambda reg: reg.status_sections.append(lambda: "llama-swap: 2 lanes loaded"))
-    out = CliRunner().invoke(app, ["status"])
-
-    assert out.exit_code == 0, out.output
-    assert out.output.index("Managed units") < out.output.index("llama-swap: 2 lanes loaded")
-
-
-def test_plugin_status_sections_stay_out_of_the_json() -> None:
-    from llmctl.cli import app
-
-    _install(lambda reg: reg.status_sections.append(lambda: "llama-swap: 2 lanes loaded"))
-    out = CliRunner().invoke(app, ["status", "--json"])
-
-    assert out.exit_code == 0, out.output
-    assert isinstance(json.loads(out.output), list)
-    assert "llama-swap" not in out.output
-
-
-def test_a_crashing_status_section_is_reported_not_fatal() -> None:
-    from llmctl.cli import app
-
-    def broken() -> str:
-        raise RuntimeError("router down")
-
-    def register(reg: PluginRegistry) -> None:
-        reg.status_sections.append(broken)
-        reg.status_sections.append(lambda: "second section")
-
-    _install(register)
-    out = CliRunner().invoke(app, ["status"])
-
-    assert out.exit_code == 0, out.output
-    assert "router down" in out.output
-    assert "second section" in out.output

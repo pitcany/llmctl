@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from llmctl import cli_swap
 from llmctl.config import RouterSettings
 from llmctl.services import swap_view
 from llmctl.services.lanes import SwapState, SwapTarget
@@ -34,9 +33,3 @@ def test_endpoint_for_matches_rows_json():
         assert swap_view.endpoint_for(state, target) == row["endpoint"]
     assert rows[0]["endpoint"] == "http://h:1/v1"
     assert rows[1]["endpoint"] is None
-
-
-def test_cli_swap_reexports():
-    assert cli_swap.rows_json is swap_view.rows_json
-    assert cli_swap.gateway_aliases is swap_view.gateway_aliases
-    assert cli_swap._aliases_for is swap_view._aliases_for

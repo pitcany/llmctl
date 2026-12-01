@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from llmctl import plugins
-from llmctl.plugins import PluginRegistry, SystemdCompanion, load_plugins
+from llmctl.plugins import PluginRegistry, load_plugins
 
 
 @pytest.fixture(autouse=True)
@@ -113,68 +113,3 @@ class _Systemctl:
     def start(self, unit: str, *, user: bool = False) -> Any:
         self.calls.append(("start", unit, user))
         return type("R", (), {"ok": True})()
-
-
-def test_systemd_companion_stops_only_an_active_unit() -> None:
-    idle = _Systemctl(active=False)
-    assert SystemdCompanion("speech", systemctl=idle).stop(logger=lambda _: None) is None
-    assert ("stop", "speech", False) not in idle.calls
-
-    busy = _Systemctl(active=True)
-    companion = SystemdCompanion("speech", user=True, systemctl=busy)
-    assert companion.stop(logger=lambda _: None) is True
-    assert ("stop", "speech", True) in busy.calls
-    assert companion.start(logger=lambda _: None) is True
-    assert companion.start_hint == "systemctl --user start speech"
-    assert SystemdCompanion("speech").start_hint == "sudo systemctl start speech"
-
-
-def test_orchestrator_defaults_to_the_registered_companions(tmp_path: Any) -> None:
-    """``Dependencies()`` without an explicit list uses whatever plugins gave."""
-    from llmctl.services.vllm_orchestrator import Dependencies, _registered_companions
-
-    class Companion:
-        name = "box"
-        start_hint = "docker start box"
-
-        def stop(self, *, logger: Any) -> bool | None:
-            return None
-
-        def start(self, *, logger: Any) -> bool:
-            return True
-
-        def describe(self) -> str:
-            return "stops box"
-
-    load_plugins(eps=[_EntryPoint("stack", lambda r: r.companions.append(Companion()))])
-    assert Dependencies().companions is None
-    assert [c.name for c in _registered_companions()] == ["box"]
-
-
-def test_plugin_verbs_are_added_after_every_core_verb() -> None:
-    """A plugin verb named like a core verb replaces it (a later command of the
-    same name wins), so the plugin hook must run after the core's last verb."""
-    import importlib
-
-    import typer
-    import typer.main
-
-    from llmctl import cli
-
-    def plugin_start() -> None:
-        """The plugin's start."""
-
-    def register(reg: PluginRegistry) -> None:
-        reg.commands.append(lambda app: app.command("start")(plugin_start))
-
-    plugins.reset()  # importing llmctl.cli above loaded (and cached) the registry
-    load_plugins(eps=[_EntryPoint("host", register)])
-    try:
-        reloaded = importlib.reload(cli)
-        commands = typer.main.get_command(reloaded.app).commands
-        assert commands["start"].help == "The plugin's start."  # typer wraps the callback
-        assert isinstance(reloaded.app, typer.Typer)
-    finally:
-        plugins.reset()
-        load_plugins(eps=[])
-        importlib.reload(cli)

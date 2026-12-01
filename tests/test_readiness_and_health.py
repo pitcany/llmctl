@@ -13,7 +13,6 @@ Covers the control-plane correctness fixes:
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 
 from sqlalchemy import text
@@ -75,33 +74,6 @@ def _plan(**overrides) -> LaunchPlan:
     return LaunchPlan(**defaults)
 
 
-def test_start_running_only_after_endpoint_answers() -> None:
-    adapter = _gated_adapter(alive=True, endpoint_alive=True)
-    session = asyncio.run(adapter.start(_plan()))
-    assert session.status == SessionStatus.RUNNING
-    assert session.error is None
-
-
-def test_start_returns_starting_when_endpoint_not_ready() -> None:
-    adapter = _gated_adapter(alive=True, endpoint_alive=False)
-    session = asyncio.run(adapter.start(_plan()))
-    assert session.status == SessionStatus.STARTING
-    assert session.error is None
-
-
-def test_start_fails_when_process_dies_before_ready(tmp_path: Path) -> None:
-    adapter = _gated_adapter(alive=False, endpoint_alive=False)
-    log = tmp_path / "boot.log"
-    log.write_text("loading weights\nCUDA out of memory\n")
-
-    async def run() -> None:
-        session = await adapter.start(_plan())
-        assert session.status == SessionStatus.FAILED
-        assert "exited before becoming ready" in (session.error or "")
-
-    asyncio.run(run())
-
-
 def test_startup_failure_message_includes_log_tail(tmp_path: Path) -> None:
     from llmctl.adapters._common import _tail_log
 
@@ -111,15 +83,6 @@ def test_startup_failure_message_includes_log_tail(tmp_path: Path) -> None:
     assert tail is not None
     assert "CUDA out of memory" in tail
     assert _tail_log(str(tmp_path / "missing.log")) is None
-
-
-def test_python_script_start_is_not_readiness_gated() -> None:
-    from llmctl.adapters.python_script import PythonScriptAdapter
-
-    adapter = PythonScriptAdapter(RuntimeConfig(), _FakeSupervisor(alive=True))
-    plan = _plan(runtime=RuntimeName.PYTHON_SCRIPT, command=["python3", "job.py"])
-    session = asyncio.run(adapter.start(plan))
-    assert session.status == SessionStatus.RUNNING
 
 
 def _service_with(tmp_path: Path, *, probe, pid_alive: bool) -> tuple[SessionService, Session]:

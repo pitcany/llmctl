@@ -14,7 +14,7 @@ from pathlib import Path
 
 from sqlmodel import Session
 
-from llmctl.db import ModelRecord, ProfileRecord, RuntimeName, get_engine, init_db
+from llmctl.db import ModelRecord, RuntimeName, get_engine, init_db
 from llmctl.schemas import SessionStartRequest
 from llmctl.services.lanes import Lane, build_catalog
 from llmctl.services.scheduler import SchedulerService
@@ -101,28 +101,3 @@ def test_broken_lane_source_does_not_block_planning(tmp_path):
     db = _db(tmp_path)
     model = _model(db)
     assert _lane_refusals(_plan(db, model, broken)) == []
-
-
-def test_start_request_falls_back_to_the_default_profile(tmp_path):
-    from llmctl.cli import _build_start_request
-
-    db = _db(tmp_path)
-    profile = ProfileRecord(
-        name="gpt-oss-120b-swap", runtime=RuntimeName.LLAMA_CPP, parameters={"port": 8005}
-    )
-    db.add(profile)
-    db.commit()
-    db.refresh(profile)
-    model = _model(db)
-    model.default_profile_id = profile.id
-    db.add(model)
-    db.commit()
-
-    request = _build_start_request(db, model.name, None, "auto", False, False, True)
-    assert request.profile_id == profile.id
-
-    explicit = ProfileRecord(name="other", runtime=RuntimeName.LLAMA_CPP, parameters={})
-    db.add(explicit)
-    db.commit()
-    request = _build_start_request(db, model.name, "other", "auto", False, False, True)
-    assert request.profile_id == explicit.id

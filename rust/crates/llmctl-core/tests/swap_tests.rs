@@ -313,6 +313,62 @@ fn without_a_matrix_llama_swap_keeps_one_lane_and_groups_are_not_guessed() {
 }
 
 #[test]
+fn native_routing_fields_round_trip_but_never_get_a_legacy_prediction() {
+    // v278's selected router lives under `routing`, not the legacy
+    // top-level `matrix`. Ignoring it would falsely predict exclusivity.
+    let policies = [
+        ("routing", "routing:\n  router:\n    use: capacity\n    settings:\n      capacity:\n        pools: {vram: 24}\n"),
+        ("routing", "routing:\n  router:\n    use: matrix\n    settings:\n      matrix:\n        vars: {a: lane-a, b: lane-b}\n        sets: {pair: 'a & b'}\n"),
+        ("selectors", "selectors:\n  auto:\n    strategy: fit\n    targets: [lane-a, lane-b]\n    settings: {no_evict: true}\n"),
+        ("profiles", "profiles:\n  small:\n    description: local\n    pins: {auto: lane-b}\n"),
+        ("groups", "groups:\n  together: {swap: false, members: [lane-a, lane-b]}\n"),
+    ];
+    for (key, policy) in policies {
+        // Also prove an old matrix cannot mask the unsupported native policy.
+        for base in [COMMENTED, MBP2] {
+            let text = format!("{policy}{base}");
+            let (cfg, rendered) = swap::roundtrip(&text).unwrap();
+            assert_eq!(swap::import(&rendered).unwrap(), cfg);
+            let target = cfg.lanes[0].id.clone();
+            for running in [vec![], vec![target.clone()]] {
+                let error = swap::predict_swap(&cfg, &target, &running).unwrap_err();
+                assert!(error.contains(key) && error.contains("preserved"), "{error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn capacity_costs_and_unknown_matrix_options_cannot_be_silently_ignored() {
+    for key in ["capacities", "evict_cost"] {
+        let mut cfg = swap::import(COMMENTED).unwrap();
+        let value = if key == "capacities" {
+            serde_yaml::from_str("{vram: 12}").unwrap()
+        } else {
+            4.into()
+        };
+        cfg.lanes[0].set(key, value);
+        let rendered = swap::check_render(&cfg).unwrap();
+        assert_eq!(swap::import(&rendered).unwrap(), cfg);
+        let error = swap::predict_swap(&cfg, "lane-b", &[]).unwrap_err();
+        assert!(error.contains(key), "{error}");
+    }
+    let text = COMMENTED.replace("matrix:\n", "matrix:\n  future_option: true\n");
+    let (cfg, _) = swap::roundtrip(&text).unwrap();
+    assert!(swap::predict_swap(&cfg, "lane-b", &[]).unwrap_err().contains("matrix.future_option"));
+}
+
+#[test]
+fn deployed_v230_policy_fixtures_still_support_every_lane_prediction() {
+    for text in [M5, MBP2] {
+        let cfg = swap::import(text).unwrap();
+        for lane in &cfg.lanes {
+            assert!(swap::predict_swap(&cfg, &lane.id, &[]).is_ok(), "{}", lane.id);
+        }
+    }
+}
+
+#[test]
 fn the_budget_is_summed_over_every_combination_the_matrix_allows() {
     let cfg = llmctl_core::swap::import(
         r#"matrix:
