@@ -29,6 +29,10 @@ use crate::engine::{Effect, Engine, EngineError, UnitProbe};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpsError {
+    #[error("native actuator refused: {0}")]
+    NativeRefused(String),
+    #[error("native record missing: {0}")]
+    NativeMissing(String),
     #[error("invalid request: {0}")]
     Invalid(String),
     #[error("unknown workload: {0}")]
@@ -117,6 +121,7 @@ impl OpsError {
     /// Wire code + HTTP status for the API layer.
     pub fn code_and_status(&self) -> (&'static str, u16) {
         match self {
+            OpsError::NativeRefused(_) | OpsError::NativeMissing(_) => (llmctl_client::wire::codes::INVALID_STATE, 409),
             OpsError::Invalid(_) => (llmctl_client::wire::codes::INVALID_REQUEST, 400),
             OpsError::UnknownWorkload(_) => (llmctl_client::wire::codes::UNKNOWN_WORKLOAD, 404),
             OpsError::ProtocolMismatch { .. } => {
@@ -252,7 +257,9 @@ pub struct OpManager {
     faults_path: Option<std::path::PathBuf>,
     /// Serializes admission (checks + insert) so two clients cannot both
     /// pass the overlap check concurrently.
-    admit_lock: tokio::sync::Mutex<()>,
+    pub(crate) protected_socket: Option<std::path::PathBuf>,
+    pub(crate) native_hold: std::sync::Mutex<Option<(String,crate::coord::OpLock)>>,
+    pub(crate) admit_lock: tokio::sync::Mutex<()>,
     /// Set when the host runs the systemd adapter: lets the executor apply
     /// owned definitions (upgrade steps) mid-operation.
     pub(crate) own_ctx: Option<Arc<crate::own::OwnCtx>>,
@@ -271,6 +278,8 @@ impl OpManager {
             inventory: RwLock::new(inventory),
             faults_path,
             pending_switch: Default::default(),
+            protected_socket: None,
+            native_hold: std::sync::Mutex::new(None),
             admit_lock: tokio::sync::Mutex::new(()),
             own_ctx: None,
         }
@@ -285,7 +294,7 @@ impl OpManager {
     /// time, and explicit unresolved outcomes must be acknowledged first.
     /// Downloads (`Acquire`) are their own class: a download that runs for
     /// an hour must not block a swap, and a swap must not block a download.
-    async fn check_blockers(&self, admitting_download: bool) -> Result<(), OpsError> {
+    pub(crate) async fn check_blockers(&self, admitting_download: bool) -> Result<(), OpsError> {
         for row in self.db.unresolved_ops().await? {
             if !row.status.is_terminal() && (row.kind == OpKind::Acquire) == admitting_download {
                 return Err(OpsError::Overlapping {
@@ -310,6 +319,9 @@ impl OpManager {
     /// changes the inventory. Fails like admission would when another
     /// mutation is active or an outcome is unacknowledged.
     pub async fn quiesce(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, OpsError> {
+        if self.protected_socket.is_some() {
+            return Err(OpsError::Unsupported("protected host configuration is frozen".into()));
+        }
         let guard = self.admit_lock.lock().await;
         self.check_blockers(false).await?;
         Ok(guard)
@@ -989,6 +1001,9 @@ impl OpManager {
         let name =
             WorkloadName::new(&params.workload).map_err(|e| OpsError::Invalid(e.to_string()))?;
 
+        if self.protected_socket.is_some() {
+            return Err(OpsError::Unsupported("this host delegates mutations to protected native transactions".into()));
+        }
         let fingerprint = params.fingerprint();
         let _guard = self.admit_lock.lock().await;
 

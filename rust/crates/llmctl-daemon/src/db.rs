@@ -70,7 +70,12 @@ pub struct OpMutation {
     pub acknowledged: bool,
 }
 
+enum ProtectedRows { OpenTransitions, RecentTransitions, OutstandingLeases }
+
 enum DbMsg {
+    ProtectedGet(String, String, oneshot::Sender<Result<Option<String>, DbError>>),
+    ProtectedPut(String, String, String, oneshot::Sender<Result<(), DbError>>),
+    ProtectedRows(ProtectedRows, oneshot::Sender<Result<Vec<String>, DbError>>),
     MetaGet(String, oneshot::Sender<Result<Option<String>, DbError>>),
     MetaSet(String, String, oneshot::Sender<Result<(), DbError>>),
     InsertOp(Box<OpRow>, oneshot::Sender<Result<(), DbError>>),
@@ -221,6 +226,35 @@ impl Db {
         }
     }
 
+    pub(crate) async fn protected_get(&self, class: &str, id: &str) -> Result<Option<String>, DbError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ProtectedGet(class.into(), id.into(), tx))?;
+        rx.await.map_err(|_| DbError::Closed)?
+    }
+
+    pub(crate) async fn protected_put(&self, class: &str, id: &str, body: String) -> Result<(), DbError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ProtectedPut(class.into(), id.into(), body, tx))?;
+        rx.await.map_err(|_| DbError::Closed)?
+    }
+
+    pub(crate) async fn protected_open(&self) -> Result<Vec<String>, DbError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ProtectedRows(ProtectedRows::OpenTransitions,tx))?;
+        rx.await.map_err(|_| DbError::Closed)?
+    }
+
+    pub(crate) async fn protected_recent(&self) -> Result<Vec<String>, DbError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ProtectedRows(ProtectedRows::RecentTransitions,tx))?;
+        rx.await.map_err(|_| DbError::Closed)?
+    }
+
+    pub(crate) async fn protected_leases(&self) -> Result<Vec<String>, DbError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ProtectedRows(ProtectedRows::OutstandingLeases,tx))?;
+        rx.await.map_err(|_| DbError::Closed)?
+    }
     pub async fn meta_get(&self, key: &str) -> Result<Option<String>, DbError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::MetaGet(key.into(), tx))?;
@@ -432,6 +466,12 @@ pub struct RecoveryAttempt {
 }
 
 const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS protected_journal(
+  class TEXT NOT NULL,
+  id TEXT NOT NULL,
+  payload TEXT NOT NULL CHECK(json_valid(payload)),
+  PRIMARY KEY(class,id)
+);
 CREATE TABLE IF NOT EXISTS meta(
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -522,6 +562,27 @@ fn handle(conn: &mut Connection, msg: DbMsg) -> Result<(), Box<dyn std::error::E
     // Each message handler is one committed transaction; none of them wait
     // on anything external while holding the database.
     match msg {
+        DbMsg::ProtectedGet(class, id, tx) => {
+            let out = conn.query_row("SELECT payload FROM protected_journal WHERE class=?1 AND id=?2",
+                params![class,id], |r| r.get(0)).optional().map_err(DbError::from);
+            let _ = tx.send(out);
+        }
+        DbMsg::ProtectedPut(class, id, body, tx) => {
+            let out = conn.execute("INSERT INTO protected_journal VALUES(?1,?2,?3)
+                ON CONFLICT(class,id) DO UPDATE SET payload=excluded.payload", params![class,id,body])
+                .map(|_| ()).map_err(DbError::from);
+            let _ = tx.send(out);
+        }
+        DbMsg::ProtectedRows(view,tx) => {
+            let out = (|| -> Result<Vec<String>, DbError> {
+                let sql=match view { ProtectedRows::OpenTransitions =>"SELECT id FROM protected_journal WHERE class='transition' AND
+                    COALESCE(json_extract(payload,'$.state'),'invalid') NOT IN ('succeeded','failed_restored','expired','aborted','refused') ORDER BY rowid",ProtectedRows::RecentTransitions => "SELECT payload FROM protected_journal WHERE class='transition' ORDER BY rowid DESC LIMIT 100", ProtectedRows::OutstandingLeases => "SELECT payload FROM protected_journal WHERE class='lease' AND COALESCE(json_extract(payload,'$.state'),'invalid') NOT IN ('issued','refused','released','expired') ORDER BY rowid"};
+                let mut stmt = conn.prepare(sql)?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                Ok(rows.collect::<Result<_,_>>()?)
+            })();
+            let _ = tx.send(out);
+        }
         DbMsg::MetaGet(key, tx) => {
             let out = conn
                 .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {

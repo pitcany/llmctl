@@ -307,14 +307,12 @@ impl AppState {
         let supervisor: Arc<dyn Supervisor> = platform_supervisor(&inv);
         engines.insert(supervisor.engine_name().into(), supervisor_manager_engine(&inv));
         let engine: Arc<dyn Engine> = Arc::new(RoutedEngine::new(&inv, engines)?);
-        let ops = Arc::new(
-            OpManager::new(db, engine, Arc::new(inv), Some(paths.faults.clone())).with_own_ctx(
-                crate::own::OwnCtx {
-                    paths: paths.clone(),
-                    supervisor: supervisor.clone(),
-                },
-            ),
+        let protected = crate::protected::configured_socket(&db).await?;
+        let mut manager = OpManager::new(db, engine, Arc::new(inv), Some(paths.faults.clone())).with_own_ctx(
+            crate::own::OwnCtx { paths: paths.clone(), supervisor: supervisor.clone() },
         );
+        manager.protected_socket = protected;
+        let ops = Arc::new(manager);
 
         // Startup reconciliation: finalize anything a previous daemon left
         // nonterminal, honestly, before serving a single mutation.
@@ -498,8 +496,13 @@ pub(crate) async fn serve_bound(
     mut socket: crate::control_socket::ControlSocket,
 ) -> Result<(), String> {
     tracing::info!(socket = %state.paths.socket.display(), "llmctl daemon serving");
+    let strict = state.ops.protected_socket.is_some();
     let app = api::router(state.clone());
-    crate::recover::spawn(state);
+    if state.ops.protected_socket.is_some() {
+        crate::protected::spawn_reconciliation(state);
+    } else {
+        crate::recover::spawn(state);
+    }
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
     let signal = shutdown_signal();
     tokio::pin!(signal);
@@ -509,7 +512,16 @@ pub(crate) async fn serve_bound(
             // Keep axum's accept-error logging and backoff behavior.
             accepted = axum::serve::Listener::accept(&mut socket.listener) => accepted,
         };
-        let app = app.clone();
+        if strict && !stream.peer_cred().is_ok_and(|peer| peer.uid() == unsafe { libc::geteuid() }) {
+            tracing::warn!("refused protected control connection from unverified Unix peer");
+            continue;
+        }
+        let app = if strict {
+            let pid=stream.peer_cred().ok().and_then(|peer|peer.pid());
+            app.clone().layer(axum::Extension(crate::protected::CallbackPeer(pid)))
+        } else {
+            app.clone()
+        };
         let watcher = graceful.watcher();
         tokio::spawn(async move {
             if let Err(error) = serve_control_connection(stream, app, watcher).await {
