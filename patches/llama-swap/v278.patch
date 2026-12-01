@@ -1,0 +1,81 @@
+diff --git a/internal/router/base.go b/internal/router/base.go
+index 2154d97..5237ac9 100644
+--- a/internal/router/base.go
++++ b/internal/router/base.go
+@@ -2,6 +2,7 @@ package router
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"net/http"
+ 	"sort"
+@@ -293,20 +294,29 @@ func setLocalHint(r *http.Request, p process.Process) {
+ func (b *baseRouter) doSwap(ctx context.Context, modelID string, generation uint64, toStop []string) {
+ 	timeout := b.healthCheckTimeout()
+ 
++	// Keep errors in planner order even though independent stops run concurrently.
++	stopErrors := make([]error, len(toStop))
+ 	var wg sync.WaitGroup
+-	for _, mID := range toStop {
++	for i, id := range toStop {
+ 		wg.Add(1)
+-		go func(p process.Process, id string) {
++		go func() {
+ 			defer wg.Done()
+-			if err := p.Stop(timeout); err != nil {
+-				b.logger.Warnf("%s: stopping %s failed: %v", b.name, id, err)
++			victim := b.processes[id]
++			if err := victim.Stop(timeout); err != nil {
++				stopErrors[i] = fmt.Errorf("evicting %s: %w", id, err)
++			} else if state := victim.State(); state != process.StateStopped {
++				stopErrors[i] = fmt.Errorf("evicting %s: observed %s after stop", id, state)
+ 			}
+-		}(b.processes[mID], mID)
++		}()
+ 	}
+ 	wg.Wait()
+ 	if ctx.Err() != nil {
+ 		return
+ 	}
++	if err := errors.Join(stopErrors...); err != nil {
++		b.reportSwapDone(ctx, modelID, generation, err)
++		return
++	}
+ 
+ 	// EnsureReady rather than a State() check followed by Run: the router must
+ 	// not assume anything about the process. Deciding out here means acting on
+diff --git a/internal/router/base_test.go b/internal/router/base_test.go
+index 010595f..49df92d 100644
+--- a/internal/router/base_test.go
++++ b/internal/router/base_test.go
+@@ -524,6 +524,29 @@ func TestBaseRouter_OnDemandStart(t *testing.T) {
+ 	}
+ }
+ 
++type failedEviction struct {
++	*fakeProcess
++	stopErr error
++}
++
++func (p *failedEviction) Stop(time.Duration) error { return p.stopErr }
++
++func TestBaseRouter_FailedEvictionBlocksTarget(t *testing.T) {
++	for _, stopErr := range []error{fmt.Errorf("runtime still busy"), nil} {
++		target := newFakeProcess("target")
++		target.autoReady = true
++		victim := &failedEviction{newFakeProcess("prior"), stopErr}
++		victim.markReady()
++		b := newTestBase(t, map[string]process.Process{"target": target, "prior": victim},
++			&stubPlanner{evict: map[string][]string{"target": {"prior"}}})
++		w := httptest.NewRecorder()
++		b.ServeHTTP(w, newRequest("target"))
++		if w.Code < 400 || !strings.Contains(w.Body.String(), "prior") || target.runCalls.Load() != 0 {
++			t.Fatalf("stop=%v response=%d %q starts=%d", stopErr, w.Code, w.Body.String(), target.runCalls.Load())
++		}
++	}
++}
++
+ func TestBaseRouter_StartGateRefusesSwap(t *testing.T) {
+ 	a := newFakeProcess("a")
+ 	a.autoReady = true

@@ -796,7 +796,7 @@ pub async fn swap(
                 timeout_secs: LANE_LOAD_TIMEOUT_SECS,
             }
         }],
-        // Nothing to undo: an evicted lane loads again on its next request.
+        // Legacy actuators cannot replay an exact preimage. An uncertain load fences admission.
         rollback: Vec::new(),
     };
     let key = req.idempotency_key.clone().unwrap_or_else(|| {

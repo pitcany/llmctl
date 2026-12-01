@@ -362,6 +362,17 @@ async fn daemon_restart_reconciles_honestly() {
     child.kill_now();
     std::fs::remove_file(&socket).unwrap_or(());
 
+    // Recent successful downloads must not hide a much older effect or its recovery fence.
+    let db = rusqlite::Connection::open(dir.path().join("ops.sqlite3")).unwrap();
+    db.execute_batch(r#"
+        WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<1001)
+        INSERT INTO operations (id,idempotency_key,kind,workload,status,plan,phases,acknowledged,created_at,updated_at)
+        SELECT 'later-'||n, 'later-'||n, '"acquire"', workload, '"succeeded"', plan, phases, 0,
+               '2099-01-01T00:00:00Z','2099-01-01T00:00:00Z' FROM seq CROSS JOIN operations
+        WHERE idempotency_key='k-crash-1';
+    "#).unwrap();
+    drop(db);
+
     // Round 2: restart on the same data dir.
     std::fs::write(dir.path().join("faults.json"), b"{}").unwrap();
     let child2 = spawn_daemon_on(&socket);

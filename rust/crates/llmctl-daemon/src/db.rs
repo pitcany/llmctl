@@ -76,7 +76,7 @@ enum DbMsg {
     InsertOp(Box<OpRow>, oneshot::Sender<Result<(), DbError>>),
     GetOp(String, oneshot::Sender<Result<Option<OpRow>, DbError>>),
     FindByKey(String, oneshot::Sender<Result<Option<OpRow>, DbError>>),
-    ListOps(usize, oneshot::Sender<Result<Vec<OpRow>, DbError>>),
+    ListOps(Option<usize>, oneshot::Sender<Result<Vec<OpRow>, DbError>>),
     MutateOp(String, OpMutation, oneshot::Sender<Result<(), DbError>>),
     SetIntent(String, String, oneshot::Sender<Result<(), DbError>>),
     GetIntents(oneshot::Sender<Result<Vec<(String, String)>, DbError>>),
@@ -253,7 +253,14 @@ impl Db {
 
     pub async fn list_ops(&self, limit: usize) -> Result<Vec<OpRow>, DbError> {
         let (tx, rx) = oneshot::channel();
-        self.send(DbMsg::ListOps(limit, tx))?;
+        self.send(DbMsg::ListOps(Some(limit), tx))?;
+        rx.await.map_err(|_| DbError::Closed)?
+    }
+
+    /// All rows that can still block admission or require crash reconciliation.
+    pub async fn unresolved_ops(&self) -> Result<Vec<OpRow>, DbError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ListOps(None, tx))?;
         rx.await.map_err(|_| DbError::Closed)?
     }
 
@@ -597,14 +604,20 @@ fn handle(conn: &mut Connection, msg: DbMsg) -> Result<(), Box<dyn std::error::E
             let _ = tx.send(out);
         }
         DbMsg::ListOps(limit, tx) => {
-            let mut stmt = conn.prepare(
+            let selection = match limit {
+                Some(_) => "ORDER BY created_at DESC LIMIT ?1",
+                None => r#"WHERE status NOT IN ('"succeeded"', '"failed"', '"canceled"')
+                              AND (acknowledged = 0 OR status NOT IN ('"interrupted"', '"needs_attention"'))
+                           ORDER BY created_at DESC"#,
+            };
+            let mut stmt = conn.prepare(&format!(
                 "SELECT id, idempotency_key, kind, workload, status,
                         plan, phases, result, recovery, acknowledged,
                         created_at, updated_at, request_fingerprint
-                 FROM operations ORDER BY created_at DESC LIMIT ?1",
-            )?;
+                 FROM operations {selection}",
+            ))?;
             let out = stmt
-                .query_map(params![limit as i64], op_row_from)
+                .query_map(rusqlite::params_from_iter(limit.map(|n| i64::try_from(n).unwrap_or(i64::MAX))), op_row_from)
                 .map_err(DbError::from)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(DbError::from);
