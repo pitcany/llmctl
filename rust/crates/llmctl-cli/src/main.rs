@@ -858,6 +858,17 @@ async fn main() -> ExitCode {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let cli = Cli::parse();
+    #[cfg(unix)]
+    if matches!(&cli.command, Command::Daemon { .. }) {
+        // A disconnected client is an I/O error for the long-lived server,
+        // not a reason to terminate it. In particular, a delayed admission
+        // acknowledgement can write to a peer that already timed out.
+        // SAFETY: called before the daemon starts accepting connections;
+        // SIG_IGN is a valid disposition for SIGPIPE.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        }
+    }
     enroll::use_data_dir(
         cli.data_dir
             .clone()

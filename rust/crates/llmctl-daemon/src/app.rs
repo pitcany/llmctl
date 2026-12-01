@@ -442,14 +442,55 @@ pub async fn serve(state: Arc<AppState>) -> Result<(), String> {
     serve_bound(state, socket).await
 }
 
-pub(crate) async fn serve_bound(state: Arc<AppState>, socket: crate::control_socket::ControlSocket) -> Result<(), String> {
+pub(crate) async fn serve_bound(
+    state: Arc<AppState>,
+    mut socket: crate::control_socket::ControlSocket,
+) -> Result<(), String> {
     tracing::info!(socket = %state.paths.socket.display(), "llmctl-next daemon serving");
     let app = api::router(state.clone());
     crate::recover::spawn(state);
-    axum::serve(socket.listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| format!("server error: {e}"))
+    let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+    let signal = shutdown_signal();
+    tokio::pin!(signal);
+    loop {
+        let (stream, _) = tokio::select! {
+            _ = &mut signal => break,
+            // Keep axum's accept-error logging and backoff behavior.
+            accepted = axum::serve::Listener::accept(&mut socket.listener) => accepted,
+        };
+        let app = app.clone();
+        let watcher = graceful.watcher();
+        tokio::spawn(async move {
+            if let Err(error) = serve_control_connection(stream, app, watcher).await {
+                tracing::debug!(%error, "control connection closed with an error");
+            }
+        });
+    }
+    drop(socket.listener);
+    // Retain the data-directory/socket ownership until active HTTP responses
+    // finish, as with axum's previous with_graceful_shutdown wrapper.
+    graceful.shutdown().await;
+    Ok(())
+}
+
+async fn serve_control_connection<I>(
+    stream: I,
+    app: axum::Router,
+    watcher: hyper_util::server::graceful::Watcher,
+) -> Result<(), hyper::Error>
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    // The stdio bridge half-closes its write side after the complete request
+    // reaches EOF. Hyper's default half_close(false) can cancel a pending
+    // response at that EOF; preserve the response half of this byte pipe.
+    let connection = hyper::server::conn::http1::Builder::new()
+        .half_close(true)
+        .serve_connection(
+            hyper_util::rt::TokioIo::new(stream),
+            hyper_util::service::TowerToHyperService::new(app),
+        );
+    watcher.watch(connection).await
 }
 
 async fn shutdown_signal() {
@@ -470,5 +511,120 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::serve_control_connection;
+    use axum::{
+        routing::{get, post},
+        Router,
+    };
+    use hyper_util::server::graceful::GracefulShutdown;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn complete_request_and_write_eof_still_receive_the_pending_response() {
+        let app = Router::new()
+            .route(
+                "/health",
+                get(|| async {
+                    tokio::task::yield_now().await;
+                    "healthy"
+                }),
+            )
+            .route(
+                "/echo",
+                post(|body: String| async {
+                    tokio::task::yield_now().await;
+                    body
+                }),
+            );
+
+        for (request, body) in [
+            ("GET /health HTTP/1.1\r\nhost: test\r\nconnection: close\r\n\r\n", "healthy"),
+            ("POST /echo HTTP/1.1\r\nhost: test\r\nconnection: close\r\ncontent-length: 7\r\n\r\npayload", "payload"),
+        ] {
+            // Queue the complete request and EOF before polling the server.
+            // The handler yields so EOF arrives while its response is pending,
+            // without a socket, process-scheduling race, sleep, or retry.
+            let (mut client, stream) = tokio::io::duplex(4096);
+            client.write_all(request.as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+            let graceful = GracefulShutdown::new();
+            let server = serve_control_connection(stream, app.clone(), graceful.watcher());
+            let read = async {
+                let mut response = String::new();
+                client.read_to_string(&mut response).await.unwrap();
+                response
+            };
+            let (result, response) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                async { tokio::join!(server, read) },
+            )
+            .await
+            .expect("half-closed request must finish");
+            assert!(result.is_ok(), "{result:?}: {response:?}");
+            assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+            assert_eq!(response.split_once("\r\n\r\n").unwrap().1, body);
+            graceful.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_waits_for_the_half_closed_clients_response() {
+        use std::{
+            future::{poll_fn, Future},
+            sync::Arc,
+            task::Poll,
+        };
+        use tokio::sync::Notify;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let app = Router::new().route(
+            "/wait",
+            get({
+                let entered = entered.clone();
+                let release = release.clone();
+                move || {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        "finished"
+                    }
+                }
+            }),
+        );
+        let (mut client, stream) = tokio::io::duplex(4096);
+        client
+            .write_all(b"GET /wait HTTP/1.1\r\nhost: test\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let graceful = GracefulShutdown::new();
+        let server = tokio::spawn(serve_control_connection(stream, app, graceful.watcher()));
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("handler started");
+
+        let shutdown = graceful.shutdown();
+        tokio::pin!(shutdown);
+        assert!(poll_fn(|cx| Poll::Ready(shutdown.as_mut().poll(cx).is_pending())).await);
+        release.notify_one();
+
+        let mut response = String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            client.read_to_string(&mut response).await.unwrap();
+            server.await.unwrap().unwrap();
+            shutdown.await;
+        })
+        .await
+        .expect("shutdown drains the response");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+        assert_eq!(response.split_once("\r\n\r\n").unwrap().1, "finished");
     }
 }
