@@ -328,15 +328,11 @@ const COLD_FAILURE_COOLDOWN: Duration = Duration::from_secs(300);
 async fn cold_cooling(s: &AppState, target: &str) -> Result<bool> {
     let since = chrono::Utc::now()
         - chrono::Duration::from_std(COLD_FAILURE_COOLDOWN).unwrap_or_default();
-    for data in s.ops.db().protected_recent().await? {
-        let Ok(r) = serde_json::from_str::<Record>(&data) else {
-            continue;
-        };
-        if r.id.starts_with("cold-")
-            && r.target == target
-            && r.state == "failed_restored"
-            && r.updated_at > since
-        {
+    for data in s.ops.db().protected_failed_cold_loads().await? {
+        // Fail closed: an unreadable record cannot prove the target is not cooling down.
+        let r = serde_json::from_str::<Record>(&data)
+            .map_err(|_| refuse("corrupt protected transaction record"))?;
+        if r.target == target && r.updated_at > since {
             return Ok(true);
         }
     }

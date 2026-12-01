@@ -70,7 +70,7 @@ pub struct OpMutation {
     pub acknowledged: bool,
 }
 
-enum ProtectedRows { OpenTransitions, RecentTransitions, OutstandingLeases }
+enum ProtectedRows { OpenTransitions, RecentTransitions, OutstandingLeases, FailedColdLoads }
 
 enum DbMsg {
     ProtectedGet(String, String, oneshot::Sender<Result<Option<String>, DbError>>),
@@ -247,6 +247,13 @@ impl Db {
     pub(crate) async fn protected_recent(&self) -> Result<Vec<String>, DbError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::ProtectedRows(ProtectedRows::RecentTransitions,tx))?;
+        rx.await.map_err(|_| DbError::Closed)?
+    }
+
+    /// Every failed cold load, unbounded: the cooldown must see the whole window.
+    pub(crate) async fn protected_failed_cold_loads(&self) -> Result<Vec<String>, DbError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ProtectedRows(ProtectedRows::FailedColdLoads,tx))?;
         rx.await.map_err(|_| DbError::Closed)?
     }
 
@@ -576,7 +583,7 @@ fn handle(conn: &mut Connection, msg: DbMsg) -> Result<(), Box<dyn std::error::E
         DbMsg::ProtectedRows(view,tx) => {
             let out = (|| -> Result<Vec<String>, DbError> {
                 let sql=match view { ProtectedRows::OpenTransitions =>"SELECT id FROM protected_journal WHERE class='transition' AND
-                    COALESCE(json_extract(payload,'$.state'),'invalid') NOT IN ('succeeded','failed_restored','expired','aborted','refused') ORDER BY rowid",ProtectedRows::RecentTransitions => "SELECT payload FROM protected_journal WHERE class='transition' ORDER BY rowid DESC LIMIT 100", ProtectedRows::OutstandingLeases => "SELECT payload FROM protected_journal WHERE class='lease' AND COALESCE(json_extract(payload,'$.state'),'invalid') NOT IN ('issued','refused','released','expired') ORDER BY rowid"};
+                    COALESCE(json_extract(payload,'$.state'),'invalid') NOT IN ('succeeded','failed_restored','expired','aborted','refused') ORDER BY rowid",ProtectedRows::RecentTransitions => "SELECT payload FROM protected_journal WHERE class='transition' ORDER BY rowid DESC LIMIT 100", ProtectedRows::OutstandingLeases => "SELECT payload FROM protected_journal WHERE class='lease' AND COALESCE(json_extract(payload,'$.state'),'invalid') NOT IN ('issued','refused','released','expired') ORDER BY rowid", ProtectedRows::FailedColdLoads => "SELECT payload FROM protected_journal WHERE class='transition' AND id LIKE 'cold-%' AND json_extract(payload,'$.state')='failed_restored' ORDER BY rowid"};
                 let mut stmt = conn.prepare(sql)?;
                 let rows = stmt.query_map([], |r| r.get(0))?;
                 Ok(rows.collect::<Result<_,_>>()?)

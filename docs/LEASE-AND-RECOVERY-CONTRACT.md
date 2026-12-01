@@ -609,7 +609,9 @@ contract. Where this section is narrower, the narrower statement applies.
   paths, media and WebSocket adapters, and retargeting a resident lease.
 - Concurrent transitions inside one envelope.
 - Processes that leave the supervisor's process group. `llmctl-lease-run`
-  signals only that group.
+  signals only that group. If the supervisor itself is killed with SIGKILL,
+  only the job leader dies; its forked workers keep running until they exit,
+  and the lease stays in force until its TTL ends.
 - A holder whose supervisor exits before a successful release loses its
   credential file. The lease then stays in force until it expires or an
   operator revokes it.
