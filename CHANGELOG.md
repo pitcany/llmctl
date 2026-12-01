@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- The verified Rust cutover is the default product: `llmctl-next` provides the
+  CLI, TUI and host daemon. The Python `llmctl` executable is an argv-preserving
+  exec shim; `LLMCTL_NEXT_BIN` can select one Rust executable path.
+- Remove the Python Typer CLI, Textual screens, HTTP API, web dashboard,
+  gateway, process/session supervisors, swap executors and optional delegation
+  fallback. Retained lifecycle import names refuse before effects. Git history
+  preserves the previous controllers; no archived runtime is shipped.
+- Make Python data/measurement helper dependencies optional. The default
+  compatibility package has no third-party runtime dependencies. Preserve
+  historical data, preset parity fixtures, registry, download, telemetry and
+  benchmark helpers. [Retirement map](docs/POST-CUTOVER-RETIREMENT.md).
+- Refuse Rust llama-swap eviction predictions for unmodeled native routing,
+  capacity, selectors, profiles or matrix options. Lossless import and render
+  remain available; v230 Mac configuration fixtures remain supported.
+
+## Historical Python development notes (before 0.4)
+
+The following records describe the superseded Python application.
+
 - `llmctl schema` and `GET /schema` return one JSON document with every state
   vocabulary, the session transition table, how each operation phase renders,
   and the JSON Schema of the API models, built from the enums at run time.

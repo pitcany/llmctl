@@ -277,18 +277,3 @@ def test_a_model_its_unit_serves_reads_serving_and_swap_does_nothing() -> None:
         "gpt-oss (llama.cpp) is already running as gpt-oss-120b.service on port 8005; "
         "nothing to do."
     ]
-
-
-def test_cli_stops_before_swapping_to_a_running_model() -> None:
-    from rich.console import Console
-
-    from llmctl import cli_swap
-
-    state, row = _state_with_unit(active=True)
-    console = Console(record=True, width=200)
-    assert cli_swap.print_preview(state, row, console) is False
-    assert "already running as gpt-oss-120b.service" in console.export_text()
-
-    state, row = _state_with_unit(active=False)
-    assert state.state_of(row) == ""
-    assert cli_swap.print_preview(state, row, Console(record=True, width=200)) is True

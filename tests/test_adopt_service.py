@@ -165,29 +165,6 @@ def test_reconcile_adopted_probe_success_revives_stopped(tmp_path: Path) -> None
         db.close()
 
 
-def test_stop_adopted_refuses(tmp_path: Path) -> None:
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"])
-    try:
-        session = service.adopt(RuntimeName.VLLM, "http://127.0.0.1:8003")
-        with pytest.raises(AdoptError, match="adopted"):
-            service.stop(session.id)
-        refreshed = service.get_session(session.id)
-        assert refreshed is not None
-        assert refreshed.status == SessionStatus.RUNNING  # unchanged
-    finally:
-        db.close()
-
-
-def test_restart_adopted_refuses(tmp_path: Path) -> None:
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"])
-    try:
-        session = service.adopt(RuntimeName.VLLM, "http://127.0.0.1:8003")
-        with pytest.raises(AdoptError, match="adopted"):
-            service.restart(session.id)
-    finally:
-        db.close()
-
-
 def _recording_systemctl(
     returncode: int = 0, stderr: str = ""
 ) -> tuple[list[list[str]], SystemctlRunner]:
@@ -199,190 +176,6 @@ def _recording_systemctl(
         return subprocess.CompletedProcess(argv, returncode, "", stderr)
 
     return calls, SystemctlRunner(runner=fake)
-
-
-def test_stop_adopted_with_unit_and_flag_stops_unit(tmp_path: Path) -> None:
-    calls, runner = _recording_systemctl()
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"], systemctl=runner)
-    try:
-        session = service.adopt(
-            RuntimeName.VLLM, "http://127.0.0.1:8003", systemd_unit="vllm-tp"
-        )
-        result = service.stop(session.id, stop_unit=True)
-        assert result is not None
-        assert result.status == SessionStatus.STOPPED
-        # the row is kept (detach deletes; stop marks stopped)
-        refreshed = service.get_session(session.id)
-        assert refreshed is not None
-        assert refreshed.status == SessionStatus.STOPPED
-        # exactly one `systemctl stop vllm-tp` was issued
-        assert any("stop" in argv and "vllm-tp" in argv for argv in calls)
-    finally:
-        db.close()
-
-
-def test_stop_adopted_user_unit_uses_user_scope(tmp_path: Path) -> None:
-    """A user-scope unit must be stopped with ``--user`` and without sudo.
-
-    The llama.cpp servers (deepseek-v4-flash-0731, gpt-oss-120b) are user
-    units. Stopping them as ``sudo systemctl stop`` looks for a system unit
-    of that name and fails, and the NOPASSWD contract does not cover them.
-    """
-    calls: list[list[str]] = []
-
-    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
-        calls.append(argv)
-        # Only the user manager has this unit loaded.
-        if "show" in argv:
-            state = "loaded" if "--user" in argv else "not-found"
-            return subprocess.CompletedProcess(argv, 0, f"{state}\n", "")
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    runner = SystemctlRunner(runner=fake)
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"], systemctl=runner)
-    try:
-        session = service.adopt(
-            RuntimeName.LLAMA_CPP, "http://127.0.0.1:8005", systemd_unit="gpt-oss-120b"
-        )
-        result = service.stop(session.id, stop_unit=True)
-        assert result is not None
-        assert result.status == SessionStatus.STOPPED
-
-        stops = [argv for argv in calls if "stop" in argv]
-        assert stops == [["systemctl", "--user", "stop", "gpt-oss-120b"]]
-        assert "sudo" not in stops[0]
-    finally:
-        db.close()
-
-
-def test_stop_adopted_flag_without_unit_still_refuses(tmp_path: Path) -> None:
-    calls, runner = _recording_systemctl()
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"], systemctl=runner)
-    try:
-        session = service.adopt(RuntimeName.VLLM, "http://127.0.0.1:8003")  # no unit
-        with pytest.raises(AdoptError, match="adopted"):
-            service.stop(session.id, stop_unit=True)
-        assert calls == []  # never shelled out to systemctl
-    finally:
-        db.close()
-
-
-def test_restart_adopted_with_unit_and_flag_restarts_unit(tmp_path: Path) -> None:
-    """`restart --systemd` mirrors `stop --systemd` for a system-scope unit."""
-    calls, runner = _recording_systemctl()
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"], systemctl=runner)
-    try:
-        session = service.adopt(
-            RuntimeName.VLLM, "http://127.0.0.1:8003", systemd_unit="vllm-tp"
-        )
-        result = service.restart(session.id, restart_unit=True)
-        assert result is not None
-        # STARTING, not RUNNING: systemd accepted the restart but the endpoint
-        # answers only once the model is loaded. reconcile promotes it.
-        assert result.status == SessionStatus.STARTING
-        assert result.error is None
-        restarts = [argv for argv in calls if "restart" in argv]
-        assert restarts == [["sudo", "systemctl", "restart", "vllm-tp"]]
-    finally:
-        db.close()
-
-
-def test_restart_adopted_user_unit_uses_user_scope(tmp_path: Path) -> None:
-    """The llama.cpp servers are user units — no sudo, `--user` instead."""
-    calls: list[list[str]] = []
-
-    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
-        calls.append(argv)
-        if "show" in argv:
-            state = "loaded" if "--user" in argv else "not-found"
-            return subprocess.CompletedProcess(argv, 0, f"{state}\n", "")
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    db, service = _make_service(
-        tmp_path, lambda u, _t: ["m"], systemctl=SystemctlRunner(runner=fake)
-    )
-    try:
-        session = service.adopt(
-            RuntimeName.LLAMA_CPP, "http://127.0.0.1:8005", systemd_unit="gpt-oss-120b"
-        )
-        result = service.restart(session.id, restart_unit=True)
-        assert result is not None
-        assert result.status == SessionStatus.STARTING
-        restarts = [argv for argv in calls if "restart" in argv]
-        assert restarts == [["systemctl", "--user", "restart", "gpt-oss-120b"]]
-        assert "sudo" not in restarts[0]
-    finally:
-        db.close()
-
-
-def test_restart_adopted_revives_a_stopped_row(tmp_path: Path) -> None:
-    """`systemctl restart` starts an inactive unit, so a stopped row comes back.
-
-    This is the half of the symmetry that `stop --systemd` alone left missing:
-    without it an operator could take an adopted unit down through llmctl but
-    not bring it back.
-    """
-    calls, runner = _recording_systemctl()
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"], systemctl=runner)
-    try:
-        session = service.adopt(
-            RuntimeName.VLLM, "http://127.0.0.1:8003", systemd_unit="vllm-tp"
-        )
-        stopped = service.stop(session.id, stop_unit=True)
-        assert stopped is not None and stopped.status == SessionStatus.STOPPED
-
-        revived = service.restart(session.id, restart_unit=True)
-        assert revived is not None
-        assert revived.status == SessionStatus.STARTING
-        assert revived.stopped_at is None
-    finally:
-        db.close()
-
-
-def test_restart_adopted_flag_without_unit_still_refuses(tmp_path: Path) -> None:
-    calls, runner = _recording_systemctl()
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"], systemctl=runner)
-    try:
-        session = service.adopt(RuntimeName.VLLM, "http://127.0.0.1:8003")  # no unit
-        with pytest.raises(AdoptError, match="adopted"):
-            service.restart(session.id, restart_unit=True)
-        assert calls == []  # never shelled out to systemctl
-    finally:
-        db.close()
-
-
-def test_restart_adopted_systemctl_failure_raises(tmp_path: Path) -> None:
-    _calls, runner = _recording_systemctl(returncode=1, stderr="Failed to restart")
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"], systemctl=runner)
-    try:
-        session = service.adopt(
-            RuntimeName.VLLM, "http://127.0.0.1:8003", systemd_unit="vllm-tp"
-        )
-        with pytest.raises(AdoptError, match="failed"):
-            service.restart(session.id, restart_unit=True)
-        # a failed restart must not claim the session is coming back
-        refreshed = service.get_session(session.id)
-        assert refreshed is not None
-        assert refreshed.status == SessionStatus.RUNNING
-    finally:
-        db.close()
-
-
-def test_stop_adopted_systemctl_failure_raises(tmp_path: Path) -> None:
-    _calls, runner = _recording_systemctl(returncode=1, stderr="Failed to stop")
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"], systemctl=runner)
-    try:
-        session = service.adopt(
-            RuntimeName.VLLM, "http://127.0.0.1:8003", systemd_unit="vllm-tp"
-        )
-        with pytest.raises(AdoptError, match="failed"):
-            service.stop(session.id, stop_unit=True)
-        # the failed stop must not have flipped the row to STOPPED
-        refreshed = service.get_session(session.id)
-        assert refreshed is not None
-        assert refreshed.status == SessionStatus.RUNNING
-    finally:
-        db.close()
 
 
 def test_reconcile_probes_fresh_each_call(tmp_path: Path) -> None:
@@ -684,60 +477,6 @@ def test_list_sessions_round_trips_adopt_fields(tmp_path: Path) -> None:
         db.close()
 
 
-def test_reconcile_leaves_a_starting_adopted_row_alone_while_loading(
-    tmp_path: Path,
-) -> None:
-    """A restarted unit is loading; an unavailable probe must not call it STOPPED.
-
-    `restart --systemd` records STARTING precisely because the endpoint cannot
-    answer for minutes. Marking it STOPPED with "endpoint failed to respond"
-    would report the opposite of what happened.
-    """
-    probes: list[list[str] | None] = [["m"], None]
-
-    def probe(_url: str, _t: float) -> list[str] | None:
-        return probes.pop(0) if probes else None
-
-    calls, runner = _recording_systemctl()
-    db, service = _make_service(tmp_path, probe, systemctl=runner)
-    try:
-        session = service.adopt(
-            RuntimeName.VLLM, "http://127.0.0.1:8003", systemd_unit="vllm-tp"
-        )
-        restarted = service.restart(session.id, restart_unit=True)
-        assert restarted is not None and restarted.status == SessionStatus.STARTING
-
-        assert service.reconcile() == 0  # nothing changed
-        refreshed = service.get_session(session.id)
-        assert refreshed is not None
-        assert refreshed.status == SessionStatus.STARTING
-        assert refreshed.error is None
-    finally:
-        db.close()
-
-
-def test_reconcile_promotes_a_starting_adopted_row_once_it_answers(
-    tmp_path: Path,
-) -> None:
-    """The first successful probe moves STARTING -> RUNNING."""
-    calls, runner = _recording_systemctl()
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"], systemctl=runner)
-    try:
-        session = service.adopt(
-            RuntimeName.VLLM, "http://127.0.0.1:8003", systemd_unit="vllm-tp"
-        )
-        restarted = service.restart(session.id, restart_unit=True)
-        assert restarted is not None and restarted.status == SessionStatus.STARTING
-
-        assert service.reconcile() == 1
-        refreshed = service.get_session(session.id)
-        assert refreshed is not None
-        assert refreshed.status == SessionStatus.RUNNING
-        assert refreshed.error is None
-    finally:
-        db.close()
-
-
 def test_resolve_accepts_a_unique_id_prefix(tmp_path: Path) -> None:
     """`llmctl sessions` elides the id, so a prefix must be usable."""
     db, service = _make_service(tmp_path, lambda u, _t: ["m"])
@@ -821,61 +560,6 @@ def test_resolve_unknown_selector_is_not_found_not_an_error(tmp_path: Path) -> N
         db.close()
 
 
-def test_stop_accepts_a_served_name(tmp_path: Path) -> None:
-    """The ergonomics that matter: stop by name, not by UUID."""
-    calls, runner = _recording_systemctl()
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"], systemctl=runner)
-    try:
-        service.adopt(
-            RuntimeName.LLAMA_CPP,
-            "http://127.0.0.1:8005",
-            served_name="gpt-oss-120b",
-            systemd_unit="gpt-oss-120b.service",
-        )
-        result = service.stop("gpt-oss-120b", stop_unit=True)
-        assert result is not None
-        assert result.status == SessionStatus.STOPPED
-    finally:
-        db.close()
-
-
-def test_stop_survives_the_unit_detaching_its_own_row(tmp_path: Path) -> None:
-    """`systemctl stop` runs the unit's ExecStopPost, which detaches the row.
-
-    The UPDATE then matches zero rows and SQLAlchemy raises StaleDataError.
-    That delete is correct behaviour — the caller asked for the unit to go
-    away and it did — so the stop must report success, not a traceback.
-    """
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"])
-
-    url = f"sqlite:///{tmp_path / 'adopt.sqlite3'}"
-
-    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
-        if "stop" in argv:
-            # Stand in for ExecStopPost -> `ds4-llmctl-sync detach`, which runs
-            # in a *separate process*. Deleting over a second connection is what
-            # makes the in-flight UPDATE match zero rows, as it does in reality.
-            with Session(get_engine(url)) as other:
-                for row in other.exec(select(SessionRecord)).all():
-                    other.delete(row)
-                other.commit()
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    service._systemctl = SystemctlRunner(runner=fake)
-    try:
-        session = service.adopt(
-            RuntimeName.LLAMA_CPP,
-            "http://127.0.0.1:8005",
-            served_name="gpt-oss-120b",
-            systemd_unit="gpt-oss-120b.service",
-        )
-        result = service.stop(session.id, stop_unit=True)
-        assert result is not None
-        assert result.status == SessionStatus.STOPPED
-    finally:
-        db.close()
-
-
 def test_detach_logs_the_resolved_id_not_the_selector(tmp_path: Path) -> None:
     """A prefix or name in the event log leaves it ambiguous after the fact."""
     from llmctl.db import EventRecord
@@ -919,86 +603,6 @@ def _scoped_systemctl(
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     return calls, SystemctlRunner(runner=fake)
-
-
-def test_start_unit_uses_user_scope_without_sudo(tmp_path: Path) -> None:
-    calls, runner = _scoped_systemctl(user_unit=True)
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"], systemctl=runner)
-    try:
-        scope, was_active = service.start_unit("gpt-oss-120b")
-        assert (scope, was_active) == ("user", False)
-        starts = [a for a in calls if "start" in a]
-        assert starts == [["systemctl", "--user", "start", "gpt-oss-120b"]]
-        assert "sudo" not in starts[0]
-    finally:
-        db.close()
-
-
-def test_start_unit_uses_sudo_for_a_system_unit(tmp_path: Path) -> None:
-    calls, runner = _scoped_systemctl(user_unit=False)
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"], systemctl=runner)
-    try:
-        scope, _ = service.start_unit("vllm-tp")
-        assert scope == "system"
-        starts = [a for a in calls if "start" in a]
-        assert starts == [["sudo", "systemctl", "start", "vllm-tp"]]
-    finally:
-        db.close()
-
-
-def test_start_unit_reports_an_already_active_unit_without_starting(
-    tmp_path: Path,
-) -> None:
-    calls, runner = _scoped_systemctl(user_unit=True, active=True)
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"], systemctl=runner)
-    try:
-        scope, was_active = service.start_unit("gpt-oss-120b")
-        assert (scope, was_active) == ("user", True)
-        assert not [a for a in calls if "start" in a]  # nothing issued
-    finally:
-        db.close()
-
-
-def test_start_unit_refuses_an_unknown_unit(tmp_path: Path) -> None:
-    """Neither manager knows it — say so instead of shelling out."""
-    calls: list[list[str]] = []
-
-    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
-        calls.append(argv)
-        if "show" in argv:
-            return subprocess.CompletedProcess(argv, 0, "not-found\n", "")
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    db, service = _make_service(
-        tmp_path, lambda u, _t: ["m"], systemctl=SystemctlRunner(runner=fake)
-    )
-    try:
-        with pytest.raises(AdoptError, match="No systemd unit named"):
-            service.start_unit("ghost")
-        assert not [a for a in calls if "start" in a]
-    finally:
-        db.close()
-
-
-def test_start_unit_surfaces_a_failed_start(tmp_path: Path) -> None:
-    _calls, runner = _scoped_systemctl(user_unit=True, start_rc=1)
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"], systemctl=runner)
-    try:
-        with pytest.raises(AdoptError, match="failed"):
-            service.start_unit("gpt-oss-120b")
-    finally:
-        db.close()
-
-
-def test_start_unit_creates_no_session_row(tmp_path: Path) -> None:
-    """The unit adopts itself from ExecStartPost; a row here would race it."""
-    _calls, runner = _scoped_systemctl(user_unit=True)
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"], systemctl=runner)
-    try:
-        service.start_unit("gpt-oss-120b")
-        assert db.exec(select(SessionRecord)).all() == []
-    finally:
-        db.close()
 
 
 # --- ADOPTED debounce + guarded fast path (FIXPLAN 2026-09-18 §2.4) ----------
@@ -1069,29 +673,38 @@ def test_concurrent_adopt_of_one_endpoint_keeps_a_single_row(tmp_path: Path) -> 
         db.close()
 
 
-def test_start_unit_dry_run_resolves_scope_without_starting(tmp_path: Path) -> None:
-    """--dry-run answers "which unit, which scope, running already?" only."""
-    calls, runner = _scoped_systemctl(user_unit=True)
-    db, service = _make_service(tmp_path, lambda u, _t: ["m"], systemctl=runner)
+def test_reconcile_leaves_a_starting_adopted_row_alone_while_loading(tmp_path: Path) -> None:
+    """Preserve a historical STARTING observation while its endpoint is unavailable."""
+    probes = iter([["m"], None])
+    db, service = _make_service(tmp_path, lambda _url, _t: next(probes, None))
     try:
-        scope, was_active = service.start_unit("gpt-oss-120b", dry_run=True)
-        assert (scope, was_active) == ("user", False)
-        assert not [a for a in calls if "start" in a]
+        session = service.adopt(RuntimeName.VLLM, "http://127.0.0.1:8003")
+        record = db.get(SessionRecord, session.id)
+        record.status = SessionStatus.STARTING
+        db.add(record)
+        db.commit()
+        assert service.reconcile() == 0
+        refreshed = service.get_session(session.id)
+        assert refreshed is not None
+        assert refreshed.status == SessionStatus.STARTING
+        assert refreshed.error is None
     finally:
         db.close()
 
 
-def test_start_unit_dry_run_still_refuses_an_unknown_unit(tmp_path: Path) -> None:
-    """A typo is caught by the preview, not by the run after it."""
-
-    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(argv, 0, "not-found\n", "")
-
-    db, service = _make_service(
-        tmp_path, lambda u, _t: ["m"], systemctl=SystemctlRunner(runner=fake)
-    )
+def test_reconcile_promotes_a_starting_adopted_row_once_it_answers(tmp_path: Path) -> None:
+    """Reconcile reads readiness without performing the old restart used by this fixture."""
+    db, service = _make_service(tmp_path, lambda _url, _t: ["m"])
     try:
-        with pytest.raises(AdoptError, match="No systemd unit named"):
-            service.start_unit("nosuchunit", dry_run=True)
+        session = service.adopt(RuntimeName.VLLM, "http://127.0.0.1:8003")
+        record = db.get(SessionRecord, session.id)
+        record.status = SessionStatus.STARTING
+        db.add(record)
+        db.commit()
+        assert service.reconcile() == 1
+        refreshed = service.get_session(session.id)
+        assert refreshed is not None
+        assert refreshed.status == SessionStatus.RUNNING
+        assert refreshed.error is None
     finally:
         db.close()

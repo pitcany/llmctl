@@ -1,9 +1,6 @@
 import asyncio
 from typing import Any
 
-from typer.testing import CliRunner
-
-from llmctl import cli
 from llmctl.schemas import Model, RuntimeName
 from llmctl.services import health as health_mod
 from llmctl.services.health import HealthService, _default_lane_probe
@@ -72,17 +69,3 @@ def test_lane_owned_model_reported_once() -> None:
     s = rt["sessions"][0]
     assert s["served_name"] == "model-gemma1" and s["lane"] == "gemma1" and s["managed"] is False
     assert rt["serving_count"] == 1 and rt["unmanaged_count"] == 1
-
-
-def test_cli_labels(monkeypatch) -> None:
-    data = {
-        "state": "ok", "safe_mode": False, "gpu_count": 0, "nvml_available": False,
-        "runtimes": {"ollama": {"state": "ok", "message": "m", "sessions": [
-            {"id": None, "served_name": "a", "endpoint_url": None,
-             "managed": False, "lane": "gemma1"},
-            {"id": None, "served_name": "b", "endpoint_url": None, "managed": False},
-        ]}},
-    }  # fmt: skip
-    monkeypatch.setattr(HealthService, "get_health", lambda self: data)
-    out = CliRunner().invoke(cli.app, ["health"]).output
-    assert "(lane gemma1)" in out and "(unmanaged)" in out

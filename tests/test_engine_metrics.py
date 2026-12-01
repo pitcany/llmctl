@@ -15,9 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from typer.testing import CliRunner
 
-from llmctl.cli import app
 from llmctl.config import Settings
 from llmctl.services import doctor
 from llmctl.services.engine_load import EngineLoadRow, collect_engine_loads, endpoints
@@ -300,26 +298,6 @@ def _rows() -> list[EngineLoadRow]:
     ]
 
 
-def test_cli_metrics_table_and_json(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import llmctl.services.engine_load as engine_load
-
-    monkeypatch.setattr(engine_load, "collect_engine_loads", lambda *_a, **_k: _rows())
-    runner = CliRunner()
-    result = runner.invoke(app, ["metrics"])
-    assert result.exit_code == 0, result.output
-    assert "qwen3.8-27b" in result.output and "high" in result.output
-    assert "gptoss" not in result.output  # silent endpoints hidden by default
-
-    result = runner.invoke(app, ["metrics", "--all"])
-    assert result.exit_code == 0, result.output
-    assert "gptoss" in result.output and "not answering" in result.output
-
-    result = runner.invoke(app, ["metrics", "--json"])
-    assert result.exit_code == 0, result.output
-    data = json.loads(result.output)
-    assert data[0]["load"]["pressure"] == "high" and data[1]["load"] is None
-
-
 def test_health_attaches_load_to_serving_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
     from llmctl.services.lanes import Lane
 
@@ -349,44 +327,6 @@ def test_health_attaches_load_to_serving_sessions(monkeypatch: pytest.MonkeyPatc
     assert session["load"]["pressure"] == "saturated"
     assert strata["pressure"] == "saturated"
     assert ("http://127.0.0.1:8007", "strata") in probes
-
-
-def test_cli_health_prints_load_line(monkeypatch: pytest.MonkeyPatch) -> None:
-    health = {
-        "state": "ok",
-        "safe_mode": True,
-        "database_url": "sqlite://",
-        "gpu_count": 0,
-        "nvml_available": False,
-        "session_state_available": True,
-        "message": "ok",
-        "runtimes": {
-            "vllm": {
-                "state": "ok",
-                "message": "serving",
-                "sessions": [
-                    {
-                        "id": None,
-                        "status": "running",
-                        "served_name": "qwen3.8-27b",
-                        "endpoint_url": "http://127.0.0.1:8003",
-                        "kind": None,
-                        "managed": False,
-                        "load": EngineLoad(
-                            "http://127.0.0.1:8003", "vllm", running=3, waiting=0, kv_usage_pct=93.6
-                        ).as_dict(),
-                    }
-                ],
-                "serving_count": 1,
-                "unmanaged_count": 1,
-                "pressure": "high",
-            }
-        },
-    }
-    monkeypatch.setattr(HealthService, "get_health", lambda self: health)
-    result = CliRunner().invoke(app, ["health"])
-    assert result.exit_code == 0, result.output
-    assert "KV 94%" in result.output.replace("\n", "")
 
 
 def test_doctor_engine_load_check_warns_on_pressure_and_preemptions(

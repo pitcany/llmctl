@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 from sqlmodel import Session
 
 from llmctl.db import (
@@ -103,61 +102,6 @@ def _running_row() -> SessionRecord:
     )
 
 
-def test_stop_marks_the_row_stopping_while_the_adapter_works(tmp_path: Path) -> None:
-    adapter = _WatchingAdapter()
-    db, service = _service(tmp_path, adapter)
-    try:
-        row = _running_row()
-        db.add(row)
-        db.commit()
-
-        session = service.stop(row.id)
-
-        assert adapter.seen == [SessionStatus.STOPPING]
-        assert session is not None and session.status is SessionStatus.STOPPED
-        # The trail records both moves with their reasons.
-        assert [(c.old, c.new, c.why) for c in session.status_history] == [
-            (SessionStatus.RUNNING, SessionStatus.STOPPING, "stop requested"),
-            (SessionStatus.STOPPING, SessionStatus.STOPPED, "stop"),
-        ]
-    finally:
-        db.close()
-
-
-def test_survivor_goes_from_stopping_to_degraded(tmp_path: Path) -> None:
-    adapter = _WatchingAdapter(stopped=False)
-    db, service = _service(tmp_path, adapter)
-    try:
-        row = _running_row()
-        db.add(row)
-        db.commit()
-
-        session = service.stop(row.id)
-
-        assert adapter.seen == [SessionStatus.STOPPING]
-        assert session is not None and session.status is SessionStatus.DEGRADED
-        assert session.pid == 4242
-    finally:
-        db.close()
-
-
-def test_stop_that_cannot_run_restores_the_previous_status(tmp_path: Path) -> None:
-    adapter = _WatchingAdapter(fail=True)
-    db, service = _service(tmp_path, adapter)
-    try:
-        row = _running_row()
-        db.add(row)
-        db.commit()
-
-        with pytest.raises(RuntimeError, match="adapter exploded"):
-            service.stop(row.id)
-
-        db.refresh(row)
-        assert row.status is SessionStatus.RUNNING, "a failed stop must not leave a row stopping"
-    finally:
-        db.close()
-
-
 def test_reconcile_settles_a_stopping_row_whose_process_died(tmp_path: Path) -> None:
     """The stop's own process died after committing STOPPING; the pid is gone."""
     db, service = _service(tmp_path, _WatchingAdapter())
@@ -187,47 +131,5 @@ def test_reconcile_returns_a_stopping_row_that_still_answers_to_running(tmp_path
         assert service.reconcile() == 1
         db.refresh(row)
         assert row.status is SessionStatus.RUNNING
-    finally:
-        db.close()
-
-
-def test_adopted_stop_restores_status_when_systemctl_raises(tmp_path: Path) -> None:
-    db, service = _service(tmp_path, _WatchingAdapter(), systemctl=_Systemctl())
-    try:
-        row = SessionRecord(
-            runtime=RuntimeName.VLLM,
-            status=SessionStatus.RUNNING,
-            kind=SessionKind.ADOPTED,
-            endpoint_url="http://127.0.0.1:8003",
-            systemd_unit="vllm-tp.service",
-        )
-        db.add(row)
-        db.commit()
-
-        with pytest.raises(OSError, match="systemctl"):
-            service.stop(row.id, stop_unit=True)
-
-        db.refresh(row)
-        assert row.status is SessionStatus.RUNNING
-        assert [e["why"] for e in row.status_history] == [
-            "systemctl stop requested",
-            "systemctl stop could not run",
-        ]
-    finally:
-        db.close()
-
-
-def test_restart_passes_through_stopping_then_replans(tmp_path: Path) -> None:
-    adapter = _WatchingAdapter()
-    db, service = _service(tmp_path, adapter)
-    try:
-        row = _running_row()  # no launch plan: restart stops at PLANNED
-        db.add(row)
-        db.commit()
-
-        session = service.restart(row.id)
-
-        assert adapter.seen == [SessionStatus.STOPPING]
-        assert session is not None and session.status is SessionStatus.PLANNED
     finally:
         db.close()

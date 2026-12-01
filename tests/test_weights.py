@@ -15,9 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from typer.testing import CliRunner
 
-from llmctl import cli, cli_swap
 from llmctl.services import weights
 from llmctl.services.lanes import Lane, SwapState, SwapTarget, gather_state
 from llmctl.services.weights import (
@@ -329,33 +327,3 @@ def _state_with_gone() -> SwapState:
         vllm_active=False,
         gone={"muse": "meta-models/Muse-Glimmer-30B is not in any Hugging Face hub cache (/x)"},
     )
-
-
-def test_cli_ls_marks_weights_gone(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("COLUMNS", "160")
-    monkeypatch.setattr(cli, "gather_state", lambda settings: _state_with_gone())
-    result = CliRunner().invoke(cli.app, ["ls"])
-    assert result.exit_code == 0, result.output
-    assert "weights gone" in result.output
-
-
-def test_cli_run_refuses_a_gone_target_before_anything_stops(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(cli, "gather_state", lambda settings: _state_with_gone())
-    stopped: list[str] = []
-    monkeypatch.setattr(cli_swap, "stop_lanes_for_vllm", lambda *a, **k: stopped.append("vllm"))
-    monkeypatch.setattr(cli_swap, "run_lane_swap", lambda *a, **k: stopped.append("lane"))
-    monkeypatch.setattr(cli, "start_vllm_tp", lambda *a, **k: stopped.append("start"))
-    result = CliRunner().invoke(cli.app, ["run", "muse", "--yes"])
-    assert result.exit_code == 1, result.output
-    assert "weights gone: meta-models/Muse-Glimmer-30B" in result.output
-    assert "Refusing to run muse" in result.output
-    assert stopped == []
-
-
-def test_cli_run_dry_run_also_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cli, "gather_state", lambda settings: _state_with_gone())
-    result = CliRunner().invoke(cli.app, ["run", "muse", "--dry-run"])
-    assert result.exit_code == 1, result.output
-    assert "Refusing to run muse" in result.output

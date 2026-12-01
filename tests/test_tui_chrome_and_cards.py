@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import io
 import json
 import urllib.error
@@ -21,125 +20,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from textual.widgets import Footer, Header
 
-from llmctl._testing import isolate_tui
 from llmctl.config import ManagedUnitConfig, ManagedUnitsConfig, Settings
 from llmctl.services.backends import detect_backends, missing_backends
-from llmctl.tui.app import MissionControlApp
-from llmctl.tui.screens_dashboard import StatCard
-
-
-@pytest.fixture(autouse=True)
-def _isolated_tui(tmp_path, monkeypatch) -> None:
-    """Keep this file off the developer's registry and off the network.
-
-    Booting ``MissionControlApp`` fetches the dashboard, which opens the real
-    database and probes every runtime. See ``llmctl._testing``.
-    """
-    isolate_tui(monkeypatch, tmp_path)
-
 
 # --- StatCard pre-populated rendering -----------------------------------------
 
 
-def test_statcard_renders_title_before_set_value() -> None:
-    """The card body must include the title at construction time.
-
-    This is the regression for the "empty boxes" complaint. Before the
-    fix the card was Static() with no renderable, so even when the
-    grid laid out the card with a border, the inside was blank until
-    set_value ran. If the worker thread errored, the title NEVER
-    appeared. Now the title is in the renderable from __init__.
-    """
-    card = StatCard("Models", "card-models")
-    rendered = card.content
-    assert "Models" in rendered
-
-
-def test_statcard_renders_placeholder_value_before_set_value() -> None:
-    """A visible placeholder marks the card as 'waiting on data' rather than broken."""
-    card = StatCard("GPUs", "card-gpus")
-    rendered = card.content
-    assert StatCard._PLACEHOLDER in rendered
-
-
-def test_statcard_set_value_replaces_placeholder() -> None:
-    """After set_value the renderable carries the live value."""
-    card = StatCard("Models", "card-models")
-    card.set_value("15")
-    rendered = card.content
-    assert "15" in rendered
-    assert "Models" in rendered  # title preserved
-
-
 # --- Each screen yields Header + Footer ---------------------------------------
-
-
-@pytest.mark.parametrize(
-    "screen_name",
-    ["dashboard", "presets", "units", "models", "sessions", "gpus", "logs", "doctor", "benchmarks"],
-)
-def test_screen_yields_header_and_footer(screen_name: str) -> None:
-    """Every installed screen must render its own Header + Footer.
-
-    Textual's push_screen replaces the visible area, so widgets the App
-    composes are hidden. Each screen owns its own chrome — verified by
-    walking the screen's widget tree after install.
-    """
-
-    async def _run() -> None:
-        app = MissionControlApp()
-        async with app.run_test() as pilot:
-            # Switch to the named screen so it actually mounts
-            getattr(app, f"action_show_{screen_name}")()
-            for _ in range(40):
-                await pilot.pause(0.02)
-                # Wait for the screen to become active
-                if app.screen.__class__.__name__.lower().startswith(screen_name):
-                    break
-            headers = list(app.screen.query(Header))
-            footers = list(app.screen.query(Footer))
-            assert len(headers) == 1, f"{screen_name}: expected 1 Header, got {len(headers)}"
-            assert len(footers) == 1, f"{screen_name}: expected 1 Footer, got {len(footers)}"
-
-    asyncio.run(_run())
-
-
-def test_app_compose_yields_nothing() -> None:
-    """App.compose is intentionally empty — chrome belongs to each screen.
-
-    Yielding Header/Footer at app scope would (a) be hidden the moment
-    a screen is pushed, and (b) cause duplicate-id errors when screens
-    also yield their own. Pin the empty-body contract.
-    """
-    app = MissionControlApp()
-    composed = list(app.compose())
-    assert composed == []
-
-
-def test_command_palette_rebound_off_ctrl_p() -> None:
-    """The command palette is bound to ctrl+\\, not Textual's default ctrl+p.
-
-    ctrl+p is widely intercepted before it reaches the app (VS Code's
-    Quick Open, some terminals over SSH), so the "palette" footer entry
-    silently did nothing. We rebind it to a chord terminals forward.
-    Pin the remap so it can't regress back to the stock binding.
-    """
-
-    async def _run() -> None:
-        app = MissionControlApp()
-        async with app.run_test() as pilot:
-            await pilot.pause()
-            palette_keys = [
-                key
-                for key, active in app.active_bindings.items()
-                if active.binding.action == "command_palette"
-            ]
-            assert palette_keys == ["ctrl+backslash"]
-            assert "ctrl+p" not in app.active_bindings
-
-    asyncio.run(_run())
 
 
 # --- vLLM backend availability via managed-unit HTTP probe --------------------

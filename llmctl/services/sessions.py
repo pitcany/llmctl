@@ -1,10 +1,7 @@
-"""Session lifecycle service.
+"""Historical session records, observations and logs.
 
-Orchestrates session start/stop/restart by combining the scheduler (plan
-building), the runtime router (adapter execution), and persistence. Honors the
-``dry_run``/``safe_mode`` policy: a dry-run start records a ``PLANNED`` session
-and never launches a process; a real start performs genuine process control.
-"""
+The Rust daemon owns runtime lifecycle. The former start/stop/restart
+implementations are removed; retained method names fail before any mutation."""
 
 from __future__ import annotations
 
@@ -14,11 +11,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from sqlalchemy import or_
-from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 from sqlmodel import Session as DBSession
 from sqlmodel import select
 
-from llmctl._asyncutil import run_sync
 from llmctl.config import Settings, load_settings
 from llmctl.db import (
     SESSION_ACTIVE_STATES,
@@ -35,7 +30,6 @@ from llmctl.db import (
 from llmctl.integrations.journalctl import JournalctlRunner
 from llmctl.integrations.systemctl import SystemctlRunner
 from llmctl.schemas import (
-    AdapterStatus,
     LaunchPlan,
     Session,
     SessionStartRequest,
@@ -43,11 +37,10 @@ from llmctl.schemas import (
 )
 from llmctl.services.backends import probe_openai_v1_models
 from llmctl.services.events import log_event
-from llmctl.services.op_lock import gpu_operation_lock
 from llmctl.services.router import RuntimeRouter
 from llmctl.services.scheduler import SchedulerService
 from llmctl.services.unit_gpus import unit_gpu_ids
-from llmctl.telemetry.process import is_same_process, pid_start_time
+from llmctl.telemetry.process import is_same_process
 
 log = logging.getLogger(__name__)
 
@@ -83,17 +76,6 @@ def set_status(record: SessionRecord, new: SessionStatus, *, why: str) -> Sessio
     record.status_history = history[-STATUS_HISTORY_LIMIT:]
     return old
 
-
-def _process_survived(status: AdapterStatus | None) -> bool:
-    """True when the adapter reports the process outlived the stop attempt.
-
-    Only ``ProcessRuntimeAdapter`` reports ``stopped``; shared-server runtimes
-    (ollama, lmstudio) detach without killing a daemon and report nothing, so
-    a missing key means "nothing was left running", not "unknown".
-    """
-    if status is None:
-        return False
-    return status.details.get("stopped") is False
 
 #: Statuses that block a new adopt at the same endpoint URL. Anything except
 #: ``FAILED`` and (for OWNED rows) ``STOPPED`` reserves the endpoint enough
@@ -693,259 +675,24 @@ class SessionService:
         return ""
 
     def start(self, request: SessionStartRequest) -> Session:
-        """Plan and (when not dry-run) launch a runtime session."""
-        if request.dry_run:
-            return self._start_planned(request)
-        with gpu_operation_lock(
-            purpose="start session", interface="llmctl", settings=self.settings,
-        ):
-            return self._start_planned(request)
+        """Retired Python lifecycle entrypoint; use llmctl-next."""
+        from llmctl.retired import refuse
 
-    def _start_planned(self, request: SessionStartRequest) -> Session:
-        """Plan and launch while the caller holds mutation ownership."""
-        plan = self.scheduler.create_launch_plan(request)
-        self.scheduler.validate(plan, force=request.force, dry_run=request.dry_run)
-        record = SessionRecord(
-            model_id=request.model_id,
-            profile_id=request.profile_id,
-            runtime=request.runtime,
-            status=SessionStatus.PLANNED,
-            port=plan.port,
-            gpu_ids=plan.gpu_ids,
-            env=plan.env,
-            command=plan.command,
-            endpoint_url=plan.endpoint_url,
-            health_url=plan.health_url,
-            launch_plan=plan.model_dump(mode="json"),
-        )
-        self.db.add(record)
-        self.db.commit()
-        self.db.refresh(record)
-        if request.dry_run:
-            # Planning only: no GPU mutation, so read paths stay available.
-            return self._launch_record(record, plan)
-        with gpu_operation_lock(
-            purpose=f"start session {record.id}", interface="llmctl", settings=self.settings
-        ):
-            return self._launch_record(record, plan)
+        refuse('SessionService.start')
+
 
     def stop(self, session_id: str, *, stop_unit: bool = False) -> Session | None:
-        """Stop a session, terminating its process when applicable.
+        """Retired Python lifecycle entrypoint; use llmctl-next."""
+        from llmctl.retired import refuse
 
-        For ``ADOPTED`` sessions llmctl never spawned the upstream, so by
-        default it refuses — the lifecycle belongs to systemd. When
-        ``stop_unit`` is set *and* the session records a ``systemd_unit``,
-        llmctl delegates to ``systemctl stop <unit>`` and marks the row
-        ``STOPPED`` (the row is kept; ``detach`` is the verb that deletes).
-        An adopted session without a known unit still refuses.
-        """
-        with gpu_operation_lock(
-            purpose=f"stop session {session_id}", interface="llmctl", settings=self.settings,
-        ):
-            record = self._resolve_record(session_id)
-            if not record:
-                return None
-            if record.kind == SessionKind.ADOPTED:
-                where = record.systemd_unit or record.endpoint_url
-                if not (stop_unit and record.systemd_unit):
-                    raise AdoptError(
-                        f"Session {record.id} is adopted ({where}); llmctl does not manage its "
-                        "lifecycle. Use `systemctl stop <unit>` or "
-                        f"`llmctl stop {record.id} --systemd` to stop the backing unit, or "
-                        "`llmctl detach <session_id>` to remove it from tracking."
-                    )
-                # Adopted units are not all system-scope: the llama.cpp servers
-                # (deepseek-v4-flash-0731, gpt-oss-120b) are user units. Stopping
-                # those as `sudo systemctl stop` looks for a system unit of that
-                # name and fails, so pick the scope the unit actually lives in.
-                user_scope = self._systemctl.is_user_unit(record.systemd_unit)
-                previous = self._enter_stopping(record, why="systemctl stop requested")
-                try:
-                    result = self._systemctl.stop(record.systemd_unit, user=user_scope)
-                except Exception:
-                    # systemctl itself could not run (OSError, timeout): the
-                    # unit is untouched, so the row must not stay STOPPING.
-                    self._leave_stopping(record, previous, why="systemctl stop could not run")
-                    raise
-                if not result.ok:
-                    self._leave_stopping(record, previous, why="systemctl stop failed")
-                    scope = " --user" if user_scope else ""
-                    raise AdoptError(
-                        f"`systemctl{scope} stop {record.systemd_unit}` failed "
-                        f"(exit {result.returncode}): {result.stderr.strip()}"
-                    )
-                # Keep the row — the next reconcile probes the now-down endpoint
-                # and keeps it STOPPED (or revives it if the unit is restarted).
-                # Unless the unit's own ExecStopPost detached it first, which
-                # _persist_unit_transition treats as success rather than a crash.
-                set_status(record, SessionStatus.STOPPED, why="adopted unit stopped")
-                record.stopped_at = utcnow()
-                record.pid = None
-                record.updated_at = utcnow()
-                session = self._persist_unit_transition(record)
-                # Read from the snapshot, not the record: if the unit's hook
-                # detached the row, the ORM instance is dead and every attribute
-                # access re-raises.
-                log_event(
-                    self.db,
-                    EventLevel.INFO,
-                    "session",
-                    f"Adopted session {session.id} stopped via systemctl "
-                    f"({session.systemd_unit}).",
-                    session_id=session.id,
-                    model_id=session.model_id,
-                )
-                return session
-            status = self._terminate_stopping(record, why="stop requested")
-            if _process_survived(status):
-                # Recording STOPPED here would erase the pid and lose the process.
-                assert status is not None  # narrowed by _process_survived
-                return self._mark_survivor(record, status)
-            set_status(record, SessionStatus.STOPPED, why="stop")
-            record.stopped_at = utcnow()
-            record.pid = None
-            record.error = None
-            # The process is really gone, so an earlier failed attempt is history.
-            record.terminate_failed_at = None
-            record.updated_at = utcnow()
-            self.db.add(record)
-            self.db.commit()
-            self.db.refresh(record)
-            log_event(
-                self.db,
-                EventLevel.INFO,
-                "session",
-                f"Session {record.id} stopped.",
-                session_id=record.id,
-                model_id=record.model_id,
-            )
-            return record_to_session(record)
+        refuse('SessionService.stop')
 
     def restart(self, session_id: str, *, restart_unit: bool = False) -> Session | None:
-        """Stop and relaunch a session, reusing its stored launch plan.
+        """Retired Python lifecycle entrypoint; use llmctl-next."""
+        from llmctl.retired import refuse
 
-        For ``ADOPTED`` sessions llmctl never spawned the upstream, so by
-        default it refuses. When ``restart_unit`` is set *and* the session
-        records a ``systemd_unit``, llmctl delegates to ``systemctl restart
-        <unit>`` — the mirror of ``stop(stop_unit=True)``. ``systemctl
-        restart`` starts an inactive unit, so this also brings back a unit
-        that a previous ``stop --systemd`` took down. An adopted session
-        without a known unit still refuses.
-        """
-        with gpu_operation_lock(
-            purpose=f"restart session {session_id}", interface="llmctl", settings=self.settings,
-        ):
-            record = self._resolve_record(session_id)
-            if not record:
-                return None
-            if record.kind == SessionKind.ADOPTED:
-                where = record.systemd_unit or record.endpoint_url
-                if not (restart_unit and record.systemd_unit):
-                    raise AdoptError(
-                        f"Session {record.id} is adopted ({where}); llmctl does not manage its "
-                        "lifecycle. Use `systemctl restart <unit>` or "
-                        f"`llmctl restart {record.id} --systemd` to restart the backing unit; "
-                        "either way the row is revived on the next reconcile."
-                    )
-                return self._restart_adopted_unit(record)
-            status = self._terminate_stopping(record, why="restart requested")
-            if _process_survived(status):
-                # Relaunching now would put a second server on the same port and
-                # the same GPUs as the one that would not die.
-                assert status is not None  # narrowed by _process_survived
-                return self._mark_survivor(record, status)
-            plan = (
-                LaunchPlan.model_validate(record.launch_plan)
-                if record.launch_plan
-                else None
-            )
-            set_status(record, SessionStatus.PLANNED, why="restart re-plans")
-            record.error = None
-            record.pid = None
-            # The termination succeeded this time (a survivor returned above), so
-            # any earlier failed attempt is history. Cleared here rather than only
-            # in _launch_record because a dry-run plan returns before that point.
-            record.terminate_failed_at = None
-            record.stopped_at = None
-            record.started_at = None
-            record.updated_at = utcnow()
-            self.db.add(record)
-            self.db.commit()
-            self.db.refresh(record)
-            if plan is None:
-                return record_to_session(record)
-            return self._launch_record(record, plan)
+        refuse('SessionService.restart')
 
-    def _persist_unit_transition(self, record: SessionRecord) -> Session:
-        """Save a row we just drove through systemctl, tolerating its own hooks.
-
-        Stopping or restarting a unit runs that unit's ``ExecStopPost``, and on
-        this workstation those hooks call ``ds4-llmctl-sync detach``, which
-        *deletes* the row — while this transaction is still holding it. The
-        UPDATE then matches zero rows (``StaleDataError``), or the commit lands
-        and the reload finds nothing (``ObjectDeletedError``) — which of the two
-        surfaces depends on timing.
-
-        The delete is correct behaviour, so treat it as success: the caller
-        asked for the unit to go away and it did. Report the in-memory record,
-        which already carries the status we were about to write.
-        """
-        # Snapshot first: once the row is gone, touching the ORM instance
-        # re-raises on the lazy reload, so it must be read while still loaded.
-        snapshot = record_to_session(record)
-        try:
-            self.db.add(record)
-            self.db.commit()
-            self.db.refresh(record)
-        except (StaleDataError, ObjectDeletedError):
-            # The unit's detach hook removed the row mid-flight. Nothing to
-            # persist and nothing wrong — the requested transition happened.
-            self.db.rollback()
-            return snapshot
-        return record_to_session(record)
-
-    def _restart_adopted_unit(self, record: SessionRecord) -> Session:
-        """``systemctl restart`` an adopted session's unit and mark it STARTING.
-
-        Scope is resolved the same way as the stop path — the llama.cpp
-        servers are user units, and `sudo systemctl restart` would look for
-        a system unit of that name and fail.
-        """
-        assert record.systemd_unit is not None  # narrowed by the caller
-        user_scope = self._systemctl.is_user_unit(record.systemd_unit)
-        result = self._systemctl.restart(record.systemd_unit, user=user_scope)
-        if not result.ok:
-            scope = " --user" if user_scope else ""
-            raise AdoptError(
-                f"`systemctl{scope} restart {record.systemd_unit}` failed "
-                f"(exit {result.returncode}): {result.stderr.strip()}"
-            )
-        # STARTING, not RUNNING: systemd has accepted the restart but the
-        # endpoint answers only once the weights are loaded, which for a
-        # large local model is minutes. reconcile() promotes it on a
-        # successful probe, exactly as it does for an adopted row revived
-        # out-of-band.
-        set_status(record, SessionStatus.STARTING, why="adopted unit restarted")
-        record.error = None
-        record.pid = None
-        record.stopped_at = None
-        record.started_at = utcnow()
-        record.updated_at = utcnow()
-        # A restart runs the unit's ExecStopPost too, so this row can be
-        # detached mid-flight exactly as on the stop path — and its
-        # ExecStartPost then re-adopts under a fresh id.
-        session = self._persist_unit_transition(record)
-        # Snapshot fields, not the record — see the stop path.
-        log_event(
-            self.db,
-            EventLevel.INFO,
-            "session",
-            f"Adopted session {session.id} restarted via systemctl "
-            f"({session.systemd_unit}).",
-            session_id=session.id,
-            model_id=session.model_id,
-        )
-        return session
 
     def adopt(
         self,
@@ -1075,57 +822,10 @@ class SessionService:
         return record_to_session(record)
 
     def start_unit(self, unit_name: str, *, dry_run: bool = False) -> tuple[str, bool]:
-        """Start a systemd unit llmctl does not own. Returns ``(scope, was_active)``.
+        """Retired Python lifecycle entrypoint; use llmctl-next."""
+        from llmctl.retired import refuse
 
-        ``dry_run`` resolves the unit and its scope and reports whether it is
-        already active, without starting anything — the same refusals fire, so
-        a typo is caught before the real run.
-
-        The counterpart to ``stop --systemd`` that the session verbs cannot
-        provide: once a unit is stopped its session row is typically gone
-        (the llama.cpp units detach themselves on stop), so there is no
-        session left to name. This takes the *unit* as its subject instead.
-
-        Deliberately creates no session row. These units adopt themselves
-        from their own ``ExecStartPost``; inventing a row here would race
-        that hook and could leave two rows for one endpoint.
-        """
-        with gpu_operation_lock(
-            purpose=f"start unit {unit_name}", interface="llmctl", settings=self.settings,
-        ):
-            if not unit_name:
-                raise AdoptError("A unit name is required.")
-
-            user_scope = self._systemctl.is_user_unit(unit_name)
-            # is_user_unit() answers "which manager", not "does it exist" — it
-            # returns False for a name neither knows. Check before starting so an
-            # unknown unit is a clear refusal rather than a systemd error string.
-            if not user_scope and self._systemctl.load_state(unit_name) in ("", "not-found"):
-                raise AdoptError(
-                    f"No systemd unit named {unit_name!r} in either scope. "
-                    "Check `systemctl list-unit-files` and `systemctl --user list-unit-files`."
-                )
-
-            scope = "user" if user_scope else "system"
-            active = self._systemctl.is_active(unit_name, user=user_scope)
-            if dry_run or active:
-                return scope, active
-
-            result = self._systemctl.start(unit_name, user=user_scope)
-            if not result.ok:
-                flag = " --user" if user_scope else ""
-                raise AdoptError(
-                    f"`systemctl{flag} start {unit_name}` failed "
-                    f"(exit {result.returncode}): {result.stderr.strip()}"
-                )
-            log_event(
-                self.db,
-                EventLevel.INFO,
-                "session",
-                f"Started systemd unit {unit_name} ({scope} scope).",
-                data={"systemd_unit": unit_name, "scope": scope},
-            )
-            return scope, False
+        refuse('SessionService.start_unit')
 
     def detach(self, session_id: str) -> Session | None:
         """Remove an ``ADOPTED`` session from tracking.
@@ -1198,308 +898,3 @@ class SessionService:
             return urlparse(endpoint_url).port
         except ValueError:
             return None
-
-    def _launch_record(self, record: SessionRecord, plan: LaunchPlan) -> Session:
-        """Apply launch policy to a persisted record and return the schema."""
-        plan.log_name = f"session_{record.id}"
-        record.launch_plan = plan.model_dump(mode="json")
-        self.db.add(record)
-        self.db.commit()
-
-        if plan.dry_run:
-            log_event(
-                self.db,
-                EventLevel.INFO,
-                "session",
-                f"Planned session {record.id} ({record.runtime.value}); no process launched.",
-                session_id=record.id,
-                model_id=record.model_id,
-                data={"dry_run": True},
-            )
-            return record_to_session(record)
-
-        set_status(record, SessionStatus.STARTING, why="launch")
-        # A fresh process supersedes any earlier failed termination: whatever
-        # this row now tracks, it is not the one that would not die.
-        record.terminate_failed_at = None
-        self.db.add(record)
-        self.db.commit()
-
-        try:
-            adapter = self.router.get_adapter(record.runtime)
-        except KeyError:
-            # Adapterless runtime (e.g. adopt-only 'openai') reached launch —
-            # possible via --force past the scheduler refusal. Fail the
-            # session cleanly instead of crashing with a raw KeyError.
-            set_status(record, SessionStatus.FAILED, why="no launch adapter")
-            record.error = (
-                f"Runtime '{record.runtime.value}' has no launch adapter; "
-                "it cannot be started by llmctl."
-            )
-            record.updated_at = utcnow()
-            self.db.add(record)
-            self.db.commit()
-            self.db.refresh(record)
-            log_event(
-                self.db,
-                EventLevel.ERROR,
-                "session",
-                f"Failed to start session {record.id}: {record.error}",
-                session_id=record.id,
-                model_id=record.model_id,
-                data={"error": record.error},
-            )
-            return record_to_session(record)
-
-        # What the adapter reported it spawned, whether or not the row has it.
-        spawned: list[tuple[int, str | None]] = []
-        saved: set[int] = set()  # pids whose commit went through
-
-        def _on_spawn(pid: int, log_path: str | None) -> None:
-            # Persist the pid BEFORE any readiness wait: if this process is
-            # interrupted mid-wait (Ctrl-C, request timeout), reconcile can
-            # still find and stop the child instead of orphaning it on a GPU.
-            spawned.append((pid, log_path))
-            record.pid = pid
-            record.pid_start_time = pid_start_time(pid)
-            record.log_path = log_path
-            record.updated_at = utcnow()
-            self.db.add(record)
-            self.db.commit()
-            saved.add(pid)
-
-        try:
-            result = run_sync(adapter.start(plan, on_spawn=_on_spawn))
-        except BaseException as exc:
-            # BaseException: Ctrl-C during a pre-spawn check must not leave
-            # the row in STARTING either.
-            # Reconcile only fails a STARTING row whose recorded pid is dead.
-            # With no child the row would stay STARTING forever, so fail it
-            # here. With a child that may be alive, leave it to reconcile.
-            self.db.rollback()
-            self.db.refresh(record)
-            child_possible = record.pid is not None
-            orphan: int | None = None
-            interrupted: BaseException | None = None
-            # Still this launch's row. A reconcile pass can promote the
-            # pid-less row to RUNNING (or on to DEGRADED) when the endpoint
-            # answers; it is then as unfinished as a STARTING one.
-            unsettled = {
-                SessionStatus.STARTING,
-                SessionStatus.RUNNING,
-                SessionStatus.DEGRADED,
-            }
-            if spawned and not child_possible and spawned[-1][0] not in saved:
-                # The pid commit in _on_spawn failed and the rollback dropped
-                # it, but the child runs. Record it again; if that fails too,
-                # stop the child rather than orphan it on a GPU. (A pid that
-                # was saved and is gone now was cleared by reconcile: the
-                # child is dead and its pid may belong to another process.)
-                pid, log_path = spawned[-1]
-                if record.status in unsettled:
-                    try:
-                        record.pid = pid
-                        record.pid_start_time = pid_start_time(pid)
-                        record.log_path = log_path
-                        record.updated_at = utcnow()
-                        self.db.add(record)
-                        self.db.commit()
-                        child_possible = True
-                    except Exception:
-                        self.db.rollback()
-                if not child_possible:
-                    try:
-                        stopped = self.router.supervisor.terminate(pid)
-                    except Exception:
-                        stopped = False
-                    except BaseException as stop_exc:
-                        # Ctrl-C while stopping: the child may be alive, so
-                        # name it and settle the row before the interrupt
-                        # goes on.
-                        stopped = False
-                        interrupted = stop_exc
-                    if not stopped:
-                        # Nothing tracks this child now: the error is the
-                        # only place left that can name it.
-                        orphan = pid
-                        note = (
-                            f"child pid {pid} could not be recorded or stopped; "
-                            f"stop it by hand: kill {pid}"
-                        )
-                        exc.add_note(note)
-                        if interrupted is not None:
-                            interrupted.add_note(note)
-                        log.error("session %s: %s", record.id, note)
-            if not child_possible:
-                try:
-                    self.db.refresh(record)
-                    if record.pid is None and record.status in unsettled:
-                        set_status(record, SessionStatus.FAILED, why="launch raised")
-                        record.error = f"{type(exc).__name__}: {exc}".rstrip(": ")
-                        if orphan is not None:
-                            record.error += (
-                                f" (child pid {orphan} could not be recorded or "
-                                f"stopped; stop it by hand: kill {orphan})"
-                            )
-                        record.updated_at = utcnow()
-                        self.db.add(record)
-                        self.db.commit()
-                        log_event(
-                            self.db,
-                            EventLevel.ERROR,
-                            "session",
-                            f"Failed to start session {record.id}: {record.error}",
-                            session_id=record.id,
-                            model_id=record.model_id,
-                            data={"error": record.error},
-                        )
-                except Exception:
-                    # The launch error is the one to report, not this one.
-                    self.db.rollback()
-            if interrupted is not None:
-                raise interrupted from exc
-            raise
-
-        # The readiness wait can take up to readiness_timeout_s, during which
-        # a concurrent reconcile pass (gateway loop) may have already promoted
-        # this row to RUNNING. Don't downgrade a fresher RUNNING to STARTING.
-        if result.status == SessionStatus.STARTING:
-            self.db.refresh(record)
-            if record.status == SessionStatus.RUNNING:
-                result.status = SessionStatus.RUNNING
-
-        set_status(record, result.status, why="adapter spawned")
-        record.pid = result.pid
-        record.pid_start_time = result.pid_start_time
-        record.endpoint_url = result.endpoint_url or record.endpoint_url
-        record.log_path = result.log_path
-        record.error = result.error
-        record.started_at = result.started_at
-        record.updated_at = utcnow()
-        self.db.add(record)
-        self.db.commit()
-        self.db.refresh(record)
-
-        if result.status == SessionStatus.RUNNING:
-            log_event(
-                self.db,
-                EventLevel.INFO,
-                "session",
-                f"Started session {record.id} ({record.runtime.value}) pid={record.pid}.",
-                session_id=record.id,
-                model_id=record.model_id,
-                data={"pid": record.pid, "endpoint": record.endpoint_url},
-            )
-        elif result.status == SessionStatus.STARTING:
-            log_event(
-                self.db,
-                EventLevel.INFO,
-                "session",
-                f"Launched session {record.id} ({record.runtime.value}) pid={record.pid}; "
-                "endpoint not ready yet (still starting).",
-                session_id=record.id,
-                model_id=record.model_id,
-                data={"pid": record.pid, "endpoint": record.endpoint_url},
-            )
-        else:
-            log_event(
-                self.db,
-                EventLevel.ERROR,
-                "session",
-                f"Failed to start session {record.id}: {result.error}",
-                session_id=record.id,
-                model_id=record.model_id,
-                data={"error": result.error},
-            )
-        return record_to_session(record)
-
-    def _terminate_record(self, record: SessionRecord) -> AdapterStatus | None:
-        """Terminate the runtime process backing ``record`` when it is live.
-
-        Returns the adapter's verdict so the caller can tell a real stop from
-        a process that outlived SIGTERM *and* SIGKILL. ``None`` means there
-        was nothing to terminate.
-        """
-        if not record.pid and record.status not in _TERMINATABLE_STATES:
-            return None
-        adapter = self.router.get_adapter(record.runtime)
-        status = run_sync(adapter.stop(record_to_session(record)))
-        survived = _process_survived(status)
-        log_event(
-            self.db,
-            EventLevel.ERROR if survived else EventLevel.INFO,
-            "session",
-            status.message,
-            session_id=record.id,
-            model_id=record.model_id,
-            data=status.details,
-        )
-        return status
-
-    def _enter_stopping(self, record: SessionRecord, *, why: str) -> SessionStatus:
-        """Mark ``record`` STOPPING and commit, so every reader sees the stop in flight.
-
-        Returns the status it replaced so a stop that cannot run can put it back.
-        """
-        previous = set_status(record, SessionStatus.STOPPING, why=why)
-        record.updated_at = utcnow()
-        self.db.add(record)
-        self.db.commit()
-        return previous
-
-    def _leave_stopping(self, record: SessionRecord, previous: SessionStatus, *, why: str) -> None:
-        """Undo :meth:`_enter_stopping` after a stop that never reached the process.
-
-        Tolerates a row the unit's detach hook deleted meanwhile (the same
-        case :meth:`_persist_unit_transition` handles): there is nothing left
-        to restore, and the caller's own error must not be masked by ours.
-        """
-        try:
-            set_status(record, previous, why=why)
-            record.updated_at = utcnow()
-            self.db.add(record)
-            self.db.commit()
-        except (StaleDataError, ObjectDeletedError):
-            self.db.rollback()
-
-    def _terminate_stopping(self, record: SessionRecord, *, why: str) -> AdapterStatus | None:
-        """:meth:`_terminate_record` with the row marked STOPPING for the duration.
-
-        A large model can take a while to die; meanwhile ``llmctl sessions``
-        and the TUI show ``stopping`` instead of a ``running`` row that no
-        longer answers. If the adapter cannot even be asked, the row goes
-        back to the status it had.
-        """
-        previous = self._enter_stopping(record, why=why)
-        try:
-            return self._terminate_record(record)
-        except Exception:
-            self._leave_stopping(record, previous, why="stop could not run")
-            raise
-
-    def _mark_survivor(self, record: SessionRecord, status: AdapterStatus) -> Session:
-        """Record a process that refused to die, without losing track of it.
-
-        The pid is deliberately kept: :meth:`reconcile` finds dead OWNED rows
-        *through* ``record.pid``, so clearing it would make the survivor
-        permanently invisible while it still holds its GPU memory and its
-        port. ``DEGRADED`` is in ``_ACTIVE_STATES``, so the next reconcile
-        re-checks the pid and settles the row once the process really exits.
-
-        ``DEGRADED`` alone cannot carry this fact, though. It already means
-        "process alive, endpoint dead" — a condition designed to auto-recover,
-        so ``_reconcile_owned`` promotes it to ``RUNNING`` and clears ``error``
-        the moment the endpoint answers. For a survivor that keeps serving,
-        that promotion is *correct about the process* and would silently erase
-        the fact that a stop was attempted and did not take. The attempt is
-        therefore recorded out of band, in ``terminate_failed_at``, which
-        reconcile never touches.
-        """
-        set_status(record, SessionStatus.DEGRADED, why="process survived stop")
-        record.error = status.message
-        record.terminate_failed_at = utcnow()
-        record.updated_at = utcnow()
-        self.db.add(record)
-        self.db.commit()
-        self.db.refresh(record)
-        return record_to_session(record)

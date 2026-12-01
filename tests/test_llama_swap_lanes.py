@@ -13,7 +13,7 @@ import json
 
 from llmctl.services.backends import probe_llama_swap_running
 from llmctl.services.lanes import Lane, SwapState, SwapTarget, serving_keys
-from llmctl.services.stop_serving import StopDeps, pick, serving_now, stop_items
+from llmctl.services.stop_serving import pick, serving_now
 
 ROUTER = "http://127.0.0.1:8099"
 
@@ -118,34 +118,6 @@ def test_an_idle_lane_with_a_stop_cmd_is_not_listed() -> None:
     assert serving_now(_state(set())) == []
 
 
-def test_stop_items_runs_the_lanes_stop_cmd() -> None:
-    ran: list[tuple[str, ...]] = []
-
-    def run_cmd(argv) -> bool:
-        ran.append(tuple(argv))
-        return True
-
-    def never(ref: str) -> bool:
-        raise AssertionError(f"systemd stop called for {ref}")
-
-    deps = StopDeps(stop_vllm=never, stop_lane=never, stop_session=never, run_cmd=run_cmd)
-    results = stop_items(serving_now(_state({"qwen27b-m5"})), deps)
-    assert [ok for _, ok in results] == [True]
-    assert ran == [("llmctl-mac", "unload", "qwen27b-m5")]
-
-
-def test_a_failing_stop_cmd_is_reported_not_raised() -> None:
-    def run_cmd(argv) -> bool:
-        return False
-
-    def never(ref: str) -> bool:
-        raise AssertionError(ref)
-
-    deps = StopDeps(stop_vllm=never, stop_lane=never, stop_session=never, run_cmd=run_cmd)
-    results = stop_items(serving_now(_state({"qwen27b-m5"})), deps)
-    assert [ok for _, ok in results] == [False]
-
-
 # -- preview: the router decides what a start unloads ---------------------------
 
 
@@ -185,23 +157,6 @@ def test_a_failing_plan_is_shown_not_raised() -> None:
     target = _planned(broken)
     lines = _state(set(), [target]).preview(target).lines()
     assert lines[0] == "stops:  unknown (router down); the start command checks again"
-
-
-def test_the_tui_runner_gives_the_start_command_no_stdin(monkeypatch) -> None:
-    """Its output is captured, so a prompt there would wait unseen."""
-    import subprocess
-
-    from llmctl.services import lane_swap
-
-    seen: dict[str, object] = {}
-
-    def fake_run(argv, **kwargs):
-        seen.update(kwargs)
-        return subprocess.CompletedProcess(argv, 0, b"", b"")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert lane_swap._run_captured(["true"], 5.0) == 0
-    assert seen["stdin"] is subprocess.DEVNULL
 
 
 def test_two_loads_of_a_planned_lane_are_equal() -> None:

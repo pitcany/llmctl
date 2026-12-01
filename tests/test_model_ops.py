@@ -8,15 +8,11 @@ model itself, refuses what it must not touch, and never lies about it.
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from sqlmodel import Session
-from textual.app import App
-from textual.widgets import Input, Static
-from typer.testing import CliRunner
 
 from llmctl.adapters.base import AdapterStatus
 from llmctl.db import (
@@ -30,14 +26,12 @@ from llmctl.db import (
 from llmctl.schemas import HealthState, Model, ModelCreate
 from llmctl.services import model_ops
 from llmctl.services.model_ops import (
-    AddPlan,
     ModelOps,
     ModelOpsError,
     plan_add,
     plan_remove,
 )
 from llmctl.services.registry import RegistryService
-from llmctl.tui._modals_registry import AddModelModal, AddRequest
 
 # --------------------------------------------------------------------------
 # Source grammar
@@ -423,76 +417,6 @@ def test_lmstudio_purge_uses_the_folder_lms_reports(db, tmp_path) -> None:
 # --------------------------------------------------------------------------
 # CLI + TUI surfaces
 # --------------------------------------------------------------------------
-
-
-def test_cli_model_add_source_and_rm_purge(tmp_path, monkeypatch) -> None:
-    from llmctl.cli import app
-    from llmctl.services import router as router_mod
-
-    monkeypatch.setenv("LLMCTL_DB_URL", f"sqlite:///{tmp_path / 'cli.sqlite3'}")
-    fake = _FakeOllama()
-    monkeypatch.setattr(router_mod.RuntimeRouter, "get_adapter", lambda self, r: fake)
-    runner = CliRunner()
-
-    result = runner.invoke(app, ["model", "add", "qwen3:8b", "--yes"])
-    assert result.exit_code == 0, result.output
-    assert "same as: ollama pull qwen3:8b" in result.output
-    assert "Added qwen3:8b" in result.output
-
-    result = runner.invoke(app, ["model", "rm", "qwen3:8b"])
-    assert result.exit_code == 0, result.output
-    assert "--purge" in result.output  # tells the operator how to go further
-    assert fake.deleted == []
-
-    runner.invoke(app, ["model", "add", "qwen3:8b", "--yes"])
-    result = runner.invoke(app, ["model", "rm", "qwen3:8b", "--purge", "--yes"])
-    assert result.exit_code == 0, result.output
-    assert fake.deleted == ["qwen3:8b"]
-
-
-class _Host(App[None]):
-    def __init__(self, modal) -> None:
-        super().__init__()
-        self._modal = modal
-        self.result: object = "unset"
-
-    def on_mount(self) -> None:
-        self.push_screen(self._modal, lambda r: setattr(self, "result", r))
-
-
-def test_add_modal_previews_the_plan_and_returns_it() -> None:
-    async def _main() -> None:
-        app = _Host(AddModelModal())
-        async with app.run_test() as pilot:
-            await pilot.pause()
-            app.screen.query_one("#add-source", Input).value = "unsloth/Qwen3-8B-GGUF:Q4_K_M"
-            await pilot.pause()
-            preview = str(app.screen.query_one("#add-preview", Static).content)
-            assert "llama.cpp" in preview and "hf download" in preview
-            app.screen.query_one("#add-submit").press()
-            await pilot.pause()
-        assert isinstance(app.result, AddRequest)
-        assert isinstance(app.result.plan, AddPlan)
-        assert app.result.plan.engine == RuntimeName.LLAMA_CPP
-
-    asyncio.run(_main())
-
-
-def test_add_modal_refuses_a_source_that_does_not_plan() -> None:
-    async def _main() -> None:
-        app = _Host(AddModelModal())
-        async with app.run_test() as pilot:
-            await pilot.pause()
-            app.screen.query_one("#add-source", Input).value = "Qwen/Qwen3-8B:Q4"
-            app.screen.query_one("#add-engine").value = "vllm"
-            await pilot.pause()
-            assert "llama_cpp" in str(app.screen.query_one("#add-preview", Static).content)
-            app.screen.query_one("#add-submit").press()
-            await pilot.pause()
-            assert isinstance(app.screen, AddModelModal)  # still open
-        assert app.result == "unset"
-
-    asyncio.run(_main())
 
 
 # --------------------------------------------------------------------------

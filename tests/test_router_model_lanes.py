@@ -8,20 +8,15 @@ through its ``stop_cmd`` (llmctl-next), never stop the unit.
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import io
 import json
-from pathlib import Path
 from typing import Any
 
 import pytest
 
 from llmctl.services import health
 from llmctl.services.backends import probe_openai_v1_models
-from llmctl.services.lane_swap import LaneSwapDeps, swap_to_lane, swap_to_vllm
 from llmctl.services.lanes import ROUTER_RUNTIME, Lane, SwapState, SwapTarget, engine_label
-from llmctl.services.op_lock import gpu_operation_lock, lock_path
-from llmctl.services.stop_serving import StopDeps, serving_now, stop_items
 
 UP = "http://127.0.0.1:18012"
 MODEL = "gpt-oss-120b"
@@ -61,46 +56,6 @@ def _state(*serving: str, active: frozenset[str] = frozenset()) -> SwapState:
         catalog=rows, serving=set(serving), active_units=set(active),
         vllm_unit="vllm-engine", vllm_active=False,
     )
-
-
-class Host:
-    """Records every command, and whether llmctl held the GPU lock during it."""
-
-    def __init__(self, *, fail: tuple[str, ...] = (), loaded: tuple[str, ...] = ()) -> None:
-        self.calls: list[tuple[tuple[str, ...], bool]] = []
-        self.fail, self.loaded = fail, list(loaded)
-
-    def _lock_held(self) -> bool:
-        path = Path(lock_path())
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a+") as other:
-            try:
-                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            fcntl.flock(other, fcntl.LOCK_UN)
-            return False
-
-    def run(self, argv, timeout: float = 0) -> int:
-        argv = tuple(argv)
-        self.calls.append((argv, self._lock_held()))
-        if argv[0] in self.fail or "load" in argv and "load" in self.fail:
-            return 1
-        if argv == LOAD:
-            self.loaded.append(MODEL)
-        return 0
-
-    def deps(self) -> LaneSwapDeps:
-        return LaneSwapDeps(
-            run_script=self.run, run_quiet=self.run, probe=lambda _up: list(self.loaded),
-            probe_router=lambda _up: list(self.loaded),
-            sleep=lambda _s: None, log=lambda _m: None, record=lambda _k, _s: None,
-            remember_vram=lambda _k, _l: None,
-        )
-
-    @property
-    def argvs(self) -> list[tuple[str, ...]]:
-        return [argv for argv, _ in self.calls]
 
 
 # -- what "serving" means -----------------------------------------------------
@@ -175,106 +130,3 @@ def test_an_unloaded_router_model_is_not_in_the_way() -> None:
 
 
 # -- stops --------------------------------------------------------------------
-
-
-def test_stop_unloads_the_model_once_with_the_lock_handed_to_the_agent() -> None:
-    state = _state("gptoss")
-    items = serving_now(state)
-    assert [item.cmd for item in items] == [UNLOAD]
-    host = Host()
-
-    def never(_ref: str) -> bool:
-        raise AssertionError("a unit or session was stopped")
-
-    deps = StopDeps(never, never, never, run_cmd=lambda argv: host.run(argv) == 0)
-    assert [ok for _, ok in stop_items(items, deps)] == [True]
-    assert host.calls == [(UNLOAD, False)]
-
-
-def test_a_vllm_swap_unloads_the_model_and_loads_it_again_on_failure() -> None:
-    host = Host()
-
-    class Failed:
-        ok = False
-
-    _, lanes = swap_to_vllm([ROUTED], lambda: Failed(), deps=host.deps())
-    assert host.calls == [(UNLOAD, False), (LOAD, False)]
-    assert lanes.restored == ["gptoss"]
-
-
-def test_a_lane_swap_unloads_the_model_before_the_script() -> None:
-    host = Host(loaded=("flash",))
-    result = swap_to_lane(
-        STRATA, other_active=[ROUTED], vllm_active=False, vllm_unit="vllm-engine", deps=host.deps()
-    )
-    assert result.ok
-    assert host.calls[0] == (UNLOAD, False)
-    assert not any("systemctl" in argv for argv in host.argvs)
-
-
-def test_a_failed_lane_swap_loads_the_model_again() -> None:
-    host = Host(fail=("strata-start",))
-    result = swap_to_lane(
-        STRATA, other_active=[ROUTED], vllm_active=False, vllm_unit="vllm-engine", deps=host.deps()
-    )
-    assert not result.ok
-    assert LOAD in host.argvs
-    assert result.restored == ["gptoss"]
-
-
-def test_a_swap_onto_the_router_hands_the_lock_to_the_agent() -> None:
-    host = Host()
-    result = swap_to_lane(
-        ROUTED, other_active=[], vllm_active=True, vllm_unit="vllm-engine", deps=host.deps()
-    )
-    assert result.ok
-    assert host.calls == [(LOAD, False)]
-
-
-def test_a_failed_router_load_leaves_the_rollback_to_the_agent() -> None:
-    host = Host(fail=("load",))
-    result = swap_to_lane(
-        ROUTED, other_active=[], vllm_active=True, vllm_unit="vllm-engine", deps=host.deps()
-    )
-    assert not result.ok
-    # No `sudo systemctl start vllm-engine` behind the agent, no unit stop.
-    assert host.argvs == [LOAD]
-
-
-def test_a_session_swap_unloads_the_model() -> None:
-    from llmctl.services.session_swap import Placement, swap_to_session
-
-    host = Host()
-
-    def start(_cards: int) -> Any:
-        raise RuntimeError("stop here")
-
-    swap_to_session(
-        "m", placement=Placement(cards=1), start=start, stop=lambda _i: None,
-        restart=lambda _i: None, gpu_sessions=[], active_lanes=[ROUTED], vllm_active=False,
-        vllm_unit="vllm-engine", deps=host.deps(),
-    )
-    assert host.calls[0] == (UNLOAD, False)
-
-
-def test_a_preset_run_unloads_the_model(monkeypatch) -> None:
-    from rich.console import Console
-
-    from llmctl import cli_swap
-
-    host = Host()
-    monkeypatch.setattr(cli_swap, "LaneSwapDeps", host.deps)
-    paused = cli_swap.stop_lanes_for_vllm(_state("gptoss"), Console(file=io.StringIO()))
-    assert paused.lanes == [ROUTED]
-    assert host.calls == [(UNLOAD, False)]
-
-
-def test_unit_lanes_still_stop_their_unit_under_the_lock() -> None:
-    host = Host()
-
-    class Started:
-        ok = True
-
-    with gpu_operation_lock(purpose="test", interface="llmctl"):
-        swap_to_vllm([STRATA], lambda: Started(), deps=host.deps())
-    assert host.calls == [(("systemctl", "--user", "stop", "strata.service"), True)]

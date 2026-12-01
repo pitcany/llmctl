@@ -9,14 +9,11 @@ from urllib.parse import urlsplit
 
 import pytest
 from pydantic import ValidationError
-from typer.testing import CliRunner
 
 from llmctl.adapters.vllm import VLLMAdapter
 from llmctl.config import ManagedUnitConfig, ManagedUnitsConfig, Settings
 from llmctl.integrations.systemctl import SystemctlRunner
 from llmctl.schemas import HealthState
-from llmctl.services.engine_load import endpoints
-from llmctl.services.systemd import install_unit, render_vllm_unit
 from llmctl.services.validate import check_managed_unit_ports
 
 
@@ -42,25 +39,6 @@ def _http_get(url: str, timeout: float) -> io.BytesIO:
         "data": [{"id": "second-model"}],
     }
     return io.BytesIO(json.dumps(body).encode())
-
-
-def test_status_includes_second_engine_and_load_inventory_has_no_duplicates(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> None:
-    import llmctl.cli as cli
-
-    settings = _settings(tmp_path)
-    monkeypatch.setattr(cli, "load_settings", lambda: settings)
-    monkeypatch.setattr(
-        "llmctl.services.units.probe_openai_v1_models",
-        lambda url, *_: ["second-model"] if ":8010" in url else None,
-    )
-    result = CliRunner().invoke(cli.app, ["status", "--json"])
-    assert result.exit_code == 0, result.output
-    rows = {row["role"]: row for row in json.loads(result.output)}
-    assert rows["vllm-engine2"]["served_models"] == ["second-model"]
-    assert rows["vllm-engine2"]["port"] == 8010
-    assert sum(row.upstream.endswith(":8010") for row in endpoints(settings, [])) == 1
 
 
 @pytest.mark.parametrize("reserved", ["vllm-engine2", "vllm_engine2"])
@@ -123,15 +101,3 @@ def test_port_validation_uses_user_manager_for_second_engine(tmp_path: Path) -> 
     findings = check_managed_unit_ports([unit], systemctl=runner, http_get=unreachable)
     assert [finding.target for finding in findings] == ["vllm-engine2"]
     assert all("--user" in call for call in calls)
-
-
-def test_second_engine_unit_preview_preserves_user_scope(tmp_path: Path) -> None:
-    unit_config = _settings(tmp_path).managed_units.vllm_engine2
-    assert unit_config is not None
-    unit = render_vllm_unit(unit_config, launcher=tmp_path / "vllm-launcher.sh")
-    assert unit.user is True
-    assert "\nUser=" not in unit.content
-    assert "WantedBy=default.target" in unit.content
-    report = install_unit(unit, dry_run=True)
-    assert "/.config/systemd/user/" in report.unit_path
-    assert all("sudo" not in action for action in report.actions)

@@ -3,18 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import sys
-from pathlib import Path
 
 import httpx
 
 from llmctl.adapters.llama_cpp import LlamaCppAdapter
 from llmctl.adapters.lmstudio import LMStudioAdapter
 from llmctl.adapters.ollama import OllamaAdapter
-from llmctl.adapters.python_script import PythonScriptAdapter
 from llmctl.config import RuntimeConfig
-from llmctl.db import RuntimeName, SessionStatus
-from llmctl.schemas import HealthState, LaunchPlan
+from llmctl.db import RuntimeName
+from llmctl.schemas import HealthState
 from llmctl.telemetry.process import ProcessSupervisor
 
 
@@ -83,41 +80,6 @@ def test_process_adapter_health_missing_binary() -> None:
     adapter = LlamaCppAdapter(config, ProcessSupervisor())
     health = asyncio.run(adapter.health_check())
     assert health.state == HealthState.UNAVAILABLE
-
-
-def test_process_adapter_dry_run_does_not_launch() -> None:
-    adapter = PythonScriptAdapter(RuntimeConfig(), ProcessSupervisor())
-    plan = LaunchPlan(runtime=RuntimeName.PYTHON_SCRIPT, command=["echo", "hi"], dry_run=True)
-    session = asyncio.run(adapter.start(plan))
-    assert session.status == SessionStatus.PLANNED
-    assert session.pid is None
-
-
-def test_process_adapter_real_launch_and_stop(tmp_path: Path) -> None:
-    supervisor = ProcessSupervisor(log_dir=tmp_path)
-    adapter = PythonScriptAdapter(RuntimeConfig(), supervisor)
-    plan = LaunchPlan(
-        runtime=RuntimeName.PYTHON_SCRIPT,
-        command=[sys.executable, "-c", "import time; time.sleep(30)"],
-        dry_run=False,
-    )
-    session = asyncio.run(adapter.start(plan))
-    try:
-        assert session.status == SessionStatus.RUNNING
-        assert session.pid is not None
-        assert supervisor.is_running(session.pid)
-    finally:
-        status = asyncio.run(adapter.stop(session))
-    assert status.state == HealthState.OK
-    assert not supervisor.is_running(session.pid)
-
-
-def test_process_adapter_missing_command_fails() -> None:
-    adapter = PythonScriptAdapter(RuntimeConfig(), ProcessSupervisor())
-    plan = LaunchPlan(runtime=RuntimeName.PYTHON_SCRIPT, command=[], dry_run=False)
-    session = asyncio.run(adapter.start(plan))
-    assert session.status == SessionStatus.FAILED
-    assert session.error is not None
 
 
 def test_only_complete_ollama_listings_can_reconcile_absent_models() -> None:

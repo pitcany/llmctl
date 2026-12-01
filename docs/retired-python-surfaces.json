@@ -1,0 +1,2438 @@
+{
+  "baseline_commit": "e35c231fd777ac8ff23dea0f6681f308ae7c1ef6",
+  "scope": "Retire the superseded Python CLI, UI, API and runtime effects. Git history is the implementation archive.",
+  "summary": {
+    "removed_baseline_test_functions": 844,
+    "deleted_test_files": 67,
+    "mixed_files_preserved": 58,
+    "note": "Counts are Python test definitions, not parametrized cases; renamed/replaced capability tests are listed separately below."
+  },
+  "tests": [
+    {
+      "path": "tests/test_adapter_lifecycle_hooks.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_multiple_hooks_run_in_order",
+        "test_no_hooks_by_default",
+        "test_post_start_fires_when_wait_for_ready_false",
+        "test_post_start_runs_after_readiness",
+        "test_post_start_skipped_when_not_ready",
+        "test_post_start_skipped_when_restart_fails",
+        "test_pre_start_exception_aborts_lifecycle",
+        "test_pre_start_runs_before_write_env"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_adapters.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_process_adapter_dry_run_does_not_launch",
+        "test_process_adapter_missing_command_fails",
+        "test_process_adapter_real_launch_and_stop"
+      ],
+      "retained_test_functions": [
+        "test_ollama_discovery_and_health",
+        "test_ollama_unreachable_is_graceful",
+        "test_lmstudio_discovery",
+        "test_process_adapter_health_missing_binary",
+        "test_only_complete_ollama_listings_can_reconcile_absent_models"
+      ]
+    },
+    {
+      "path": "tests/test_adopt_service.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_restart_adopted_flag_without_unit_still_refuses",
+        "test_restart_adopted_refuses",
+        "test_restart_adopted_revives_a_stopped_row",
+        "test_restart_adopted_systemctl_failure_raises",
+        "test_restart_adopted_user_unit_uses_user_scope",
+        "test_restart_adopted_with_unit_and_flag_restarts_unit",
+        "test_start_unit_creates_no_session_row",
+        "test_start_unit_dry_run_resolves_scope_without_starting",
+        "test_start_unit_dry_run_still_refuses_an_unknown_unit",
+        "test_start_unit_refuses_an_unknown_unit",
+        "test_start_unit_reports_an_already_active_unit_without_starting",
+        "test_start_unit_surfaces_a_failed_start",
+        "test_start_unit_uses_sudo_for_a_system_unit",
+        "test_start_unit_uses_user_scope_without_sudo",
+        "test_stop_accepts_a_served_name",
+        "test_stop_adopted_flag_without_unit_still_refuses",
+        "test_stop_adopted_refuses",
+        "test_stop_adopted_systemctl_failure_raises",
+        "test_stop_adopted_user_unit_uses_user_scope",
+        "test_stop_adopted_with_unit_and_flag_stops_unit",
+        "test_stop_survives_the_unit_detaching_its_own_row"
+      ],
+      "retained_test_functions": [
+        "test_adopt_inserts_running_adopted_record",
+        "test_adopt_uses_first_probed_model_when_no_served_name",
+        "test_adopt_with_explicit_served_name_and_unit",
+        "test_adopt_trailing_slash_is_normalized",
+        "test_adopt_probe_failure_raises",
+        "test_adopt_empty_probe_raises",
+        "test_adopt_empty_endpoint_raises",
+        "test_adopt_duplicate_active_endpoint_refuses",
+        "test_reconcile_adopted_probe_failure_marks_stopped",
+        "test_reconcile_adopted_probe_success_revives_stopped",
+        "test_reconcile_probes_fresh_each_call",
+        "test_list_sessions_does_not_reconcile",
+        "test_cleanup_still_calls_reconcile",
+        "test_detach_removes_adopted_record",
+        "test_detach_unknown_session_returns_none",
+        "test_detach_owned_session_refuses",
+        "test_detach_then_readopt_succeeds",
+        "test_normalize_endpoint_url_folds_loopback_aliases",
+        "test_adopt_normalizes_localhost_at_storage",
+        "test_adopt_refuses_against_planned_row_at_same_url",
+        "test_adopt_allowed_after_owned_failed_at_same_url",
+        "test_adopt_duplicate_stopped_adopted_refuses",
+        "test_reconcile_query_skips_owned_stopped",
+        "test_list_sessions_round_trips_adopt_fields",
+        "test_resolve_accepts_a_unique_id_prefix",
+        "test_resolve_accepts_the_served_name",
+        "test_resolve_prefers_a_live_session_over_a_stopped_namesake",
+        "test_resolve_refuses_to_guess_between_two_live_namesakes",
+        "test_resolve_exact_id_wins_over_any_other_interpretation",
+        "test_resolve_unknown_selector_is_not_found_not_an_error",
+        "test_detach_logs_the_resolved_id_not_the_selector",
+        "test_one_failed_probe_does_not_stop_a_running_adopted_session",
+        "test_a_raising_probe_on_the_single_candidate_path_reads_as_down",
+        "test_concurrent_adopt_of_one_endpoint_keeps_a_single_row",
+        "test_reconcile_leaves_a_starting_adopted_row_alone_while_loading",
+        "test_reconcile_promotes_a_starting_adopted_row_once_it_answers"
+      ]
+    },
+    {
+      "path": "tests/test_api.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_api_model_session_benchmark_flow",
+        "test_api_stop_restart_adopted_session_returns_409"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_api_auth.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_auth_disabled_by_default",
+        "test_correct_token_allows_read_and_write",
+        "test_doctor_requires_token",
+        "test_empty_string_token_fails_closed_like_none",
+        "test_enabled_without_token_fails_closed",
+        "test_env_var_token_overrides_settings",
+        "test_health_and_docs_stay_open",
+        "test_missing_token_is_401_with_challenge",
+        "test_non_ascii_token_is_401_not_500",
+        "test_serve_refuses_auth_required_without_token",
+        "test_whitespace_padded_token_is_normalized",
+        "test_wrong_token_is_401"
+      ],
+      "retained_test_functions": [
+        "test_resolve_api_auth_token_precedence"
+      ]
+    },
+    {
+      "path": "tests/test_api_bind_hardening.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_api_public_bind_flag_is_what_permits_it",
+        "test_loopback_does_not_force_auth_on",
+        "test_loopback_is_unaffected",
+        "test_model_public_bind_does_not_open_the_control_plane",
+        "test_public_bind_enforces_auth_even_when_the_flag_is_off",
+        "test_public_bind_without_a_token_is_refused"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_api_model_purge.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_a_failed_engine_delete_is_a_409",
+        "test_a_refused_purge_says_why_and_keeps_the_model",
+        "test_delete_runs_the_same_remove_as_the_cli",
+        "test_unknown_model_is_a_404"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_api_plan_settings.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_plan_and_dry_run_start_share_injected_endpoint"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_api_registry.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_models_full_crud",
+        "test_profile_create_rejects_duplicate_name",
+        "test_profile_create_rejects_validation_errors",
+        "test_profile_validate_endpoint",
+        "test_profiles_full_crud"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_api_swap.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_a_huge_row_number_is_404_not_500",
+        "test_run_dry_run_and_already_serving",
+        "test_run_job_lifecycle_and_busy",
+        "test_run_row_numbers",
+        "test_run_unknown_404_with_suggestions",
+        "test_swap_alias_failure_still_200",
+        "test_swap_aliases",
+        "test_swap_requires_token",
+        "test_swap_rows_match_builder",
+        "test_unknown_job_404"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_api_swap_stop.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_failed_stop_not_ok",
+        "test_items_shape_and_dry_run",
+        "test_nothing_serving",
+        "test_real_stop_blocked_by_run_job",
+        "test_two_items_need_all",
+        "test_unknown_name_404"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_api_ui.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_app_js_fetches_relative_swap_paths_with_bearer",
+        "test_app_js_has_no_html_injection_sinks",
+        "test_app_js_is_one_iife_with_commented_functions",
+        "test_app_js_polling_clipboard_and_error_literals",
+        "test_app_js_remembers_the_token_per_browser",
+        "test_auth_exemptions",
+        "test_css_layout_rules",
+        "test_css_theme_custom_properties",
+        "test_dashboard_line_brackets_ipv6",
+        "test_dashboard_line_default",
+        "test_dashboard_line_explicit",
+        "test_dashboard_line_wildcard_hosts",
+        "test_headers",
+        "test_index_has_no_inline_code",
+        "test_index_has_table_wrapper_and_no_style_attr",
+        "test_no_absolute_urls",
+        "test_no_dashboard_line_when_refused",
+        "test_other_ui_paths_404",
+        "test_root_redirects_to_ui",
+        "test_routes_hidden_from_schema",
+        "test_ui_routes_serve_content_types"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_api_ui_actions.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_app_js_has_action_literals",
+        "test_app_js_line_cap",
+        "test_app_js_parses",
+        "test_app_js_polls_jobs_every_second"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_api_ui_job_reattach.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_job_id_cleared_when_polling_stops",
+        "test_line_cap"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_backend_comprehensive.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "TestAPIEndpoints::test_benchmarks_workflow",
+        "TestAPIEndpoints::test_gpus_endpoint",
+        "TestAPIEndpoints::test_health_endpoint",
+        "TestAPIEndpoints::test_models_crud",
+        "TestAPIEndpoints::test_sessions_workflow",
+        "TestCLICommands::test_cli_generate_systemd",
+        "TestCLICommands::test_cli_gpus",
+        "TestCLICommands::test_cli_help",
+        "TestCLICommands::test_cli_logs",
+        "TestCLICommands::test_cli_models_list",
+        "TestCLICommands::test_cli_scan",
+        "TestCLICommands::test_cli_sessions_list",
+        "TestSafetyConstraints::test_health_reports_safe_mode",
+        "TestSafetyConstraints::test_sessions_are_dry_run_by_default",
+        "test_installation",
+        "test_ruff_linting"
+      ],
+      "retained_test_functions": [
+        "TestDatabaseSchema::test_all_tables_exist",
+        "TestDatabaseSchema::test_model_record_creation",
+        "TestRuntimeAdapters::test_all_adapters_registered",
+        "TestRuntimeAdapters::test_adapter_safety_constraints"
+      ]
+    },
+    {
+      "path": "tests/test_backends_cleanup.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_cleanup_marks_dead_and_reports"
+      ],
+      "retained_test_functions": [
+        "test_detect_backends_reports_python_available",
+        "test_a_plain_python3_is_not_sglang_or_strata",
+        "test_python3_with_sglang_counts_as_sglang"
+      ]
+    },
+    {
+      "path": "tests/test_benchmark_manifest.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_api_export_endpoints",
+        "test_cli_export_writes_file"
+      ],
+      "retained_test_functions": [
+        "test_live_run_captures_manifest",
+        "test_synthetic_run_manifest_is_labeled",
+        "test_unknown_fields_are_recorded_as_unknown",
+        "test_remote_endpoint_not_attributed_runner_gpus",
+        "test_workload_hash_stable_and_concurrency_free",
+        "test_manifest_excludes_secrets_and_env",
+        "test_legacy_record_reads_with_unknown_provenance",
+        "test_rerun_links_source_and_detects_drift",
+        "test_manifest_drift_ignores_telemetry_and_timestamps",
+        "test_migration_adds_manifest_column",
+        "test_export_round_trips_effective_settings",
+        "test_manifest_and_export_match_effective_request_defaults",
+        "test_implicit_and_explicit_generation_defaults_share_workload_hash",
+        "test_invalid_generation_setting_remains_a_recorded_failure",
+        "test_failed_custom_prompt_rerun_preserves_workload",
+        "test_unresolved_serving_host_has_no_runner_gpu_attribution",
+        "test_export_forwards_all_history_filters"
+      ]
+    },
+    {
+      "path": "tests/test_benchmarks_systemd.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_api_systemd_unit_returns_409_for_adopted",
+        "test_benchmark_delete_endpoint",
+        "test_benchmark_delta_helpers",
+        "test_benchmark_rerun_endpoint",
+        "test_benchmark_sweep_endpoint",
+        "test_execstart_is_an_absolute_runnable_path",
+        "test_install_systemd_all",
+        "test_install_unit_dry_run_makes_no_changes",
+        "test_install_unit_writes_file",
+        "test_render_api_unit_contains_execstart",
+        "test_render_session_unit_process_runtime_embeds_command",
+        "test_render_session_unit_server_runtime_warns",
+        "test_session_systemd_unit_endpoint",
+        "test_without_a_console_script_it_runs_the_module"
+      ],
+      "retained_test_functions": [
+        "test_benchmark_dry_run_uses_mock",
+        "test_benchmark_live_with_injected_client",
+        "test_benchmark_unreachable_persists_failure",
+        "test_benchmark_no_endpoint_fails_by_default",
+        "test_benchmark_no_endpoint_legacy_allow_mock",
+        "test_benchmark_require_live_records_failure_when_no_endpoint",
+        "test_benchmark_resolves_adopted_endpoint_by_served_name",
+        "test_benchmark_concurrency_live",
+        "test_benchmark_concurrency_overlaps_requests",
+        "test_benchmark_underfilled_workload_warns",
+        "test_benchmark_repetitions_expand_workload",
+        "test_benchmark_sweep_keeps_workload_fixed",
+        "test_benchmark_rerun_preserves_mode",
+        "test_benchmark_run_sweep",
+        "test_benchmark_mock_has_samples_and_ttft",
+        "test_benchmark_rerun_creates_new_record",
+        "test_benchmark_list_results",
+        "test_benchmark_delete_removes_row",
+        "test_benchmark_delete_missing_returns_false",
+        "test_render_session_unit_refuses_adopted",
+        "test_environment_values_are_quoted_for_systemd",
+        "test_environment_value_with_newline_is_refused",
+        "test_exec_start_quotes_model_id_and_escapes_systemd_expansion"
+      ]
+    },
+    {
+      "path": "tests/test_cli.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_cli_adopt_help_includes_endpoint_and_runtime",
+        "test_cli_adopt_managed_help_lists_all_flag",
+        "test_cli_adopt_managed_rejects_role_and_all_together",
+        "test_cli_adopt_managed_requires_role_or_all",
+        "test_cli_detach_help_mentions_adopted",
+        "test_cli_generate_systemd_session_refuses_adopted",
+        "test_cli_help_lists_required_commands",
+        "test_cli_install_systemd_all_skips_adopted",
+        "test_cli_install_systemd_refuses_adopted_single_id",
+        "test_cli_reconcile_reports_no_changes_on_empty_db",
+        "test_cli_restart_adopted_prints_refusal_and_exits_nonzero",
+        "test_cli_stop_adopted_prints_refusal_and_exits_nonzero",
+        "test_cli_validate_passes_on_a_clean_host",
+        "test_cli_validate_reports_findings_and_exits_nonzero",
+        "test_cli_version_adds_the_commit_of_a_git_install",
+        "test_cli_version_prints_the_version",
+        "test_cli_version_without_metadata_is_the_bare_version"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_cli_aliases.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_json",
+        "test_table_whole_ids"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_cli_bench_synthetic.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_bad_sweep_is_a_usage_error_not_a_traceback",
+        "test_default_is_live",
+        "test_default_request_is_strict_live",
+        "test_dry_run_still_works_but_warns",
+        "test_repetitions_flag_maps_to_payload",
+        "test_repetitions_must_be_positive",
+        "test_synthetic_flag_requests_a_mock_run"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_cli_help_ergonomics.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_canonical_list_commands_exist",
+        "test_dash_h_is_help_at_root_and_in_subcommands",
+        "test_deprecated_twins_are_hidden_but_still_work",
+        "test_help_command_explains_a_subcommand",
+        "test_help_command_rejects_unknown_command",
+        "test_swap_switch_and_vllm_are_the_same_command",
+        "test_unknown_command_suggests_once"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_cli_hf.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_fit_marks_each_candidate",
+        "test_fit_says_unknown_or_error_when_it_cannot_judge",
+        "test_fit_table_keeps_ids_whole",
+        "test_hf_group_is_listed_in_root_help",
+        "test_inspect_shows_config_keys",
+        "test_plan_flags_override_the_planner",
+        "test_plan_prints_the_command_and_the_add_step",
+        "test_plan_stops_on_an_unreadable_model",
+        "test_search_json",
+        "test_search_json_failure_exits_1",
+        "test_search_lists_candidates_and_survives_bracketed_text",
+        "test_search_table_keeps_ids_whole_and_rows_one_line"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_cli_ls.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_ls_json",
+        "test_ls_survives_gateway_failure",
+        "test_names_whole_at_80_columns",
+        "test_one_line_per_row_and_no_wider_than_the_console",
+        "test_render_endpoints_lines",
+        "test_render_endpoints_silent_when_nothing_serving",
+        "test_rows_json_endpoint_and_aliases"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_cli_markup_escape_sweep.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_a_bare_direct_argument_is_checked",
+        "test_a_bare_message_identifier_is_checked",
+        "test_a_direct_add_row_argument_is_checked",
+        "test_an_already_escaped_argument_is_not_descended_into",
+        "test_markup_true_is_not_a_free_pass",
+        "test_no_unescaped_untrusted_interpolation_in_cli",
+        "test_the_guard_accepts_markup_false",
+        "test_the_guard_accepts_the_escaped_form",
+        "test_the_guard_actually_catches_something"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_cli_markup_safety.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_events_table_survives_bracketed_message",
+        "test_logs_missing_session_still_reports_cleanly",
+        "test_logs_preserves_rank_prefix",
+        "test_logs_with_closing_tag_does_not_crash"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_cli_model_prune.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_model_prune_no_missing_is_noop",
+        "test_model_prune_soft_deletes_missing",
+        "test_prune_acts_only_on_the_rows_it_showed"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_cli_profile_sync.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_profile_sync_loads_defaults_and_preserves_custom"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_cli_registry.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_export_and_import_registry_round_trip",
+        "test_import_registry_bad_file_is_a_usage_error",
+        "test_import_registry_does_not_resync_yaml_per_profile",
+        "test_model_add_non_interactive",
+        "test_model_add_persists_notes",
+        "test_model_delete_files_only_when_flagged",
+        "test_model_edit_sets_and_clears_the_default_profile",
+        "test_model_show_clone_edit_disable_enable_delete",
+        "test_profile_edit_rejects_validation_errors",
+        "test_profile_lifecycle",
+        "test_scan_dry_run_does_not_persist"
+      ],
+      "retained_test_functions": [
+        "test_parse_gpus_handles_spaces",
+        "test_parse_gpus_rejects_bad_input_with_bad_parameter"
+      ]
+    },
+    {
+      "path": "tests/test_cli_registry_lossless.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_import_registry_keeps_host_and_inactive",
+        "test_model_add_source_applies_the_metadata_flags",
+        "test_model_add_source_rejects_path_before_downloading"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_cli_safety.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_confirm_accept_proceeds",
+        "test_confirm_decline_exits_zero",
+        "test_confirm_refuses_without_a_tty",
+        "test_confirm_skipped_when_not_required",
+        "test_confirm_skipped_with_yes_flag",
+        "test_confirm_yes_proceeds_without_a_tty",
+        "test_serve_refuses_public_bind",
+        "test_tui_action_worker_surfaces_errors"
+      ],
+      "retained_test_functions": [
+        "test_unit_gpu_ids_falls_back_to_environment_file",
+        "test_unit_gpu_ids_fallback_missing_file_returns_empty"
+      ]
+    },
+    {
+      "path": "tests/test_cli_session_truth.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_restart_asks_for_confirmation",
+        "test_restart_exits_non_zero_when_the_relaunch_failed",
+        "test_restart_reports_a_still_loading_endpoint_honestly",
+        "test_restart_reports_the_process_it_launched",
+        "test_restart_says_so_when_it_really_did_not_launch",
+        "test_restart_starting_without_pid_omits_the_pid",
+        "test_restart_systemd_flag_reaches_the_service",
+        "test_restart_unknown_session_is_a_usage_error",
+        "test_restart_yes_flag_skips_the_prompt",
+        "test_start_exit_code_reflects_the_launch",
+        "test_stop_clean_is_unchanged",
+        "test_stop_reports_a_survivor_as_a_failure"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_cli_sessions_model_cell.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_model_id_is_resolved_to_a_registry_name",
+        "test_no_model_information_is_a_dash_not_a_blank",
+        "test_served_name_is_preferred",
+        "test_served_name_wins_over_the_registry_lookup",
+        "test_unknown_model_id_falls_back_to_the_id"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_cli_swap.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_a_typo_never_stops_a_lane",
+        "test_already_serving_lane_is_a_no_op",
+        "test_cutover_direct_preset_refusal_leaves_lanes_running",
+        "test_cutover_refuses_direct_legacy_lane_start",
+        "test_direct_flag_skips_the_router",
+        "test_lane_dry_run_changes_nothing",
+        "test_lane_swap_goes_through_the_router",
+        "test_lane_swap_previews_then_swaps",
+        "test_list_shows_presets_and_lanes",
+        "test_placed_one_card_preset_still_frees_its_card",
+        "test_router_down_falls_back_to_the_direct_path",
+        "test_router_fallback_takes_the_lock_back_before_the_direct_swap",
+        "test_router_refusal_ends_the_command_without_a_direct_swap",
+        "test_router_switch_runs_without_llmctl_holding_the_gpu_lock",
+        "test_serving_lane_says_where_it_answers",
+        "test_serving_real_gpu_session_uses_its_own_port",
+        "test_serving_session_falls_back_to_port",
+        "test_serving_session_port_beats_the_profile_port",
+        "test_serving_session_unknown_endpoint_prints_nothing_extra",
+        "test_unknown_to_router_falls_back_to_the_direct_path",
+        "test_vllm_preset_goes_through_the_router",
+        "test_vllm_swap_reports_paused_services",
+        "test_vllm_swap_stops_lanes_first_and_restores_on_failure",
+        "test_vllm_tuning_flags_are_rejected_for_lanes"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_cli_tables.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_cells_are_escaped",
+        "test_identifier_whole_and_description_ellipsised",
+        "test_markup_opt_in",
+        "test_narrow_console_drops_descriptions_not_identifier_characters"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_cli_vllm_readiness.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_declining_the_confirmation_is_exit_0",
+        "test_dry_run_prints_nothing_and_exits_0",
+        "test_failed_launch_reports_rollback_and_next_commands",
+        "test_failed_launch_says_what_was_left_stopped",
+        "test_fleet_preflight_failure_is_reported",
+        "test_missing_model_path_exits_2",
+        "test_no_wait_does_not_claim_ready",
+        "test_no_wait_is_not_treated_as_a_failure",
+        "test_probed_and_not_ready_is_a_failure",
+        "test_unknown_preset_exits_2",
+        "test_waited_and_ready_still_says_ready"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_cutover_writes.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_cutover_agent_refusal_is_a_failure_without_fallback",
+        "test_cutover_install_unit_does_not_enable_or_start",
+        "test_cutover_refuses_a_session_start",
+        "test_cutover_refuses_a_unit_with_no_workload",
+        "test_cutover_rollback_starts_units_through_the_agent",
+        "test_cutover_run_of_an_enrolled_lane_reaches_the_agent",
+        "test_cutover_stop_of_an_enrolled_lane_goes_to_the_agent",
+        "test_cutover_swap_to_lane_is_one_agent_run",
+        "test_cutover_swap_to_vllm_stops_nothing_itself",
+        "test_without_cutover_a_session_swap_stops_vllm_with_sudo",
+        "test_without_cutover_the_old_commands_run_unchanged"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_engine_metrics.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_cli_health_prints_load_line",
+        "test_cli_metrics_table_and_json"
+      ],
+      "retained_test_functions": [
+        "test_parse_prometheus_handles_labels_comments_and_junk",
+        "test_parse_vllm_reads_queue_kv_cache_rates_and_preemptions",
+        "test_parse_vllm_without_speculative_decoding_leaves_those_fields_none",
+        "test_parse_vllm_pre_v1_gpu_cache_metric_still_reads",
+        "test_parse_llama_cpp",
+        "test_parse_sglang",
+        "test_parse_strata_live_state_and_speed",
+        "test_parse_ollama_ps_lists_resident_models_only",
+        "test_pressure_rule",
+        "test_as_dict_carries_pressure",
+        "test_fetch_vllm_reads_metrics_and_version",
+        "test_fetch_detects_engine_by_metric_prefix_when_runtime_unknown",
+        "test_fetch_ollama_uses_api_ps",
+        "test_fetch_unreachable_or_malformed_is_none",
+        "test_fetch_vllm_without_version_endpoint_still_answers",
+        "test_endpoints_cover_units_runtimes_and_lanes_without_duplicates",
+        "test_collect_probes_every_endpoint_and_keeps_order",
+        "test_health_attaches_load_to_serving_sessions",
+        "test_doctor_engine_load_check_warns_on_pressure_and_preemptions",
+        "test_doctor_report_includes_engine_load",
+        "test_default_http_get_is_the_only_network_path"
+      ]
+    },
+    {
+      "path": "tests/test_fleet_preflight.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_preflight_logs_each_stopped_unit",
+        "test_preflight_stop_records_failures",
+        "test_preflight_stop_skips_inactive_units",
+        "test_preflight_stop_uses_custom_unit_names"
+      ],
+      "retained_test_functions": [
+        "test_units_to_stop_for_tp",
+        "test_units_to_stop_rejects_unknown_role"
+      ]
+    },
+    {
+      "path": "tests/test_freetoken_adapter.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_claims_process_control_and_discovery"
+      ],
+      "retained_test_functions": [
+        "test_discover_models_carries_served_context_window",
+        "test_discover_falls_back_to_context_length",
+        "test_health_ok_when_status_ok",
+        "test_health_degraded_while_loading",
+        "test_health_unavailable_when_refused",
+        "test_version_from_health_body",
+        "test_version_none_when_unreachable",
+        "test_claims_discovery_without_process_control",
+        "test_malformed_payload_yields_no_models"
+      ]
+    },
+    {
+      "path": "tests/test_gateway.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_adopted_session_appears_in_list_models",
+        "test_adopted_session_resolves_and_routes",
+        "test_alias_falls_through_to_bare_key",
+        "test_alias_routes_to_bound_session",
+        "test_auth_accepts_correct_bearer",
+        "test_auth_rejects_wrong_bearer",
+        "test_auth_required_returns_401_without_header",
+        "test_explicit_model_routes_to_session",
+        "test_gateway_lifespan_runs_periodic_reconcile",
+        "test_gateway_lifespan_skips_reconcile_when_interval_zero",
+        "test_health_returns_router_view",
+        "test_list_models_returns_active_sessions_and_bound_aliases",
+        "test_missing_model_field_returns_400",
+        "test_resolves_via_profile_name",
+        "test_unavailable_model_returns_503",
+        "test_unavailable_model_with_fallback_routes_to_target"
+      ],
+      "retained_test_functions": [
+        "test_served_name_prefers_record_column",
+        "test_served_name_falls_back_to_launch_plan_when_column_empty",
+        "test_concurrent_set_alias_loses_no_update"
+      ]
+    },
+    {
+      "path": "tests/test_health_lane_ownership.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_cli_labels"
+      ],
+      "retained_test_functions": [
+        "test_ollama_lane_answers_only_when_loaded",
+        "test_non_ollama_lane_skips_api_ps",
+        "test_lane_owned_model_reported_once"
+      ]
+    },
+    {
+      "path": "tests/test_health_render.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_api_health_passes_not_used_through",
+        "test_cli_health_table_and_json",
+        "test_cli_not_used_row_is_dim",
+        "test_dashboard_renders_not_used_muted"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_hf_home_and_doctor_live_version.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_run_force_passes_a_blocked_vllm_preset_only"
+      ],
+      "retained_test_functions": [
+        "test_hf_home_symlink_resolves_to_its_target",
+        "test_hf_home_plain_dir_is_returned_as_given",
+        "test_hf_home_unset_defaults_under_home",
+        "test_doctor_engine_row_names_the_serving_vllm_version",
+        "test_doctor_engine_row_unchanged_when_nothing_serves",
+        "test_hf_home_tilde_is_expanded_for_the_environment_file",
+        "test_check_engines_gives_each_engine_exactly_one_row",
+        "test_missing_vllm_row_does_not_claim_a_serving_version",
+        "test_unset_hf_home_resolves_a_symlinked_default"
+      ]
+    },
+    {
+      "path": "tests/test_install_unit_written.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_failed_reload_after_a_good_write_keeps_written",
+        "test_failed_sudo_tee_is_not_reported_as_written",
+        "test_missing_sudo_is_not_reported_as_written",
+        "test_user_unit_directory_that_cannot_be_created_is_reported",
+        "test_user_unit_without_systemctl_is_still_written",
+        "test_user_unit_write_error_is_not_blamed_on_sudo"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_integrations_systemctl_llm_unit.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_managed_units_use_llm_unit_and_others_do_not",
+        "test_none_disables_llm_unit"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_lane_swap.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_a_lane_that_will_not_stop_aborts_before_starting",
+        "test_failed_start_rolls_back_to_vllm_and_other_lanes",
+        "test_readiness_timeout_is_a_failure",
+        "test_share_gpus_failure_leaves_vllm_alone",
+        "test_share_gpus_stops_nothing_and_runs_share_flag",
+        "test_success_stops_other_lanes_then_starts_and_records",
+        "test_swap_to_vllm_does_not_start_when_a_lane_will_not_stop",
+        "test_swap_to_vllm_stops_lanes_and_restores_them_on_failure"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_lane_switcher.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_refusal_carries_message_and_retry_after",
+        "test_router_key_prefers_env_then_file",
+        "test_switch_returns_the_router_answer",
+        "test_unknown_backend_is_none_so_the_caller_falls_back"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_launchable_engines.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_adapters_can_launch_and_stop"
+      ],
+      "retained_test_functions": [
+        "test_sglang_command_is_the_launch_server_module",
+        "test_freetoken_command_is_ft_serve",
+        "test_freetoken_refuses_tensor_parallel",
+        "test_missing_engine_says_how_to_install_it",
+        "test_sglang_needs_the_module_not_just_a_python",
+        "test_gpu_is_required_for_both",
+        "test_strata_command_runs_the_server_on_its_config",
+        "test_strata_request_parameters_cannot_pick_the_script_or_leak_a_key",
+        "test_adapters_report_lifecycle_as_retired",
+        "test_health_is_three_state",
+        "test_the_configured_endpoint_is_used",
+        "test_strata_server_is_found_through_a_symlinked_venv_python",
+        "test_old_endpoint_signature_still_works",
+        "test_run_list_includes_sglang_and_freetoken_models"
+      ]
+    },
+    {
+      "path": "tests/test_llama_swap_lanes.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_a_failing_stop_cmd_is_reported_not_raised",
+        "test_stop_items_runs_the_lanes_stop_cmd",
+        "test_the_tui_runner_gives_the_start_command_no_stdin"
+      ],
+      "retained_test_functions": [
+        "test_a_lane_has_no_stop_cmd_by_default",
+        "test_probe_llama_swap_running_lists_only_ready_models",
+        "test_an_idle_router_reads_as_nothing_running",
+        "test_probe_llama_swap_running_is_none_when_unreadable",
+        "test_llama_swap_lanes_are_judged_by_what_is_running",
+        "test_a_serving_lane_with_a_stop_cmd_is_listed_for_stop",
+        "test_a_unitless_lane_without_a_stop_cmd_is_not_listed",
+        "test_an_idle_lane_with_a_stop_cmd_is_not_listed",
+        "test_a_lanes_plan_says_what_its_start_unloads",
+        "test_an_empty_plan_says_nothing_stops_not_that_nothing_runs",
+        "test_a_failing_plan_is_shown_not_raised",
+        "test_two_loads_of_a_planned_lane_are_equal",
+        "test_a_planned_lane_that_fits_alongside_still_shows_its_plan"
+      ]
+    },
+    {
+      "path": "tests/test_llmctl_next_guard.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_admitted_but_failed_operation_is_a_failure_with_detail",
+        "test_both_unit_name_forms_hit_the_map",
+        "test_cutover_refuses_environment_bypass",
+        "test_cutover_routes_owned_writes_and_refuses_unowned_writes",
+        "test_delegation_aborts_when_caller_cannot_reacquire_lock",
+        "test_delegation_hands_off_and_reacquires_host_lock",
+        "test_disabled_or_absent_settings_delegate_nothing",
+        "test_refused_agent_down_is_an_honest_failure_not_a_fallback",
+        "test_settings_shape_and_env_cmd_override",
+        "test_unowned_unit_keeps_the_systemctl_path",
+        "test_write_verb_on_owned_unit_is_delegated"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_managed_unit_roles.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_adopt_managed_accepts_generic_role",
+        "test_adopt_managed_accepts_the_old_role_name",
+        "test_adopt_managed_unknown_role_lists_choices",
+        "test_status_lists_generic_roles",
+        "test_status_marks_absent_env_file"
+      ],
+      "retained_test_functions": [
+        "test_default_roles_is_vllm_engine_only",
+        "test_units_appear_in_roles_alongside_vllm_engine",
+        "test_units_reserved_role_names_rejected",
+        "test_settings_without_units_is_noop_migration",
+        "test_settings_yaml_shape_parses_units",
+        "test_runtime_field_defaults_to_vllm",
+        "test_the_old_vllm_tp_key_is_still_read_with_a_warning",
+        "test_setting_both_keys_is_refused",
+        "test_vllm_tp_attribute_still_returns_the_engine_config",
+        "test_the_old_role_name_resolves"
+      ]
+    },
+    {
+      "path": "tests/test_model_ops.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_add_modal_previews_the_plan_and_returns_it",
+        "test_add_modal_refuses_a_source_that_does_not_plan",
+        "test_cli_model_add_source_and_rm_purge"
+      ],
+      "retained_test_functions": [
+        "test_plan_add_picks_the_engine_from_the_source",
+        "test_plan_add_refuses_with_a_reason",
+        "test_plan_add_local_paths",
+        "test_add_ollama_pulls_and_registers_one_row",
+        "test_add_revives_a_removed_row",
+        "test_add_gguf_downloads_only_the_chosen_quant",
+        "test_add_gguf_without_quant_lists_the_choices",
+        "test_add_refuses_when_the_disk_cannot_hold_it",
+        "test_add_safetensors_skips_other_formats",
+        "test_remove_without_purge_leaves_the_engine_alone",
+        "test_purge_ollama_runs_ollama_rm",
+        "test_failed_purge_keeps_the_row",
+        "test_purge_hf_checkpoint_deletes_the_whole_cache_entry",
+        "test_purge_vllm_row_keyed_by_repo_id_finds_the_cache",
+        "test_purge_one_quant_keeps_sibling_quants",
+        "test_purge_refuses_paths_outside_the_model_roots",
+        "test_purge_of_a_catalog_symlink_removes_only_the_link",
+        "test_purge_is_blocked_while_a_session_runs_it",
+        "test_lmstudio_purge_uses_the_folder_lms_reports",
+        "test_purge_refuses_a_model_on_another_machine",
+        "test_purge_is_blocked_while_a_preset_names_the_weights",
+        "test_hard_linked_bytes_are_not_reported_as_freed",
+        "test_lmstudio_view_of_the_ollama_library_is_not_purged",
+        "test_purge_refuses_a_target_that_is_a_model_root_itself",
+        "test_purge_of_a_catalog_link_into_the_hf_cache_keeps_the_blob",
+        "test_purge_refuses_a_target_that_contains_a_model_root",
+        "test_refused_purge_of_a_model_root_does_not_claim_the_row_was_hidden"
+      ]
+    },
+    {
+      "path": "tests/test_ollama_pull.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_cli_pull_failure_exits_nonzero",
+        "test_cli_pull_prints_progress"
+      ],
+      "retained_test_functions": [
+        "test_pull_streams_progress_and_succeeds",
+        "test_pull_error_event_is_degraded",
+        "test_pull_http_error_is_degraded",
+        "test_pull_daemon_down_is_degraded",
+        "test_pull_skips_malformed_ndjson_lines"
+      ]
+    },
+    {
+      "path": "tests/test_op_lock.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_api_session_start_refused_while_lock_held",
+        "test_busy_names_the_real_holder_not_a_stale_record",
+        "test_cross_thread_conflict_is_refused",
+        "test_describe_holder_without_file",
+        "test_handoff_keeps_reentrant_depth",
+        "test_handoff_lets_a_delegate_process_take_the_lock",
+        "test_handoff_refuses_to_resume_when_someone_kept_the_lock",
+        "test_handoff_waits_for_the_delegate_before_resuming",
+        "test_handoff_without_a_hold_is_a_no_op",
+        "test_holder_identity_recorded",
+        "test_implicit_settings_share_configured_lock_path",
+        "test_lock_path_env_override_wins",
+        "test_lock_reentrant_for_same_thread",
+        "test_lock_released_after_exception",
+        "test_separate_process_blocks_until_release",
+        "test_session_routes_pass_injected_settings",
+        "test_two_processes_never_interleave_mutations"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_openai_adopt.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_api_plan_route_previews_openai_refusal",
+        "test_forced_openai_start_fails_cleanly",
+        "test_gateway_routes_to_openai_adopted_session"
+      ],
+      "retained_test_functions": [
+        "test_adopt_openai_endpoint_without_unit",
+        "test_openai_adopted_reconcile_probe_lifecycle",
+        "test_scheduler_records_openai_refusal_without_raising"
+      ]
+    },
+    {
+      "path": "tests/test_operations.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_api_idempotent_run_starts_one_switch",
+        "test_api_operation_survives_app_restart",
+        "test_browser_job_polling_survives_api_restart",
+        "test_busy_refusal_does_not_consume_key",
+        "test_cli_guard_adopts_parent_record",
+        "test_cli_guard_failed_exit_records_failed",
+        "test_cli_guard_keyboard_interrupt_is_interrupted",
+        "test_cli_guard_restore_failure_upgrades_to_needs_attention",
+        "test_recovered_browser_job_reports_interrupted_restoration",
+        "test_surviving_child_blocks_new_swap",
+        "test_swap_child_receives_effective_lock_path"
+      ],
+      "retained_test_functions": [
+        "test_begin_persists_intent_before_side_effects",
+        "test_idempotent_replay_returns_existing",
+        "test_idempotency_key_reuse_for_different_request_is_refused",
+        "test_phase_updates_and_terminal_finish",
+        "test_output_is_bounded_and_sanitized",
+        "test_sanitize_line_redacts_common_secret_shapes",
+        "test_sanitize_line_redacts_spaced_credentials",
+        "test_sanitize_line_keeps_ordinary_flags",
+        "test_reconcile_dead_owner_interrupted_with_guidance",
+        "test_reconcile_pid_reuse_is_detected",
+        "test_reconcile_keeps_a_live_owner_recorded_before_the_boot_id",
+        "test_reconcile_restoring_phase_becomes_needs_attention",
+        "test_operation_job_columns_migrate_without_rewriting_history",
+        "test_terminal_outcome_cannot_be_overwritten",
+        "test_unstarted_intent_releases_idempotency_key"
+      ]
+    },
+    {
+      "path": "tests/test_pid_identity.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_adapter_stop_does_not_signal_a_reused_pid",
+        "test_launch_records_the_process_start_time",
+        "test_service_stop_does_not_signal_a_reused_pid",
+        "test_terminate_does_not_escalate_to_a_reused_pid"
+      ],
+      "retained_test_functions": [
+        "test_identity_includes_the_boot_id",
+        "test_reconcile_treats_a_reused_pid_as_exited"
+      ]
+    },
+    {
+      "path": "tests/test_plugin_doctor_status.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_a_crashing_status_section_is_reported_not_fatal",
+        "test_plugin_status_sections_print_after_the_units_table",
+        "test_plugin_status_sections_stay_out_of_the_json"
+      ],
+      "retained_test_functions": [
+        "test_plugin_doctor_checks_join_the_report",
+        "test_a_crashing_plugin_check_is_a_failure_not_a_crash",
+        "test_a_plugin_check_returning_the_wrong_type_is_a_failure",
+        "test_a_plugin_check_with_an_unknown_verdict_fails_doctor"
+      ]
+    },
+    {
+      "path": "tests/test_plugins.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_orchestrator_defaults_to_the_registered_companions",
+        "test_plugin_verbs_are_added_after_every_core_verb",
+        "test_systemd_companion_stops_only_an_active_unit"
+      ],
+      "retained_test_functions": [
+        "test_plugins_register_into_every_extension_point",
+        "test_a_broken_plugin_is_skipped_and_reported_not_fatal",
+        "test_failed_registration_rolls_back_hooks_and_recursive_lookup",
+        "test_llmctl_plugins_none_disables_discovery"
+      ]
+    },
+    {
+      "path": "tests/test_preset_migrate.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_broken_canonical_symlink_is_move",
+        "test_canonical_symlink_to_legacy",
+        "test_collision_identical_exit_codes",
+        "test_dry_run_and_apply",
+        "test_rollback_bad_manifest"
+      ],
+      "retained_test_functions": [
+        "test_manifest_write_failure_restores_completed_moves"
+      ]
+    },
+    {
+      "path": "tests/test_preset_sources.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_clean_layout",
+        "test_legacy_beats_canonical_and_matches_loader",
+        "test_presets_bare_unchanged",
+        "test_problems",
+        "test_read_only",
+        "test_settings_json",
+        "test_settings_json_unknown",
+        "test_table_flags_collision"
+      ],
+      "retained_test_functions": [
+        "test_module_source_and_all"
+      ]
+    },
+    {
+      "path": "tests/test_process_supervisor.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_launch_and_terminate",
+        "test_launch_empty_command_raises",
+        "test_launch_missing_binary_raises",
+        "test_terminate_already_exited"
+      ],
+      "retained_test_functions": [
+        "test_is_pid_running_false_for_bogus_pid",
+        "test_process_snapshot_for_current_process"
+      ]
+    },
+    {
+      "path": "tests/test_readiness_and_health.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_python_script_start_is_not_readiness_gated",
+        "test_start_fails_when_process_dies_before_ready",
+        "test_start_returns_starting_when_endpoint_not_ready",
+        "test_start_running_only_after_endpoint_answers"
+      ],
+      "retained_test_functions": [
+        "test_startup_failure_message_includes_log_tail",
+        "test_reconcile_promotes_starting_to_running",
+        "test_reconcile_demotes_running_to_degraded",
+        "test_reconcile_recovers_degraded_to_running",
+        "test_reconcile_leaves_starting_alone_while_loading",
+        "test_reconcile_marks_starting_death_failed",
+        "test_adopted_empty_model_list_stays_running",
+        "test_file_backed_sqlite_uses_wal_and_busy_timeout"
+      ]
+    },
+    {
+      "path": "tests/test_research_swap_regressions.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_busy_tui_swap_does_not_create_an_unfinished_record",
+        "test_real_swap_callers_persist_failed_restoration",
+        "test_tui_exception_finalizes_operation",
+        "test_tui_failed_launch_names_what_its_rollback_left_down",
+        "test_tui_interruption_during_restoration_needs_attention",
+        "test_tui_keeps_exclusive_ownership_between_swap_steps",
+        "test_tui_launch_that_raises_restores_lanes_and_sessions"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_review_fixes.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_api_unit_warns_on_public_host_without_allow",
+        "test_failed_startup_clears_pid",
+        "test_interrupted_readiness_wait_leaves_pid_in_db",
+        "test_launch_modal_escape_returns_none",
+        "test_on_spawn_fires_before_readiness_wait",
+        "test_redaction_covers_auth_shapes",
+        "test_runtimes_group_json_flag_reaches_inspect"
+      ],
+      "retained_test_functions": [
+        "test_owned_probe_debounce_keeps_running_on_single_blip",
+        "test_runtime_config_partial_override_keeps_port_range",
+        "test_settings_file_path_fresh_install",
+        "test_doctor_isolates_crashing_check",
+        "test_systemctl_run_times_out_cleanly",
+        "test_api_unit_generation_refuses_the_retired_controller"
+      ]
+    },
+    {
+      "path": "tests/test_router_model_lanes.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_a_failed_lane_swap_loads_the_model_again",
+        "test_a_failed_router_load_leaves_the_rollback_to_the_agent",
+        "test_a_lane_swap_unloads_the_model_before_the_script",
+        "test_a_preset_run_unloads_the_model",
+        "test_a_session_swap_unloads_the_model",
+        "test_a_swap_onto_the_router_hands_the_lock_to_the_agent",
+        "test_a_vllm_swap_unloads_the_model_and_loads_it_again_on_failure",
+        "test_stop_unloads_the_model_once_with_the_lock_handed_to_the_agent",
+        "test_unit_lanes_still_stop_their_unit_under_the_lock"
+      ],
+      "retained_test_functions": [
+        "test_a_listed_model_that_is_not_loaded_is_not_served",
+        "test_an_idle_router_answers_with_nothing_served",
+        "test_other_engines_listings_are_unchanged",
+        "test_the_health_lane_probe_wants_the_model_loaded",
+        "test_known_router_only_counts_rows_confirmed_loaded",
+        "test_the_runtime_has_a_name",
+        "test_a_loaded_router_model_is_in_the_way",
+        "test_an_unloaded_router_model_is_not_in_the_way"
+      ]
+    },
+    {
+      "path": "tests/test_run_overrides.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_a_failed_run_saves_nothing",
+        "test_a_launch_that_raises_restores_lanes_and_names_the_rollback",
+        "test_dry_run_says_what_it_would_save",
+        "test_run_passes_the_flags_and_save_writes_after_success",
+        "test_run_refuses_flags_that_cannot_apply",
+        "test_settings_edit_opens_the_preset_in_the_editor",
+        "test_settings_for_a_lane_says_llmctl_does_not_own_them",
+        "test_settings_out_of_range_row_number",
+        "test_settings_shows_the_preset_and_where_it_lives",
+        "test_settings_takes_the_row_number_from_ls",
+        "test_settings_without_name_off_a_terminal_lists_and_says_how",
+        "test_settings_without_name_on_a_terminal_picks_a_row",
+        "test_vllm_spec_uses_the_overrides_for_this_run_only"
+      ],
+      "retained_test_functions": [
+        "test_overrides_list_only_the_flags_given",
+        "test_llama_cpp_calls_the_context_ctx_size",
+        "test_flags_an_engine_cannot_take_are_refused",
+        "test_sglang_takes_all_three",
+        "test_session_request_merges_parameters_but_cards_win",
+        "test_save_to_preset_edits_lines_and_keeps_comments",
+        "test_save_to_preset_with_the_same_values_changes_nothing",
+        "test_save_to_preset_refuses_an_invalid_result",
+        "test_a_model_without_a_profile_gets_its_own",
+        "test_saving_updates_the_models_profile_and_keeps_other_keys",
+        "test_a_shared_profile_is_not_changed"
+      ]
+    },
+    {
+      "path": "tests/test_run_row_numbers.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_literal_key_beats_row_number",
+        "test_row_number_matches_key",
+        "test_row_number_out_of_range",
+        "test_unknown_name_suggests"
+      ],
+      "retained_test_functions": [
+        "test_close_matches_limited_to_three"
+      ]
+    },
+    {
+      "path": "tests/test_runtimes_and_doctor.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_doctor_json_exit_code",
+        "test_models_and_sessions_json",
+        "test_runtimes_inspect_unknown_is_usage_error",
+        "test_runtimes_json_is_parseable"
+      ],
+      "retained_test_functions": [
+        "test_capability_honesty_per_adapter",
+        "test_capability_keys_are_stable",
+        "test_ollama_version_and_loaded",
+        "test_runtime_inventory_degrades_on_probe_errors",
+        "test_doctor_reports_sections",
+        "test_doctor_flags_port_collisions",
+        "test_doctor_flags_orphan_discoveries",
+        "test_doctor_skips_discoveries_a_preset_still_serves",
+        "test_orphan_threshold_env_override",
+        "test_doctor_gateway_check_passes_when_the_router_is_disabled"
+      ]
+    },
+    {
+      "path": "tests/test_rust_catalog_export.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_a_reversal_into_the_db_it_came_from_needs_update_models",
+        "test_export_reimports_to_the_same_rows"
+      ],
+      "retained_test_functions": [
+        "test_export_keeps_every_bundle_row_verbatim"
+      ]
+    },
+    {
+      "path": "tests/test_scheduler_lane_owned.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_start_request_falls_back_to_the_default_profile"
+      ],
+      "retained_test_functions": [
+        "test_model_served_by_lane_unit_file_is_refused",
+        "test_model_served_by_lane_name_is_refused",
+        "test_model_without_lane_is_not_refused",
+        "test_non_llama_cpp_runtime_is_not_checked",
+        "test_broken_lane_source_does_not_block_planning"
+      ]
+    },
+    {
+      "path": "tests/test_schema_export.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_logs_json_lists_events",
+        "test_schema_route_and_cli_serve_the_same_document"
+      ],
+      "retained_test_functions": [
+        "test_build_schema_lists_every_enum_member_and_the_tables"
+      ]
+    },
+    {
+      "path": "tests/test_serve_any_engine.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_cli_swap_llama_cpp_row_frees_the_gpus_for_it",
+        "test_cli_swap_ollama_model_says_it_loads_on_demand",
+        "test_cli_swap_unknown_name_still_lists_presets",
+        "test_cli_swap_vllm_checkpoint_without_preset_offers_one"
+      ],
+      "retained_test_functions": [
+        "test_starter_preset_reads_config_and_guesses_nothing_risky",
+        "test_starter_preset_drops_tp_when_heads_do_not_split",
+        "test_alias_for",
+        "test_ensure_writes_once_records_the_alias_and_reuses",
+        "test_ensure_never_overwrites_a_hand_written_preset",
+        "test_add_vllm_writes_the_preset_and_says_how_to_serve",
+        "test_purge_takes_the_starter_preset_but_a_hand_written_one_blocks",
+        "test_route_by_engine",
+        "test_route_vllm_to_its_preset_or_offers_one",
+        "test_route_refuses_rows_from_another_machine",
+        "test_find_model_prefers_this_machine_and_flags_real_ambiguity"
+      ]
+    },
+    {
+      "path": "tests/test_session_history.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_cli_history_prints_the_trail_and_json",
+        "test_history_route_returns_the_trail_oldest_first"
+      ],
+      "retained_test_functions": [
+        "test_rows_from_before_the_column_read_as_an_empty_trail"
+      ]
+    },
+    {
+      "path": "tests/test_session_start_failure.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_child_is_recorded_on_a_row_reconcile_already_promoted",
+        "test_child_that_can_be_neither_recorded_nor_stopped_is_named",
+        "test_child_that_cannot_be_recorded_is_stopped",
+        "test_failed_pid_commit_still_records_the_running_child",
+        "test_interrupt_before_spawn_marks_the_row_failed",
+        "test_interrupt_while_stopping_the_child_still_names_it",
+        "test_pid_cleared_by_reconcile_is_not_put_back",
+        "test_promoted_row_is_failed_once_its_unrecorded_child_is_stopped",
+        "test_start_that_raises_after_spawn_leaves_the_row_for_reconcile",
+        "test_start_that_raises_before_spawn_marks_the_row_failed"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_session_swap.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_a_model_that_cannot_fit_stops_nothing",
+        "test_cli_vllm_swap_pauses_llama_servers_and_restores_them",
+        "test_failed_start_puts_everything_back",
+        "test_scheduler_refusal_from_lagging_vram_is_retried",
+        "test_swap_stops_everything_on_the_gpus_then_starts",
+        "test_vllm_that_will_not_stop_aborts_before_starting"
+      ],
+      "retained_test_functions": [
+        "test_place_uses_one_card_when_it_fits",
+        "test_place_splits_across_cards_when_one_is_too_small",
+        "test_place_refuses_what_no_combination_holds",
+        "test_place_without_an_estimate_says_so",
+        "test_preview_of_a_session_swap_names_what_stops",
+        "test_preview_of_a_session_swap_shows_a_pinned_port",
+        "test_vllm_swap_preview_lists_llama_servers_in_the_way",
+        "test_swap_start_uses_the_models_default_profile",
+        "test_swap_start_card_count_overrides_the_profile"
+      ]
+    },
+    {
+      "path": "tests/test_sessions_cleanup_ux.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_cleanup_notification_says_nothing_was_removed",
+        "test_purge_binding_is_registered"
+      ],
+      "retained_test_functions": [
+        "test_health_reports_live_sessions_per_runtime",
+        "test_health_without_db_declares_session_state_unavailable"
+      ]
+    },
+    {
+      "path": "tests/test_sessions_kill_survivor.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_clean_stop_is_unchanged",
+        "test_restart_refuses_to_launch_a_second_copy",
+        "test_survivor_keeps_its_pid_and_is_marked_degraded",
+        "test_survivor_stays_visible_to_reconcile"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_sessions_real.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_dry_run_session_does_not_launch",
+        "test_real_python_session_start_and_stop"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_sessions_stopping.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_adopted_stop_restores_status_when_systemctl_raises",
+        "test_restart_passes_through_stopping_then_replans",
+        "test_stop_marks_the_row_stopping_while_the_adapter_works",
+        "test_stop_that_cannot_run_restores_the_previous_status",
+        "test_survivor_goes_from_stopping_to_degraded"
+      ],
+      "retained_test_functions": [
+        "test_reconcile_settles_a_stopping_row_whose_process_died",
+        "test_reconcile_returns_a_stopping_row_that_still_answers_to_running"
+      ]
+    },
+    {
+      "path": "tests/test_sessions_terminate_failed.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_a_clean_stop_records_nothing",
+        "test_a_failed_stop_is_recorded_out_of_band",
+        "test_a_fresh_launch_clears_the_marker",
+        "test_a_later_successful_stop_clears_the_marker",
+        "test_reconcile_does_not_erase_it_when_the_process_recovers",
+        "test_the_cli_surfaces_it_next_to_the_status"
+      ],
+      "retained_test_functions": [
+        "test_degraded_still_means_endpoint_down_for_an_ordinary_session",
+        "test_an_existing_database_gains_the_column"
+      ]
+    },
+    {
+      "path": "tests/test_setup_engines.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_a_binary_that_cannot_run_is_not_recorded",
+        "test_a_failed_build_records_nothing_and_keeps_the_install",
+        "test_a_failed_swap_puts_the_old_install_back",
+        "test_a_failing_step_is_a_setup_error_with_the_output",
+        "test_a_linker_from_another_toolchain_is_kept_out_of_the_build",
+        "test_a_new_build_that_does_not_run_leaves_the_installed_one",
+        "test_cli_setup_lists_engines_and_dry_runs",
+        "test_run_setup_builds_aside_and_moves_the_build_into_place",
+        "test_run_setup_records_the_engine_and_runtime_config_picks_it_up"
+      ],
+      "retained_test_functions": [
+        "test_engine_names_are_canonicalised",
+        "test_python_engines_get_their_own_venv",
+        "test_without_uv_the_stdlib_venv_is_used",
+        "test_llama_cpp_picks_the_newest_cuda_build_the_driver_supports",
+        "test_llama_cpp_falls_back_to_cpu_without_a_driver",
+        "test_llama_cpp_without_a_matching_build_is_a_problem_not_a_crash",
+        "test_strata_is_cloned_and_set_up_with_its_own_installer",
+        "test_ollama_uses_its_installer_and_needs_sudo",
+        "test_launcher_python_root_falls_back_to_the_vllm_env_setup_made",
+        "test_doctor_reports_engines",
+        "test_an_engine_a_lane_serves_is_present",
+        "test_a_missing_engine_nothing_uses_does_not_warn",
+        "test_doctor_names_the_models_from_the_registry",
+        "test_a_recorded_binary_that_cannot_execute_is_not_installed",
+        "test_a_recorded_venv_python_without_the_engine_is_not_installed",
+        "test_backends_skip_missing_engines_and_unused_runtimes",
+        "test_an_engine_on_path_gets_its_version",
+        "test_vllm_on_path_reads_its_version_from_metadata",
+        "test_a_version_probe_that_times_out_leaves_no_version",
+        "test_the_default_version_probe_has_a_timeout",
+        "test_an_old_glibc_builds_llama_cpp_from_source",
+        "test_from_source_is_a_choice_on_a_new_glibc_too",
+        "test_a_source_build_without_a_driver_is_a_cpu_build",
+        "test_a_source_build_says_what_is_missing",
+        "test_from_source_is_for_llama_cpp_only",
+        "test_the_system_linker_needs_no_path_change",
+        "test_both_paths_use_the_newest_published_release",
+        "test_a_release_without_builds_is_reported_not_skipped"
+      ]
+    },
+    {
+      "path": "tests/test_sglang_adapter.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_claims_process_control_and_discovery"
+      ],
+      "retained_test_functions": [
+        "test_discover_models_carries_served_context_window",
+        "test_health_ok_despite_empty_body",
+        "test_health_unavailable_when_refused_and_not_installed",
+        "test_version_from_server_info",
+        "test_version_none_when_unreachable",
+        "test_claims_discovery_without_process_control",
+        "test_malformed_payload_yields_no_models"
+      ]
+    },
+    {
+      "path": "tests/test_smoke.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_api_app_routes"
+      ],
+      "retained_test_functions": [
+        "test_config_examples_load",
+        "test_runtime_router_has_expected_adapters",
+        "test_db_schema_creation"
+      ]
+    },
+    {
+      "path": "tests/test_stop_serving.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_a_failed_stop_exits_1",
+        "test_a_live_session_id_keeps_the_old_path",
+        "test_a_real_stop_previews_before_confirming",
+        "test_an_ambiguous_session_prefix_is_refused_cleanly",
+        "test_an_unknown_name_is_refused",
+        "test_changed_target_is_not_stopped",
+        "test_dry_run_of_a_known_but_not_serving_session",
+        "test_dry_run_of_a_live_session",
+        "test_dry_run_previews_and_changes_nothing",
+        "test_dry_run_still_needs_a_choice_and_a_known_name",
+        "test_dry_run_with_nothing_serving",
+        "test_nothing_serving_says_so",
+        "test_preview_lines_are_never_hard_wrapped",
+        "test_several_serving_need_a_name_or_all",
+        "test_stop_items_reports_each_result_and_survives_an_exception",
+        "test_stop_with_no_id_stops_the_one_thing_serving"
+      ],
+      "retained_test_functions": [
+        "test_serving_now_lists_vllm_lanes_and_sessions",
+        "test_nothing_serving_is_an_empty_list",
+        "test_pick_by_any_name_ls_shows",
+        "test_an_ambiguous_id_prefix_picks_nothing",
+        "test_preview_line_names_the_cards_each_item_frees"
+      ]
+    },
+    {
+      "path": "tests/test_swap_docs.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_changelog_mentions_swap_routes",
+        "test_guide_swap_section"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_swap_jobs.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_a_stop_holds_off_new_swaps_and_refuses_while_one_runs",
+        "test_a_thread_that_will_not_start_does_not_block_later_swaps",
+        "test_build_run_argv",
+        "test_busy_then_free",
+        "test_failure",
+        "test_output_keeps_the_tail",
+        "test_raise",
+        "test_run_argv_collects_lines",
+        "test_run_argv_env",
+        "test_run_argv_exit_code",
+        "test_run_argv_survives_invalid_utf8",
+        "test_success",
+        "test_to_dict_shape"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_swap_list_sessions.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_cli_stops_before_swapping_to_a_running_model"
+      ],
+      "retained_test_functions": [
+        "test_lane_link_by_the_file_its_unit_loads",
+        "test_lane_link_by_name",
+        "test_session_rows_list_only_local_fitting_models_no_lane_serves",
+        "test_session_rows_skip_models_whose_weights_were_deleted",
+        "test_local_file_gone_judges_only_absolute_paths",
+        "test_local_file_gone_treats_an_unreadable_parent_as_present",
+        "test_cards_label_for_session_rows",
+        "test_a_running_session_row_reads_serving",
+        "test_session_rows_are_not_probed",
+        "test_swap_by_registry_name_uses_the_lane_that_serves_it",
+        "test_route_carries_the_port_the_default_profile_pins",
+        "test_unit_for_model_by_the_file_it_loads",
+        "test_llama_cpp_units_come_from_managed_units",
+        "test_a_model_its_unit_serves_reads_serving_and_swap_does_nothing"
+      ]
+    },
+    {
+      "path": "tests/test_swap_view.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_cli_swap_reexports"
+      ],
+      "retained_test_functions": [
+        "test_gateway_url",
+        "test_endpoint_for_matches_rows_json"
+      ]
+    },
+    {
+      "path": "tests/test_systemctl_runner.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_default_runner_uses_subprocess",
+        "test_extra_args_appended",
+        "test_missing_systemctl_is_a_failed_result_not_a_crash",
+        "test_result_ok_reflects_returncode",
+        "test_try_stop_issues_stop_when_active",
+        "test_try_stop_returns_false_when_inactive",
+        "test_try_stop_user_scope_threads_through",
+        "test_user_scope_keeps_unit_last_with_extra_args",
+        "test_user_scope_write_verbs_skip_sudo_and_pass_user_flag",
+        "test_write_verbs_prepend_sudo"
+      ],
+      "retained_test_functions": [
+        "test_read_only_verbs_skip_sudo",
+        "test_is_active_parses_stdout",
+        "test_cat_returns_empty_on_error",
+        "test_user_scope_read_only_verbs",
+        "test_is_user_unit_prefers_system_scope",
+        "test_is_user_unit_detects_user_only_unit",
+        "test_is_user_unit_false_when_neither_scope_knows_it",
+        "test_is_user_unit_file_less_system_unit_wins_over_user_namesake",
+        "test_is_user_unit_treats_masked_system_unit_as_known",
+        "test_load_state_reads_value_not_exit_status",
+        "test_load_state_skips_sudo",
+        "test_an_unrunnable_systemctl_is_126_not_a_crash"
+      ]
+    },
+    {
+      "path": "tests/test_tui.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_app_boots_and_navigates",
+        "test_backend_map_python_available",
+        "test_benchmarks_screen_rerun",
+        "test_benchmarks_set_and_clear_baseline",
+        "test_doctor_copy_install_to_clipboard",
+        "test_doctor_summary_keys",
+        "test_get_backends_agrees_with_doctor",
+        "test_get_gpus_and_events",
+        "test_get_models_empty",
+        "test_install_command_for_known_backends",
+        "test_launch_plan_modal_offers_launch_and_plan",
+        "test_models_enter_opens_launch_plan_modal",
+        "test_models_unavailable_backend_blocks_modal",
+        "test_overview_keys",
+        "test_overview_warnings_name_affected_models",
+        "test_start_and_stop_session"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_action_handler_guards.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_keypress_survives_a_failing_query"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_action_inflight_guard.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_actions_work_again_after_the_first_finishes",
+        "test_auto_refresh_is_not_blocked_by_an_in_flight_action",
+        "test_guard_clears_even_when_the_action_raises",
+        "test_launch_flow_chains_two_workers_without_self_blocking",
+        "test_second_action_is_refused_while_one_is_in_flight"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_benchmarks.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_delete_action_invokes_data_layer",
+        "test_delete_action_on_empty_table_warns",
+        "test_empty_baseline_press_warns_with_next_step",
+        "test_enter_inspects_without_rerunning",
+        "test_estimated_token_counts_are_labeled",
+        "test_incomparable_rows_render_nc_not_green",
+        "test_inspect_lines_show_provenance_samples_and_drift",
+        "test_launch_modal_dispatches_run_with_chosen_kind",
+        "test_launch_modal_dry_run_when_mode_mock",
+        "test_launch_modal_rejects_non_positive_max_tokens",
+        "test_pressing_n_opens_launch_modal",
+        "test_r_key_reruns_selected"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_chrome_and_cards.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_app_compose_yields_nothing",
+        "test_command_palette_rebound_off_ctrl_p",
+        "test_screen_yields_header_and_footer",
+        "test_statcard_renders_placeholder_value_before_set_value",
+        "test_statcard_renders_title_before_set_value",
+        "test_statcard_set_value_replaces_placeholder"
+      ],
+      "retained_test_functions": [
+        "test_vllm_reported_available_when_managed_unit_serves",
+        "test_vllm_reported_missing_when_no_managed_unit_serves",
+        "test_vllm_uses_binary_path_when_present",
+        "test_missing_backends_excludes_vllm_when_managed_unit_serves",
+        "test_vllm_empty_data_still_falls_back_to_binary_check"
+      ]
+    },
+    {
+      "path": "tests/test_tui_destructive_guards.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_cancelling_stop_leaves_the_session_alone",
+        "test_confirming_scan_runs_the_import",
+        "test_confirming_stop_actually_stops_the_right_session",
+        "test_prune_count_is_bound_at_keypress_not_rederived",
+        "test_restart_session_requires_confirmation",
+        "test_scan_requires_confirmation",
+        "test_stop_session_requires_confirmation"
+      ],
+      "retained_test_functions": [
+        "test_prune_service_honours_an_explicit_id_allowlist"
+      ]
+    },
+    {
+      "path": "tests/test_tui_destructive_honesty.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_confirm_action_modal_defaults_to_cancel",
+        "test_confirm_action_modal_returns_true_only_on_confirm",
+        "test_delete_modal_focuses_cancel_not_the_destructive_control",
+        "test_delete_modal_shows_the_path_it_would_remove",
+        "test_delete_modal_states_the_caller_supplied_consequence",
+        "test_delete_modal_without_checkbox_never_mentions_one"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_form_modals.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_clone_prefills_copy_name_and_returns_request",
+        "test_clone_requires_a_new_name",
+        "test_model_add_returns_create_and_couples_source_to_path",
+        "test_model_edit_returns_update_without_touching_source",
+        "test_model_form_cancel_returns_none",
+        "test_model_form_non_numeric_context_is_rejected_inline",
+        "test_model_form_requires_a_name",
+        "test_optional_float_rejects_garbage",
+        "test_optional_int_rejects_garbage",
+        "test_parse_tags_trims_and_drops_empties",
+        "test_profile_create_returns_create_with_parsed_numbers",
+        "test_profile_edit_returns_update",
+        "test_profile_form_rejects_out_of_range_gpu_fraction_inline",
+        "test_profile_form_requires_a_name",
+        "test_runtime_select_is_not_blank_by_default"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_help_text.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_everywhere_lists_r_refresh_on_a_screen_that_keeps_it",
+        "test_everywhere_omits_r_refresh_where_the_screen_rebinds_r"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_isolation_guard.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_isolate_tui_blocks_every_http_seam",
+        "test_isolate_tui_pins_the_network_probes",
+        "test_isolate_tui_redirects_the_database",
+        "test_isolate_tui_writes_nothing_to_the_live_database"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_landing.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_config_flags_demoted_from_primary_panels",
+        "test_empty_landing_states_are_explicit",
+        "test_experiments_label_estimates_and_failures",
+        "test_loading_state_signals_with_icon_and_text",
+        "test_needs_attention_operation_shows_guidance",
+        "test_running_operation_shows_phase_elapsed_interface",
+        "test_serving_shows_identity_endpoint_and_history_label",
+        "test_swap_screen_shows_operation_and_keeps_anchor"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_launch_disclosure.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_failed_launch_reports_what_was_left_stopped",
+        "test_launch_modal_defaults_to_cancel",
+        "test_launch_modal_discloses_the_full_blast_radius",
+        "test_launch_modal_names_the_model_being_replaced",
+        "test_launch_modal_says_so_when_nothing_is_served"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_markup_safety.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_hostile_model_name_does_not_kill_the_app",
+        "test_hostile_path_does_not_kill_the_app",
+        "test_log_tail_preserves_rank_prefix",
+        "test_log_tail_with_closing_tag_does_not_kill_the_app"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_models_reconcile.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_missing_count_reflects_inactive_inclusive_data",
+        "test_missing_row_is_dimmed_with_warn_status",
+        "test_prune_action_with_no_missing_notifies"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_models_select.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_anchor_survives_refresh_and_filter",
+        "test_detail_panel_labels_unknown_fit_honestly",
+        "test_detail_shows_latest_benchmark_evidence",
+        "test_engine_filter_narrows_the_list",
+        "test_enter_in_search_returns_to_table_without_serving",
+        "test_no_match_message_and_recovery",
+        "test_refresh_preserves_engine_filter_choice",
+        "test_search_narrows_the_list"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_plugin_screens.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_a_factory_that_returns_no_screen_is_skipped",
+        "test_a_plugin_screen_is_in_the_help_and_the_palette",
+        "test_a_plugin_screen_on_a_core_key_is_skipped_and_said",
+        "test_a_plugin_screen_on_any_core_screens_key_is_skipped",
+        "test_a_plugin_screen_opens_with_its_key",
+        "test_a_plugin_screen_whose_factory_fails_is_skipped_and_said",
+        "test_a_screen_that_cannot_be_installed_is_skipped_not_fatal",
+        "test_a_start_screen_is_what_the_tui_opens_on",
+        "test_plugin_titles_and_keys_cannot_break_the_help_markup",
+        "test_without_plugins_the_tui_is_unchanged"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_preset_launch_lock.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_failed_launch_is_recorded_as_failed",
+        "test_failed_launch_records_what_rollback_could_not_restore",
+        "test_launch_holds_the_gpu_lock_while_vllm_starts",
+        "test_launch_that_raises_records_the_lane_that_stayed_down",
+        "test_launch_that_raises_records_what_its_rollback_could_not_restore",
+        "test_launch_that_raises_restores_the_lanes_and_is_recorded_as_failed",
+        "test_notification_for_a_launch_that_raised_gives_the_error",
+        "test_phase_is_loading_while_vllm_starts",
+        "test_ready_launch_records_a_companion_that_was_not_started_again",
+        "test_ready_notification_names_the_companion_that_stayed_down",
+        "test_refused_lane_stop_is_a_plain_failure_when_lanes_came_back",
+        "test_refused_lane_stop_notification_says_vllm_was_not_started",
+        "test_refused_lane_stop_records_the_lane_that_stayed_down",
+        "test_successful_launch_is_recorded_as_completed"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_presets.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_enter_on_row_opens_launch_modal",
+        "test_picker_modal_escape_yields_none",
+        "test_picker_modal_returns_chosen_target",
+        "test_presets_install_in_app",
+        "test_presets_screen_a_opens_add_form",
+        "test_presets_screen_handles_empty_preset_dir",
+        "test_presets_screen_keybinding_present",
+        "test_presets_screen_renders_linkage_column",
+        "test_presets_screen_renders_rows",
+        "test_resolve_editor_prefers_visual_then_editor_then_vi",
+        "test_run_editor_on_preset_invokes_editor_and_revalidates",
+        "test_validate_preset_file_raises_on_schema_error",
+        "test_validate_preset_file_round_trips_yaml"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_quit_responsiveness.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_quit_when_idle_does_not_ask",
+        "test_quit_while_busy_asks_first",
+        "test_quitting_mid_action_returns_promptly",
+        "test_worker_finishing_after_quit_is_silent"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_refresh_robustness.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_failing_fetch_notifies_instead_of_killing_the_app",
+        "test_failing_render_notifies_instead_of_killing_the_app",
+        "test_first_activation_fetches_once",
+        "test_periodic_refresh_actually_refetches",
+        "test_periodic_refresh_callback_is_callable",
+        "test_switching_back_to_a_screen_refetches"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_registry.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_data_model_crud_round_trip",
+        "test_data_profile_crud_round_trip",
+        "test_profiles_screen_keybinding_mounts",
+        "test_tui_create_profile_rejects_validation_errors",
+        "test_tui_update_profile_rejects_validation_errors"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_session_freshness.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_get_sessions_leaves_a_live_session_alone",
+        "test_get_sessions_reconciles_a_dead_process",
+        "test_overview_counts_do_not_include_dead_sessions"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_swap.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_already_serving_lane_does_not_prompt",
+        "test_enter_previews_and_confirm_runs_the_swap",
+        "test_lists_presets_and_lanes_with_state"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_units.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_fetch_default_ports_match_config",
+        "test_fetch_handles_malformed_json_gracefully",
+        "test_fetch_handles_systemctl_oserror_gracefully",
+        "test_fetch_handles_unreachable_ports_gracefully",
+        "test_fetch_marks_active_units_correctly",
+        "test_fetch_marks_inactive_units_correctly",
+        "test_fetch_picks_up_served_names_via_probe",
+        "test_fetch_returns_one_row_per_unit",
+        "test_fetch_sees_a_running_user_scope_unit",
+        "test_fetch_still_reads_system_units_in_system_scope",
+        "test_units_bindings_do_not_shadow_app_navigation",
+        "test_units_screen_exposes_start_and_stop_bindings",
+        "test_units_screen_installed_in_app",
+        "test_units_screen_keybinding_present"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_units_actions.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_pressing_a_asks_first_when_start_confirmation_is_required",
+        "test_pressing_a_starts_at_once_when_start_confirmation_is_off",
+        "test_pressing_s_on_an_active_unit_refuses",
+        "test_pressing_s_starts_the_selected_unit",
+        "test_pressing_x_on_an_active_unit_asks_first",
+        "test_pressing_x_on_an_inactive_unit_refuses",
+        "test_stop_modal_says_stop_not_delete",
+        "test_the_action_follows_the_cursor_not_the_first_row"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_tui_ux_fixplan.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_d_goes_to_dashboard_from_every_crud_screen",
+        "test_dashboard_guides_a_first_run",
+        "test_doctor_summary_has_no_raw_booleans",
+        "test_doctor_unused_engine_is_not_flagged_missing",
+        "test_edit_asks_before_suspending_into_the_editor",
+        "test_enter_action_is_the_screens_not_the_tables",
+        "test_events_screen_renders_empty_state",
+        "test_garbage_optional_number_is_refused_not_dropped",
+        "test_gpu_cells_use_units_and_dash_for_unknowns",
+        "test_gpu_screen_renders_a_null_telemetry_row",
+        "test_help_modal_lists_global_and_screen_keys",
+        "test_install_commands_are_platform_aware",
+        "test_launch_effects_follow_settings_and_options",
+        "test_missing_link_names_the_dangling_model_ref",
+        "test_models_after_callback_toasts_success_and_not_found",
+        "test_out_of_range_tp_shows_readable_error_and_app_survives",
+        "test_palette_offers_go_to_dashboard",
+        "test_profiles_create_edit_delete_through_the_ui",
+        "test_sessions_announce_a_status_flip",
+        "test_sessions_screen_marks_an_adopted_row",
+        "test_stop_on_adopted_session_redirects_to_units",
+        "test_units_j_opens_the_unit_journal",
+        "test_units_render_unknown_when_systemd_unavailable",
+        "test_units_restart_is_confirmed_then_runs"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_two_engine_inventory.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_second_engine_unit_preview_preserves_user_scope",
+        "test_status_includes_second_engine_and_load_inventory_has_no_duplicates"
+      ],
+      "retained_test_functions": [
+        "test_second_engine_role_cannot_be_shadowed",
+        "test_second_engine_health_and_loaded_models_when_main_is_down",
+        "test_discovery_includes_both_vllm_engines",
+        "test_port_validation_uses_user_manager_for_second_engine"
+      ]
+    },
+    {
+      "path": "tests/test_vllm_orchestrator.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_a_companion_that_will_not_start_is_reported_not_fatal",
+        "test_a_delegated_engine_runs_the_preset_through_llmctl_next",
+        "test_a_delegated_refusal_fails_the_run_without_writing_the_env",
+        "test_adapter_exception_carries_the_rollback_report",
+        "test_adapter_exception_still_rolls_back",
+        "test_an_engine_the_agent_does_not_own_keeps_the_adapter_path",
+        "test_cutover_places_the_complete_preset_run_with_the_agent",
+        "test_cutover_refuses_direct_preset_before_preflight",
+        "test_disabling_integrations_skips_them",
+        "test_dry_run_skips_all_side_effects",
+        "test_exception_without_a_rollback_has_no_report",
+        "test_failed_fleet_preflight_aborts_before_adapter",
+        "test_failed_launch_restores_via_rollback_not_companions",
+        "test_failed_readiness_rolls_back_env_and_restarts_fleet",
+        "test_gpus_option_pins_the_card_for_this_start",
+        "test_happy_path_lifecycle_order",
+        "test_ok_is_false_when_probed_and_not_ready",
+        "test_ok_is_false_when_the_fleet_preflight_failed",
+        "test_ok_is_false_when_the_restart_itself_errored_unchecked",
+        "test_ok_is_true_when_probed_and_ready",
+        "test_ok_is_true_when_readiness_was_not_checked",
+        "test_one_off_overrides_are_refused_for_a_delegated_engine",
+        "test_partial_preflight_failure_restarts_what_it_stopped",
+        "test_post_start_checks_are_skipped_when_readiness_was_not_checked",
+        "test_ready_launch_starts_paused_services_again_but_not_the_tp_unit",
+        "test_rollback_reports_units_it_could_not_start",
+        "test_second_engine_preflight_keeps_the_main_engine",
+        "test_successful_launch_does_not_roll_back",
+        "test_tq_override_off_clears_kv_dtype",
+        "test_tq_override_on_sets_turboquant_kv_dtype",
+        "test_unknown_preset_raises",
+        "test_unverified_launch_leaves_them_paused_and_says_so",
+        "test_wait_for_ready_false_skips_post_restart_polling"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_vllm_orchestrator_model_path.py",
+      "action": "delete",
+      "removed_tests": [
+        "test_dry_run_still_refuses",
+        "test_force_bypasses_the_refusal",
+        "test_hf_repo_id_in_hub_cache_passes",
+        "test_hf_repo_id_missing_from_every_hub_cache_refuses",
+        "test_missing_local_path_refuses",
+        "test_present_local_path_passes",
+        "test_tilde_path_is_expanded",
+        "test_tilde_path_missing_refuses"
+      ],
+      "retained_test_functions": []
+    },
+    {
+      "path": "tests/test_vllm_slots.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_tui_run_swap_places_a_one_card_preset",
+        "test_user_runner_puts_every_call_in_user_scope"
+      ],
+      "retained_test_functions": [
+        "test_parse_cards",
+        "test_engine_cards_reads_env",
+        "test_two_card_preset_stays_unplaced",
+        "test_one_card_preset_takes_the_free_card_and_keeps_the_lane",
+        "test_main_engine_on_the_other_card_sends_it_to_engine2",
+        "test_without_engine2_the_main_engine_is_restarted",
+        "test_two_card_preset_stops_a_running_engine2",
+        "test_lane_swap_keeps_vllm_on_the_other_card",
+        "test_engine2_lane_restarts_its_unit",
+        "test_both_cards_held_prefers_engine2_over_restarting_the_main_engine",
+        "test_unreadable_conflicts_fail_closed",
+        "test_engine2_must_be_a_user_unit",
+        "test_engine2_must_not_reuse_the_main_unit_or_port"
+      ]
+    },
+    {
+      "path": "tests/test_vllm_systemd_adapter.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_legacy_unit_guard_raises",
+        "test_restart_failure_surfaces_error_with_stderr",
+        "test_restart_with_spec_happy_path",
+        "test_restart_with_spec_polls_until_ready",
+        "test_restart_with_spec_times_out_when_never_ready",
+        "test_stop_proxies_to_try_stop",
+        "test_wait_for_ready_false_skips_polling",
+        "test_wait_for_ready_true_still_reports_a_real_verdict",
+        "test_write_env_creates_parent_dir"
+      ],
+      "retained_test_functions": [
+        "test_legacy_unit_guard_passes_for_launcher_unit",
+        "test_legacy_unit_guard_skipped_when_systemctl_unavailable",
+        "test_legacy_unit_guard_skipped_when_unit_missing"
+      ]
+    },
+    {
+      "path": "tests/test_vllm_unit_crash.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_a_crashed_unit_ends_the_wait_with_the_reason",
+        "test_restarts_from_before_the_swap_are_not_a_crash"
+      ],
+      "retained_test_functions": [
+        "test_unit_crash_reads_systemd_states"
+      ]
+    },
+    {
+      "path": "tests/test_vllm_unit_install.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_cli_install_vllm_unit_defaults_to_a_dry_run",
+        "test_cli_install_vllm_unit_rejects_an_unknown_role",
+        "test_install_dry_run_for_a_system_unit_writes_nothing"
+      ],
+      "retained_test_functions": [
+        "test_the_shipped_launcher_exists_and_is_executable",
+        "test_render_vllm_unit_points_at_the_launcher_and_env_file",
+        "test_render_vllm_unit_warns_when_the_marker_would_refuse_it"
+      ]
+    },
+    {
+      "path": "tests/test_weights.py",
+      "action": "retire_tests",
+      "removed_tests": [
+        "test_cli_ls_marks_weights_gone",
+        "test_cli_run_dry_run_also_refuses",
+        "test_cli_run_refuses_a_gone_target_before_anything_stops"
+      ],
+      "retained_test_functions": [
+        "test_hub_cache_roots_order_and_dedupe",
+        "test_repo_in_hub_cache_needs_a_snapshot_with_config",
+        "test_vllm_local_path_verdicts",
+        "test_vllm_tilde_path_is_expanded",
+        "test_vllm_repo_id_checks_hub_caches",
+        "test_vllm_repo_id_prefers_the_presets_hf_home",
+        "test_vllm_unrecognised_shapes_are_unknown",
+        "test_ollama_installed_models_reads_tags_and_none_when_down",
+        "test_ollama_verdict_asks_the_first_server_that_answers",
+        "test_verdict_gone_only_when_false",
+        "test_gone_targets_judges_vllm_presets_and_ollama_lanes_only",
+        "test_gone_targets_without_any_ollama_answer_keeps_lanes_listed",
+        "test_state_of_and_preview_say_weights_gone",
+        "test_gather_state_uses_the_weights_seam_and_survives_its_crash",
+        "test_gather_state_default_check_consults_hub_cache_and_ollama"
+      ]
+    }
+  ],
+  "updated_capability_tests": [
+    "tests/test_backend_comprehensive.py::TestRuntimeAdapters::test_adapter_safety_constraints",
+    "tests/test_runtimes_and_doctor.py::test_capability_honesty_per_adapter",
+    "tests/test_launchable_engines.py::test_adapters_report_lifecycle_as_retired",
+    "tests/test_freetoken_adapter.py::test_claims_discovery_without_process_control",
+    "tests/test_sglang_adapter.py::test_claims_discovery_without_process_control"
+  ],
+  "runtime_retirements": [
+    {
+      "path": "llmctl/services/lane_swap.py",
+      "action": "delete",
+      "reason": "Standalone legacy lifecycle implementation; native Rust CLI is the forwarding boundary."
+    },
+    {
+      "path": "llmctl/services/lane_switcher.py",
+      "action": "delete",
+      "reason": "Standalone legacy lifecycle implementation; native Rust CLI is the forwarding boundary."
+    },
+    {
+      "path": "llmctl/integrations/llmctl_next.py",
+      "action": "delete",
+      "reason": "Standalone legacy lifecycle implementation; native Rust CLI is the forwarding boundary."
+    },
+    {
+      "path": "llmctl/services/session_swap.py",
+      "retired_effects": [
+        "SessionSwapResult",
+        "pause_gpu_sessions",
+        "resume_gpu_sessions",
+        "swap_to_session",
+        "run_session_swap",
+        "_server_name",
+        "pause_for_swap",
+        "resume_after_failed_swap",
+        "_service"
+      ],
+      "remaining_role": "Historical session and placement data helpers. Runtime swapping is owned by llmctl-next."
+    },
+    {
+      "path": "llmctl/services/stop_serving.py",
+      "retired_effects": [
+        "_run_stop_cmd",
+        "StopDeps",
+        "stop_items",
+        "real_deps"
+      ],
+      "remaining_role": "Read-only views of historical serving state. Python stop orchestration is retired."
+    },
+    {
+      "path": "llmctl/services/swap_jobs.py",
+      "retired_effects": [
+        "run_argv",
+        "build_run_argv",
+        "JobBusy",
+        "StopInProgress",
+        "OperationConflict",
+        "StartOutcome",
+        "SwapJobs"
+      ],
+      "remaining_role": "Historical job snapshots and state vocabulary. Python subprocess jobs are retired."
+    },
+    {
+      "path": "llmctl/services/sessions.py",
+      "retired_effects": [
+        "_process_survived",
+        "SessionService.start",
+        "SessionService._start_planned",
+        "SessionService.stop",
+        "SessionService.restart",
+        "SessionService._persist_unit_transition",
+        "SessionService._restart_adopted_unit",
+        "SessionService.start_unit",
+        "SessionService._launch_record",
+        "SessionService._terminate_record",
+        "SessionService._enter_stopping",
+        "SessionService._leave_stopping",
+        "SessionService._terminate_stopping",
+        "SessionService._mark_survivor"
+      ],
+      "remaining_role": "Historical session records, observations and logs.\n\nThe Rust daemon owns runtime lifecycle. The former start/stop/restart\nimplementations are removed; retained method names fail before any mutation."
+    },
+    {
+      "path": "llmctl/telemetry/process.py",
+      "retired_effects": [
+        "ProcessSupervisor._resolve_log_path",
+        "ProcessSupervisor.launch",
+        "ProcessSupervisor.terminate",
+        "ProcessSupervisor._live_children",
+        "ProcessSupervisor._reap_orphans",
+        "ProcessSupervisor._signal",
+        "ProcessSupervisor._wait_for_exit"
+      ],
+      "remaining_role": "Read-only process telemetry and historical process identity helpers.\n\nThe Python process supervisor is retired. Its old mutation methods fail\nclosed; existing imports can still observe process liveness."
+    },
+    {
+      "path": "llmctl/adapters/_common.py",
+      "retired_effects": [
+        "HttpRuntimeAdapter.start",
+        "HttpRuntimeAdapter.stop",
+        "ProcessControlMixin.start",
+        "ProcessControlMixin._await_readiness",
+        "ProcessControlMixin._startup_failure_message",
+        "ProcessControlMixin.stop",
+        "LaunchableHttpAdapter.stop"
+      ],
+      "remaining_role": "Runtime discovery and health adapters retained for data helpers.\n\nProcess launch and stop are owned by the Rust daemon. All Python adapter\nlifecycle methods refuse rather than controlling an engine."
+    },
+    {
+      "path": "llmctl/services/systemd.py",
+      "retired_effects": [
+        "_systemctl_prefix",
+        "install_unit"
+      ],
+      "remaining_role": "Pure historical systemd unit renderers.\n\nNo unit is installed or enabled by this module. API unit generation and\ninstallation are retired; enroll current workloads with llmctl-next."
+    },
+    {
+      "path": "llmctl/adapters/vllm_systemd.py",
+      "retired_effects": [
+        "VLLMSystemdAdapter.write_env",
+        "VLLMSystemdAdapter.stop",
+        "VLLMSystemdAdapter.restart_with_spec",
+        "VLLMSystemdAdapter._wait_for_ready"
+      ],
+      "remaining_role": "Historical vLLM unit inspection helpers. All runtime writes are retired."
+    },
+    {
+      "path": "llmctl/integrations/fleet.py",
+      "retired_effects": [
+        "preflight_stop"
+      ],
+      "remaining_role": "Pure historical fleet-role data and conflict ordering. Runtime preflight is Rust-owned."
+    },
+    {
+      "path": "llmctl/plugins.py",
+      "retired_effects": [
+        "SystemdCompanion.stop",
+        "SystemdCompanion.start"
+      ],
+      "remaining_role": "Historical plugin metadata for optional data helpers.\n\nThe canonical Rust CLI/TUI does not discover Python command, companion or\nTextual hooks. SystemdCompanion lifecycle methods are retired."
+    },
+    {
+      "path": "llmctl/services/engines.py",
+      "retired_effects": [
+        "run_setup",
+        "_install_python_engine",
+        "_install_llama_cpp",
+        "_build_llama_cpp",
+        "_install_strata",
+        "_install_ollama",
+        "_must",
+        "_must_stream"
+      ],
+      "remaining_role": "Engine inventory and installation-plan data helpers.\n\nPython installation execution is retired; current lifecycle belongs to llmctl-next."
+    },
+    {
+      "path": "llmctl/services/vllm_orchestrator.py",
+      "retired_effects": [
+        "start_vllm_tp",
+        "_run_lifecycle",
+        "_run_preset_via_next",
+        "_restart_with_adapter",
+        "_start_companion",
+        "_restore_companions",
+        "_rollback"
+      ],
+      "remaining_role": "Pure renderer, exercised by existing Rust parity fixtures."
+    },
+    {
+      "path": "llmctl/integrations/systemctl.py",
+      "retired_effects": [],
+      "remaining_role": "Read-only systemd observations for optional historical data helpers.\n\nAll lifecycle verbs fail closed. There is no delegation toggle, llm-unit\nfallback, sudo execution or write path in the Python package."
+    },
+    {
+      "path": "llmctl/services/op_lock.py",
+      "action": "delete",
+      "reason": "Host mutation locks are owned by the Rust daemon; all former Python runtime writers are retired."
+    },
+    {
+      "path": "llmctl/services/operations.py",
+      "retired_effects": [
+        "bind_current",
+        "clear_current",
+        "cli_operation_guard",
+        "current_operation_id",
+        "finish_current",
+        "interrupt_current",
+        "mark_phase",
+        "note_restore_failure",
+        "restore_failures"
+      ],
+      "remaining_role": "Historical operation state, records and non-executing reconciliation."
+    }
+  ],
+  "retired_support_scripts": [
+    "scripts/rehearsal_m5f.py",
+    "scripts/rehearsal_m6c.py",
+    "scripts/rehearsal_m6c.sh",
+    "rust/crates/llmctl-tui/bench/bench_py_tui.py"
+  ],
+  "additional_retired_checks": [
+    "tests/browser_confirmation.test.cjs"
+  ],
+  "new_coverage": [
+    "compat_tests/test_entrypoints.py",
+    "tests/test_retired_runtime.py",
+    "rust/crates/llmctl-core/tests/swap_tests.rs",
+    "rust/crates/llmctl-daemon/src/lanes.rs::tests::a_lane_load_refuses_native_policy_drift_before_admission"
+  ],
+  "adapted_data_test_fixtures": [
+    "tests/test_session_reconcile.py",
+    "tests/test_pid_identity.py::test_reconcile_treats_a_reused_pid_as_exited",
+    "tests/test_adopt_service.py::test_reconcile_leaves_a_starting_adopted_row_alone_while_loading",
+    "tests/test_adopt_service.py::test_reconcile_promotes_a_starting_adopted_row_once_it_answers"
+  ]
+}

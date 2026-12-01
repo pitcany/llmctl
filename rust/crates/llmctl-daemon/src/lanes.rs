@@ -401,6 +401,21 @@ struct Planned {
     resp: LanePlanResponse,
 }
 
+/// Read the native file only while it still represents the imported records.
+/// This is a preflight check, not a lock against an external config editor.
+async fn read_unchanged_config(store: &LaneStore) -> Result<Vec<u8>, LanesError> {
+    let bytes = tokio::fs::read(&store.config_path)
+        .await
+        .map_err(|e| LanesError::Io(format!("reading {}: {e}", store.config_path)))?;
+    if bytes_digest(&bytes) != store.file_digest {
+        return Err(refuse(format!(
+            "{} changed since the lane records were imported; review it, then `lanes import {}` again",
+            store.config_path, store.workload
+        )));
+    }
+    Ok(bytes)
+}
+
 async fn plan_inner(
     state: &AppState,
     workload: &str,
@@ -409,15 +424,7 @@ async fn plan_inner(
     let store = read_store(&store_path(state, workload))
         .await?
         .ok_or_else(|| refuse(format!("{workload} has no lane records; run `lanes import {workload}`")))?;
-    let current_bytes = tokio::fs::read(&store.config_path)
-        .await
-        .map_err(|e| LanesError::Io(format!("reading {}: {e}", store.config_path)))?;
-    if bytes_digest(&current_bytes) != store.file_digest {
-        return Err(refuse(format!(
-            "{} changed since the lane records were imported (edited by hand?); review it, then `lanes import {workload}` again",
-            store.config_path
-        )));
-    }
+    let current_bytes = read_unchanged_config(&store).await?;
     let mut next = store.records.clone();
     let summary = apply_edits(&mut next, edits)?;
     let mut validation = swap::validate(&next);
@@ -699,6 +706,12 @@ pub async fn swap(
             req.workload, req.workload
         )));
     };
+    if !req.unload {
+        // Stored v230 records cannot stand in for a native file that now
+        // selects newer routing/capacity policy. Check before prediction,
+        // request-drain waits or admission, even for dry-run/forced loads.
+        read_unchanged_config(&store).await?;
+    }
     let running = running_on(def.port).await;
     let mut resp = if req.unload {
         // A stop: the lane itself leaves, nothing else. No matrix to ask.
@@ -1334,6 +1347,53 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_lane_load_refuses_native_policy_drift_before_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::open(crate::app::DevPaths::new(dir.path(), None), None)
+            .await
+            .unwrap();
+        let config_path = dir.path().join("config.yaml");
+        let original = "models:\n  lane-a: {cmd: 'engine --port ${PORT}'}\n";
+        std::fs::write(&config_path, original).unwrap();
+        let store = LaneStore {
+            workload: "coder".into(),
+            config_path: config_path.to_string_lossy().into_owned(),
+            log_path: None,
+            records: swap::import(original).unwrap(),
+            file_digest: bytes_digest(original.as_bytes()),
+            revision: 1,
+            updated_at: Utc::now(),
+            versions: Default::default(),
+            budget_gib: None,
+            peaks_gib: Default::default(),
+            engine_recipes: Default::default(),
+        };
+        write_atomic(&store_path(&state, "coder"), &serde_json::to_vec(&store).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(read_unchanged_config(&store).await.unwrap(), original.as_bytes());
+        let changed = format!("routing:\n  router:\n    use: capacity\n{original}");
+        std::fs::write(&config_path, &changed).unwrap();
+        for (dry_run, force) in [(true, false), (false, false), (false, true)] {
+            let req = llmctl_client::wire::LaneSwapRequest {
+                protocol: llmctl_client::wire::PROTOCOL_VERSION,
+                workload: "coder".into(),
+                lane: "lane-a".into(),
+                dry_run,
+                force,
+                idempotency_key: None,
+                unload: false,
+            };
+            let Err(error) = swap(&state, &req).await else {
+                panic!("load accepted stale lane records");
+            };
+            assert!(error.to_string().contains("changed since the lane records"), "{error}");
+        }
+        assert!(state.ops.db().list_ops(10).await.unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(config_path).unwrap(), changed);
+    }
 
     #[tokio::test]
     async fn a_write_refuses_a_file_changed_since_the_plan() {

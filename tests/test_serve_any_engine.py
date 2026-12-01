@@ -15,7 +15,6 @@ from pathlib import Path
 import pytest
 import yaml
 from sqlmodel import Session
-from typer.testing import CliRunner
 
 from llmctl.config import VLLMDefaultsConfig
 from llmctl.db import RuntimeName, get_engine, init_db
@@ -228,72 +227,3 @@ def test_find_model_prefers_this_machine_and_flags_real_ambiguity(db) -> None:
 # --------------------------------------------------------------------------
 # CLI: llmctl run NAME
 # --------------------------------------------------------------------------
-
-
-@pytest.fixture
-def cli(tmp_path, monkeypatch):
-    import llmctl.cli as cli_mod
-    from llmctl.services.lanes import SwapState
-
-    monkeypatch.setenv("LLMCTL_DB_URL", f"sqlite:///{tmp_path / 'cli.sqlite3'}")
-    empty = SwapState(
-        catalog=[], serving=set(), active_units=set(), vllm_unit="vllm-tp.service",
-        vllm_active=False,
-    )
-    monkeypatch.setattr(cli_mod, "gather_state", lambda settings: empty)
-    return cli_mod
-
-
-def _add(runtime, name, path=None) -> Model:
-    from llmctl.cli_registry import _session
-
-    with _session() as db:
-        return RegistryService(db).add_model(
-            ModelCreate(name=name, runtime=runtime, source=path or name, path=path)
-        )
-
-
-def test_cli_swap_ollama_model_says_it_loads_on_demand(cli) -> None:
-    _add(RuntimeName.OLLAMA, "qwen3:8b")
-    result = CliRunner().invoke(cli.app, ["run", "qwen3:8b"])
-    assert result.exit_code == 0, result.output
-    assert "Nothing to start" in result.output
-    assert "ollama run qwen3:8b" in result.output
-
-
-def test_cli_swap_llama_cpp_row_frees_the_gpus_for_it(cli, monkeypatch, tmp_path) -> None:
-    import llmctl.cli_swap as cli_swap
-    from llmctl.services.session_swap import SessionSwapResult
-
-    gguf = tmp_path / "m.gguf"
-    gguf.write_bytes(b"x")
-    _add(RuntimeName.LLAMA_CPP, "tiny-gguf", str(gguf))
-    ran: list = []
-    monkeypatch.setattr(
-        cli_swap,
-        "run_session_swap_service",
-        lambda state, target, **kw: ran.append(target) or SessionSwapResult(ok=True),
-    )
-    result = CliRunner().invoke(cli.app, ["run", "tiny-gguf", "--dry-run"])
-    assert result.exit_code == 0, result.output
-    assert "llama-server for tiny-gguf on one GPU" in result.output
-    assert ran == []  # a dry run stops and starts nothing
-
-    result = CliRunner().invoke(cli.app, ["run", "tiny-gguf", "--yes"])
-    assert result.exit_code == 0, result.output
-    assert [t.kind for t in ran] == ["session"] and "Ready" in result.output
-
-
-def test_cli_swap_vllm_checkpoint_without_preset_offers_one(cli, tmp_path) -> None:
-    ckpt = _checkpoint(tmp_path / "ck", {"max_position_embeddings": 8192})
-    _add(RuntimeName.VLLM, "ck", str(ckpt))
-    result = CliRunner().invoke(cli.app, ["run", "ck", "--dry-run"])
-    assert result.exit_code == 0, result.output
-    assert "vLLM needs a preset" in result.output
-    assert "Would write a starter preset" in result.output
-    assert load_all_records() == {}  # dry run wrote nothing
-
-
-def test_cli_swap_unknown_name_still_lists_presets(cli) -> None:
-    result = CliRunner().invoke(cli.app, ["run", "no-such-thing", "--dry-run"])
-    assert result.exit_code == 2

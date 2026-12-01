@@ -741,7 +741,8 @@ def scenario(root: Path, stack: ExitStack) -> None:
         see("Even with Wait, those direct requests can be interrupted.")
         see("vendor-side · side-model")
         see("agent attempts rollback")
-        assert tm("display-message", "-p", "-t", "fleet", "#{pane_width}x#{pane_height}").strip() == "80x25"
+        dimensions = tm("display-message", "-p", "-t", "fleet", "#{pane_width}x#{pane_height}")
+        assert dimensions.strip() == "80x25"
         assert "record intent" not in screen() and "Enter preview" not in screen()
         keys("d")
         see("Execution details")
