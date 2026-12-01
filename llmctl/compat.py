@@ -62,7 +62,11 @@ def main(argv: Sequence[str] | None = None) -> NoReturn:
     except (OSError, ValueError):
         recursive = False
     if recursive:
-        _refuse(f"{setting} points back to this compatibility command; choose the native llmctl binary.", 6)
+        _refuse(
+            f"{setting} points back to this compatibility command; "
+            "choose the native llmctl binary.",
+            6,
+        )
 
     args = list(sys.argv[1:] if argv is None else argv)
     env = dict(os.environ)

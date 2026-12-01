@@ -155,7 +155,9 @@ class CompatibilityEntrypoints(unittest.TestCase):
         for _ in range(2):
             proc, out, err = self.child(["status"], env=env)
             self.assertEqual(proc.returncode, 0, err)
-            self.assertEqual(json.loads(out)["forward_depth"], "2", "siblings do not accumulate depth")
+            self.assertEqual(
+                json.loads(out)["forward_depth"], "2", "siblings do not accumulate depth"
+            )
 
     def test_non_exec_recursive_wrapper_refuses_with_an_independent_test_cap(self):
         counter = self.folder / "wrapper-invocations"
