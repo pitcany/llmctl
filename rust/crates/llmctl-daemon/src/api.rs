@@ -34,6 +34,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/audit/unexplained", get(audit_unexplained))
         .route("/v1/stores", get(stores))
         .route("/v1/models/acquire", post(models_acquire))
+        .route("/v1/models/gguf-listing", post(models_gguf_listing))
+        .route("/v1/models/acquire-selected", post(models_acquire_selected))
         .route("/v1/models/remove", post(models_remove))
         .route("/v1/stores/add", post(stores_add))
         .route("/v1/stores/remove", post(stores_remove))
@@ -182,6 +184,34 @@ async fn models_acquire(
 ) -> Result<Response, ApiError> {
     check_protocol(req.protocol)?;
     let (mut resp, outcome) = crate::acquire::acquire(&state, &req).await?;
+    let status = match &outcome {
+        Some(AdmitOutcome::Admitted(row)) => {
+            resp.operation = Some(operation_view(row));
+            StatusCode::ACCEPTED
+        }
+        Some(AdmitOutcome::Replayed(row)) => {
+            resp.operation = Some(operation_view(row));
+            StatusCode::OK
+        }
+        None => StatusCode::OK,
+    };
+    Ok((status, Json(resp)).into_response())
+}
+
+async fn models_gguf_listing(
+    Json(req): Json<llmctl_client::wire::HfGgufListRequest>,
+) -> Result<Json<llmctl_client::wire::HfGgufListResponse>, ApiError> {
+    check_protocol(req.protocol)?;
+    let resp = crate::acquire::hf_gguf_listing(&req).await?;
+    Ok(Json(resp))
+}
+
+async fn models_acquire_selected(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<llmctl_client::wire::AcquireSelectedRequest>,
+) -> Result<Response, ApiError> {
+    check_protocol(req.protocol)?;
+    let (mut resp, outcome) = crate::acquire::acquire_selected(&state, &req).await?;
     let status = match &outcome {
         Some(AdmitOutcome::Admitted(row)) => {
             resp.operation = Some(operation_view(row));

@@ -14,6 +14,7 @@
 pub mod api;
 pub mod app;
 pub mod fleet;
+pub mod gguf_picker;
 pub mod search;
 pub mod ui;
 pub mod worker;

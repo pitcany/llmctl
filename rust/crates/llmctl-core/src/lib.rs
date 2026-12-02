@@ -10,6 +10,7 @@ pub mod acquire;
 pub mod catalog;
 pub mod error;
 pub mod fit;
+pub mod gguf;
 pub mod identity;
 pub mod intent;
 pub mod inventory;

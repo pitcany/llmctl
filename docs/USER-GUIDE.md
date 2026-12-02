@@ -13,7 +13,7 @@ The native `llmctl-next` compatibility executable uses the same implementation.
 | Operator interface | `tui`, `logs`, `ops`, `op`, `audit` | Starts on **Engines** to browse models by engine across hosts; TUI mutations go through the same host-agent API as CLI mutations. |
 | Workload lifecycle | `run`, `stop`, `restart` | Agent admission, readiness, journal and recovery; no Python fallback. |
 | Vendor models | `load`, `unload` | Engine-specific API actions through the agent; unsupported operations refuse. |
-| Model records and weights | `model`, `catalog`, `stores` | Record deletion and weight removal are separate operations. |
+| Model records and weights | `model`, `catalog`, `stores` | Record deletion and weight removal are separate operations. `model get --pick-gguf` or `--gguf-file` selects exact pinned GGUF files. |
 | Launch definitions | `preset`, `adopt`, `enroll`, `authority`, `own`, `release` | Definitions have an owner; drift is a refusal rather than silent rewriting. |
 | Runtime versions | `recipe`, `version`, `install`, `upgrade` | Stage versions separately, then promote deliberately. |
 | Mac model lanes | `lanes`, `llamacpp` | Manage the existing llama-swap/llama.cpp integration. |
@@ -69,6 +69,15 @@ inspect the recorded failure and actual serving state before `ack ID`.
 
 `--force` bypasses in-flight protection. It does not mean “yes to a prompt,” and
 compatibility wrappers must not turn old `--yes` options into `--force`.
+
+To fetch a specific GGUF variant instead of a whole Hugging Face repository, use
+the interactive picker or pass exact file paths (complete split shard sets expand
+automatically):
+
+```sh
+llmctl model get hf:org/repo --store weights --pick-gguf
+llmctl model get hf:org/repo@COMMIT --store weights --gguf-file 'Q4/model-00001-of-00003.gguf' --dry-run
+```
 
 ## Configuration and historical data
 

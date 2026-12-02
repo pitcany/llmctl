@@ -11,8 +11,12 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use llmctl_client::wire::{AcquireRequest, AcquireResponse, StoreView, StoresResponse};
+use llmctl_client::wire::{
+    AcquireRequest, AcquireResponse, AcquireSelectedRequest, AcquireSelectedResponse,
+    HfGgufListRequest, HfGgufListResponse, StoreView, StoresResponse,
+};
 use llmctl_core::acquire::{check_space, hf_dry_run_bytes, GIB};
+use llmctl_core::gguf::{is_gguf_path, validate_pinned_revision, validate_repo_path, GgufFile};
 use llmctl_core::{ModelStore, OpKind, Plan, PlanStep, Source, StoreKind, WorkloadName};
 
 use crate::app::AppState;
@@ -152,7 +156,325 @@ async fn hf_size(argv: &[String]) -> Option<u64> {
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let out = tokio::time::timeout(Duration::from_secs(90), cmd.output()).await.ok()?.ok()?;
+    if !out.status.success() {
+        return None;
+    }
     hf_dry_run_bytes(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Build the `hf download` command once for a pinned revision and explicit
+/// repository-relative file manifest; returns `(argv, destination_path)`.
+pub fn selected_hf_command(
+    repo: &str,
+    revision: &str,
+    files: &[String],
+    store: &ModelStore,
+) -> (Vec<String>, String) {
+    let mut argv = vec![tool(HF_BIN_ENV, "hf"), "download".into(), repo.to_string()];
+    argv.extend(files.iter().cloned());
+    argv.extend(["--revision".into(), revision.to_string()]);
+    let destination = match store.kind {
+        StoreKind::Directory => {
+            let name = repo.rsplit('/').next().unwrap_or(repo);
+            let dest = format!("{}/{name}", store.path.trim_end_matches('/'));
+            argv.extend(["--local-dir".into(), dest.clone()]);
+            dest
+        }
+        _ => {
+            argv.extend(["--cache-dir".into(), store.path.clone()]);
+            store.path.clone()
+        }
+    };
+    (argv, destination)
+}
+
+/// Resolve `hf:org/repo[@ref]` to one pinned commit SHA on the host and
+/// enumerate all `.gguf` files at that commit (recursively across all pages).
+pub async fn hf_gguf_listing(req: &HfGgufListRequest) -> Result<HfGgufListResponse, OpsError> {
+    let source = Source::parse(&req.source).map_err(OpsError::Invalid)?;
+    let Source::Hf { repo, revision } = source else {
+        return Err(OpsError::Invalid(format!(
+            "GGUF file selection only supports hf:org/repo[@revision] sources (got {})",
+            req.source
+        )));
+    };
+    let hf = tool(HF_BIN_ENV, "hf");
+
+    // Step 1: resolve requested ref once to an exact commit SHA.
+    let mut info_cmd = tokio::process::Command::new(&hf);
+    info_cmd.args(["models", "info", &repo]);
+    if let Some(rev) = &revision {
+        info_cmd.args(["--revision", rev]);
+    }
+    info_cmd
+        .args(["--expand", "sha", "--format", "json"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let info_out = tokio::time::timeout(Duration::from_secs(90), info_cmd.output())
+        .await
+        .map_err(|_| OpsError::InvalidState(format!("hf models info timed out for {repo}")))?
+        .map_err(|e| OpsError::InvalidState(format!("could not run {hf}: {e}")))?;
+    if !info_out.status.success() {
+        let stderr = String::from_utf8_lossy(&info_out.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit status {}", info_out.status)
+        } else {
+            stderr
+        };
+        return Err(OpsError::InvalidState(format!(
+            "failed to resolve Hugging Face revision for {repo}: {detail}"
+        )));
+    }
+    let info_json: serde_json::Value = serde_json::from_slice(&info_out.stdout).map_err(|e| {
+        OpsError::InvalidState(format!(
+            "incomplete Hugging Face metadata for {repo}: {e}"
+        ))
+    })?;
+    let pinned_sha = info_json
+        .get("sha")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            OpsError::InvalidState(format!(
+                "incomplete Hugging Face metadata for {repo}: missing commit sha"
+            ))
+        })?
+        .to_string();
+    validate_pinned_revision(&pinned_sha).map_err(OpsError::InvalidState)?;
+
+    // Step 2: enumerate every file at that exact pinned commit recursively.
+    let mut ls_cmd = tokio::process::Command::new(&hf);
+    ls_cmd
+        .args(["models", "ls", &repo, "-R", "--revision", &pinned_sha, "--format", "json"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let ls_out = tokio::time::timeout(Duration::from_secs(90), ls_cmd.output())
+        .await
+        .map_err(|_| OpsError::InvalidState(format!("hf models ls timed out for {repo}@{pinned_sha}")))?
+        .map_err(|e| OpsError::InvalidState(format!("could not run {hf}: {e}")))?;
+    if !ls_out.status.success() {
+        let stderr = String::from_utf8_lossy(&ls_out.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit status {}", ls_out.status)
+        } else {
+            stderr
+        };
+        return Err(OpsError::InvalidState(format!(
+            "incomplete GGUF listing for {repo}@{pinned_sha}: {detail}"
+        )));
+    }
+    let raw = String::from_utf8_lossy(&ls_out.stdout);
+    let trimmed = raw.trim();
+    let mut files = Vec::new();
+    if trimmed != "(empty)" {
+        let items: Vec<serde_json::Value> = serde_json::from_str(trimmed).map_err(|e| {
+            OpsError::InvalidState(format!(
+                "incomplete GGUF listing for {repo}@{pinned_sha}: {e}"
+            ))
+        })?;
+        let mut seen = std::collections::BTreeSet::new();
+        for item in items {
+            // Folders carry tree_id and have no file size.
+            if item.get("tree_id").is_some() && item.get("size").is_none() && item.get("lfs").is_none() {
+                continue;
+            }
+            let Some(path) = item.get("path").and_then(|v| v.as_str()) else {
+                return Err(OpsError::InvalidState(format!(
+                    "incomplete GGUF listing for {repo}@{pinned_sha}: entry missing path"
+                )));
+            };
+            if !is_gguf_path(path) {
+                continue;
+            }
+            validate_repo_path(path).map_err(OpsError::InvalidState)?;
+            let size_bytes = item
+                .get("lfs")
+                .and_then(|l| l.get("size"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| item.get("size").and_then(|v| v.as_u64()))
+                .ok_or_else(|| {
+                    OpsError::InvalidState(format!(
+                        "incomplete GGUF listing for {repo}@{pinned_sha}: missing size for {path}"
+                    ))
+                })?;
+            if !seen.insert(path.to_string()) {
+                return Err(OpsError::InvalidState(format!(
+                    "incomplete GGUF listing for {repo}@{pinned_sha}: duplicate entry {path}"
+                )));
+            }
+            files.push(GgufFile {
+                path: path.to_string(),
+                size_bytes,
+            });
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(HfGgufListResponse {
+        repo,
+        revision: pinned_sha,
+        files,
+    })
+}
+
+/// Preview or admit a pinned, exact-file Hugging Face acquisition on the
+/// dedicated `/v1/models/acquire-selected` route.
+pub async fn acquire_selected(
+    state: &AppState,
+    req: &AcquireSelectedRequest,
+) -> Result<(AcquireSelectedResponse, Option<AdmitOutcome>), OpsError> {
+    let source = Source::parse(&req.source).map_err(OpsError::Invalid)?;
+    let Source::Hf { repo, revision: src_rev } = source else {
+        return Err(OpsError::Invalid(format!(
+            "selected acquisition only supports hf:org/repo sources (got {})",
+            req.source
+        )));
+    };
+    validate_pinned_revision(&req.revision).map_err(OpsError::Invalid)?;
+    if let Some(r) = &src_rev {
+        if r != &req.revision {
+            return Err(OpsError::Invalid(format!(
+                "source revision {r:?} does not match pinned revision {:?}",
+                req.revision
+            )));
+        }
+    }
+    if req.files.is_empty() {
+        return Err(OpsError::Invalid(
+            "selected acquisition requires a non-empty file manifest".into(),
+        ));
+    }
+    let mut canonical_set = std::collections::BTreeSet::new();
+    for path in &req.files {
+        validate_repo_path(path).map_err(OpsError::Invalid)?;
+        canonical_set.insert(path.clone());
+    }
+    let canonical_files: Vec<String> = canonical_set.into_iter().collect();
+
+    let inv = state.ops.inventory().await;
+    let store = inv
+        .stores
+        .iter()
+        .find(|s| s.name == req.store)
+        .ok_or_else(|| {
+            let known: Vec<&str> = inv.stores.iter().map(|s| s.name.as_str()).collect();
+            OpsError::Invalid(format!(
+                "no store {:?} in the inventory (declared: {})",
+                req.store,
+                if known.is_empty() { "none".to_string() } else { known.join(", ") }
+            ))
+        })?;
+    let pinned_source = Source::Hf {
+        repo: repo.clone(),
+        revision: Some(req.revision.clone()),
+    };
+    if !pinned_source.fits_store(store.kind) {
+        return Err(OpsError::Invalid(format!(
+            "{pinned_source} cannot go into store {} (kind {})",
+            store.name,
+            kind_name(store.kind)
+        )));
+    }
+    let workload: WorkloadName = match (&req.for_workload, &store.workload) {
+        (Some(w), _) => WorkloadName::new(w).map_err(|e| OpsError::Invalid(e.to_string()))?,
+        (None, Some(w)) => w.clone(),
+        (None, None) => {
+            return Err(OpsError::Invalid(format!(
+                "store {} names no workload; say which workload the download is for (--for)",
+                store.name
+            )))
+        }
+    };
+    let def = inv
+        .workload(&workload)
+        .ok_or_else(|| OpsError::UnknownWorkload(workload.to_string()))?;
+
+    // Build argv ONCE and use it for both size dry-run and execution.
+    let (argv, destination) = selected_hf_command(&repo, &req.revision, &canonical_files, store);
+    let need = match req.size_gib {
+        Some(g) => Some(g.saturating_mul(GIB)),
+        None => hf_size(&argv).await,
+    };
+    let free = free_bytes(Path::new(&store.path)).await.ok_or_else(|| {
+        OpsError::InvalidState(format!(
+            "free space of {} could not be read; unknown is never enough",
+            store.path
+        ))
+    })?;
+    check_space(need, free, store.reserve_gib)
+        .map_err(|e| OpsError::InvalidState(format!("{pinned_source} into {}: {e}", store.name)))?;
+
+    let mut resp = AcquireSelectedResponse {
+        repo: repo.clone(),
+        revision: req.revision.clone(),
+        files: canonical_files.clone(),
+        store: store.name.clone(),
+        path: store.path.clone(),
+        destination,
+        workload: workload.to_string(),
+        total_bytes: None,
+        need_bytes: need,
+        free_bytes: free,
+        reserve_gib: store.reserve_gib,
+        command: argv.clone(),
+        operation: None,
+        replayed: false,
+    };
+    if req.dry_run {
+        return Ok((resp, None));
+    }
+    let plan = Plan {
+        id: llmctl_core::OperationId::generate(),
+        kind: OpKind::Acquire,
+        target: workload.clone(),
+        revision: inv.revision,
+        expected_model: def.model.clone(),
+        affected_gpus: Vec::new(),
+        steps: vec![PlanStep::Acquire {
+            workload: workload.clone(),
+            store: store.name.clone(),
+            path: store.path.clone(),
+            source: pinned_source.to_string(),
+            argv,
+            env: Vec::new(),
+            need_bytes: need,
+            reserve_gib: store.reserve_gib,
+            timeout_secs: TIMEOUT_SECS,
+        }],
+        rollback: Vec::new(),
+    };
+    let key = req.idempotency_key.clone().unwrap_or_else(|| {
+        format!(
+            "acquire-selected-{}-{}",
+            store.name,
+            chrono::Utc::now().timestamp_millis()
+        )
+    });
+    let fingerprint_payload = serde_json::json!({
+        "route": "acquire_selected",
+        "repo": repo,
+        "revision": req.revision,
+        "files": canonical_files,
+        "store": store.name,
+        "workload": workload.to_string(),
+    });
+    let outcome = state
+        .ops
+        .admit(AdmitParams {
+            protocol: llmctl_client::wire::PROTOCOL_VERSION,
+            idempotency_key: key,
+            kind: OpKind::Acquire,
+            workload: workload.to_string(),
+            expected_revision: None,
+            expected_stop_targets: None,
+            force: false,
+            profile: None,
+            request_payload: Some(fingerprint_payload),
+            plan_override: Some(plan),
+        })
+        .await?;
+    resp.replayed = matches!(outcome, AdmitOutcome::Replayed(_));
+    Ok((resp, Some(outcome)))
 }
 
 /// Check and preview a download; unless `dry_run`, admit it.
@@ -431,6 +753,25 @@ mod tests {
         // A path is taken as given; a name found nowhere stays a name.
         assert_eq!(locate("/opt/x/bin/hf"), "/opt/x/bin/hf");
         assert_eq!(locate("no-such-tool-llmctl-next"), "no-such-tool-llmctl-next");
+    }
+
+    #[tokio::test]
+    async fn hf_size_rejects_nonzero_exit_even_with_plausible_json() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake_hf = dir.path().join("hf-fail");
+        std::fs::write(
+            &fake_hf,
+            "#!/bin/sh\necho '[{\"file\":\"model.gguf\",\"size\":\"2.0M\"}]'\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_hf, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let argv = vec![
+            fake_hf.display().to_string(),
+            "download".into(),
+            "org/repo".into(),
+        ];
+        assert_eq!(hf_size(&argv).await, None);
     }
 
 }

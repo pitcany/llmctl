@@ -495,6 +495,15 @@ enum ModelCmd {
         wait: bool,
         #[arg(long)]
         key: Option<String>,
+        /// Interactively pick one GGUF variant (and optional projector) from an
+        /// `hf:org/repo[@ref]` repository before downloading.
+        #[arg(long)]
+        pick_gguf: bool,
+        /// Select exact GGUF file path(s) in an `hf:org/repo[@ref]` repository
+        /// (complete split shard groups are expanded automatically). Repeatable;
+        /// usable in scripts without a terminal.
+        #[arg(long = "gguf-file", value_name = "PATH")]
+        gguf_files: Vec<String>,
     },
     /// Remove weights from a store: `hf:org/name`, `ollama:tag`, or
     /// `path:<relative path in the store>`. Without --confirm it shows
@@ -2068,7 +2077,7 @@ async fn cmd_model(cli: &Cli, cmd: ModelCmd) -> Result<u8, CliError> {
     }
     let client = connect(cli)?;
     ensure_protocol(&client).await?;
-    let (source, store, for_workload, size_gib, dry_run, wait, key) = match cmd {
+    let (source, store, for_workload, size_gib, dry_run, wait, key, pick_gguf, gguf_files) = match cmd {
         ModelCmd::Get {
             source,
             store,
@@ -2077,7 +2086,9 @@ async fn cmd_model(cli: &Cli, cmd: ModelCmd) -> Result<u8, CliError> {
             dry_run,
             wait,
             key,
-        } => (source, store, for_workload, size_gib, dry_run, wait, key),
+            pick_gguf,
+            gguf_files,
+        } => (source, store, for_workload, size_gib, dry_run, wait, key, pick_gguf, gguf_files),
         ModelCmd::Catalog(_) => unreachable!("handled above"),
         ModelCmd::Rm {
             target,
@@ -2124,6 +2135,27 @@ async fn cmd_model(cli: &Cli, cmd: ModelCmd) -> Result<u8, CliError> {
             return Ok(0);
         }
     };
+    if pick_gguf && !gguf_files.is_empty() {
+        return Err(CliError::Daemon(
+            "pass either --pick-gguf or --gguf-file, not both".into(),
+        ));
+    }
+    if pick_gguf || !gguf_files.is_empty() {
+        return cmd_model_get_gguf(
+            cli,
+            &client,
+            source,
+            store,
+            for_workload,
+            size_gib,
+            dry_run,
+            wait,
+            key,
+            pick_gguf,
+            gguf_files,
+        )
+        .await;
+    }
     let resp = client
         .acquire(&llmctl_client::wire::AcquireRequest {
             protocol: PROTOCOL_VERSION,
@@ -2150,6 +2182,173 @@ async fn cmd_model(cli: &Cli, cmd: ModelCmd) -> Result<u8, CliError> {
     println!("admitted operation {} ({}), filed under {}", op.id, op.idempotency_key, resp.workload);
     if !wait {
         println!("progress: llmctl op {} --watch   cancel: llmctl cancel {}", op.id, op.id);
+        return Ok(0);
+    }
+    watch_and_report(&client, &op.id, std::time::Duration::from_secs(12 * 3600 + 300)).await
+}
+
+fn map_selected_agent_err(e: ClientError) -> CliError {
+    match &e {
+        ClientError::Api { status: 404, .. } => CliError::Daemon(
+            "selected GGUF acquisition is not supported by this agent — upgrade the agent".into(),
+        ),
+        ClientError::BadResponse(msg) if msg.contains("404") => CliError::Daemon(
+            "selected GGUF acquisition is not supported by this agent — upgrade the agent".into(),
+        ),
+        _ => CliError::Client(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_model_get_gguf(
+    cli: &Cli,
+    client: &ControlClient,
+    source: String,
+    store: String,
+    for_workload: Option<String>,
+    size_gib: Option<u64>,
+    dry_run: bool,
+    wait: bool,
+    key: Option<String>,
+    pick_gguf: bool,
+    gguf_files: Vec<String>,
+) -> Result<u8, CliError> {
+    use std::io::IsTerminal;
+
+    let parsed = llmctl_core::Source::parse(&source).map_err(CliError::Daemon)?;
+    if !matches!(parsed, llmctl_core::Source::Hf { .. }) {
+        return Err(CliError::Daemon(
+            "--pick-gguf and --gguf-file only apply to hf:org/repo[@revision] sources".into(),
+        ));
+    }
+
+    let listing = client
+        .hf_gguf_list(&llmctl_client::wire::HfGgufListRequest {
+            protocol: PROTOCOL_VERSION,
+            source: source.clone(),
+        })
+        .await
+        .map_err(map_selected_agent_err)?;
+
+    let pinned_source = format!("hf:{}@{}", listing.repo, listing.revision);
+    let host_label = cli
+        .host
+        .clone()
+        .unwrap_or_else(|| "local".to_string());
+
+    let (selected_files, total_bytes) = if pick_gguf {
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            return Err(CliError::Daemon(
+                "--pick-gguf requires an interactive terminal; use --gguf-file <PATH> in scripts"
+                    .into(),
+            ));
+        }
+        let catalog = llmctl_core::gguf::catalog_from_listing(&listing.files)
+            .map_err(CliError::Daemon)?;
+        if catalog.variants.is_empty() {
+            return Err(CliError::Daemon(format!(
+                "no .gguf weight files found in {}@{}",
+                listing.repo, listing.revision
+            )));
+        }
+        let picker_state = llmctl_tui::gguf_picker::PickerState::new(
+            host_label,
+            listing.repo.clone(),
+            listing.revision.clone(),
+            store.clone(),
+            dry_run,
+            catalog,
+        );
+        let outcome = llmctl_tui::gguf_picker::run_picker(picker_state, |files| {
+            let req = llmctl_client::wire::AcquireSelectedRequest {
+                protocol: PROTOCOL_VERSION,
+                source: pinned_source.clone(),
+                revision: listing.revision.clone(),
+                files,
+                store: store.clone(),
+                for_workload: for_workload.clone(),
+                size_gib,
+                dry_run: true,
+                idempotency_key: None,
+            };
+            async move {
+                client
+                    .acquire_selected(&req)
+                    .await
+                    .map_err(|e| map_selected_agent_err(e).to_string())
+            }
+        })
+        .await
+        .map_err(|e| CliError::Daemon(format!("interactive picker failed: {e}")))?;
+
+        match outcome {
+            llmctl_tui::gguf_picker::PickOutcome::Cancelled => {
+                if !dry_run {
+                    println!("canceled; no download submitted");
+                }
+                return Ok(0);
+            }
+            llmctl_tui::gguf_picker::PickOutcome::Download { files, total_bytes } => {
+                (files, total_bytes)
+            }
+        }
+    } else {
+        let files = llmctl_core::gguf::resolve_selected_files(&listing.files, &gguf_files)
+            .map_err(CliError::Daemon)?;
+        let total: u64 = listing
+            .files
+            .iter()
+            .filter(|f| files.iter().any(|sel| sel == &f.path))
+            .map(|f| f.size_bytes)
+            .fold(0u64, u64::saturating_add);
+        (files, total)
+    };
+
+    let resp = client
+        .acquire_selected(&llmctl_client::wire::AcquireSelectedRequest {
+            protocol: PROTOCOL_VERSION,
+            source: pinned_source,
+            revision: listing.revision.clone(),
+            files: selected_files,
+            store,
+            for_workload,
+            size_gib,
+            dry_run,
+            idempotency_key: key,
+        })
+        .await
+        .map_err(map_selected_agent_err)?;
+
+    let fmt = llmctl_tui::gguf_picker::fmt_bytes;
+    println!(
+        "hf:{}@{} -> store {} ({})",
+        resp.repo, resp.revision, resp.store, resp.destination
+    );
+    println!("  pinned revision: {}", resp.revision);
+    println!("  files ({}):", resp.files.len());
+    for f in &resp.files {
+        println!("    {f}");
+    }
+    println!(
+        "  total {}, remaining {}, free {}, reserve {} GiB",
+        fmt(total_bytes),
+        resp.need_bytes.map(fmt).unwrap_or_else(|| "unknown".into()),
+        fmt(resp.free_bytes),
+        resp.reserve_gib
+    );
+    println!("  runs: {}", resp.command.join(" "));
+    let Some(op) = resp.operation else {
+        return Ok(0);
+    };
+    println!(
+        "admitted operation {} ({}), filed under {}",
+        op.id, op.idempotency_key, resp.workload
+    );
+    if !wait {
+        println!(
+            "progress: llmctl op {} --watch   cancel: llmctl cancel {}",
+            op.id, op.id
+        );
         return Ok(0);
     }
     watch_and_report(&client, &op.id, std::time::Duration::from_secs(12 * 3600 + 300)).await

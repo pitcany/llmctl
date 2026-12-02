@@ -248,6 +248,20 @@ impl ControlClient {
         self.post_json("/v1/models/acquire", req).await
     }
 
+    pub async fn hf_gguf_list(
+        &self,
+        req: &crate::wire::HfGgufListRequest,
+    ) -> Result<crate::wire::HfGgufListResponse, ClientError> {
+        self.post_json("/v1/models/gguf-listing", req).await
+    }
+
+    pub async fn acquire_selected(
+        &self,
+        req: &crate::wire::AcquireSelectedRequest,
+    ) -> Result<crate::wire::AcquireSelectedResponse, ClientError> {
+        self.post_json("/v1/models/acquire-selected", req).await
+    }
+
     /// Measured VRAM per workload and the cards' free memory.
     pub async fn vram(&self) -> Result<crate::wire::VramResponse, ClientError> {
         self.get_json("/v1/vram").await
