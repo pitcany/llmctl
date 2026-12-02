@@ -248,6 +248,20 @@ impl ControlClient {
         self.post_json("/v1/models/acquire", req).await
     }
 
+    pub async fn hf_gguf_list(
+        &self,
+        req: &crate::wire::HfGgufListRequest,
+    ) -> Result<crate::wire::HfGgufListResponse, ClientError> {
+        self.post_json("/v1/models/gguf-listing", req).await
+    }
+
+    pub async fn acquire_selected(
+        &self,
+        req: &crate::wire::AcquireSelectedRequest,
+    ) -> Result<crate::wire::AcquireSelectedResponse, ClientError> {
+        self.post_json("/v1/models/acquire-selected", req).await
+    }
+
     /// Measured VRAM per workload and the cards' free memory.
     pub async fn vram(&self) -> Result<crate::wire::VramResponse, ClientError> {
         self.get_json("/v1/vram").await
@@ -399,6 +413,23 @@ impl ControlClient {
         workload: &str,
     ) -> Result<crate::wire::EngineReport, ClientError> {
         self.get_json(&format!("/v1/workloads/{workload}/engine")).await
+    }
+
+    pub async fn workload_metrics(
+        &self,
+        workload: &str,
+        model: &str,
+    ) -> Result<crate::wire::WorkloadMetricsResponse, ClientError> {
+        let mut encoded = String::with_capacity(model.len());
+        for b in model.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                encoded.push(b as char);
+            } else {
+                encoded.push_str(&format!("%{b:02X}"));
+            }
+        }
+        self.get_json(&format!("/v1/workloads/{workload}/metrics?model={encoded}"))
+            .await
     }
 
     pub async fn adoption_preview(
@@ -614,23 +645,32 @@ impl ControlClient {
             .await
             .map_err(|e| ClientError::Disconnected(format!("body read failed: {e}")))?
             .to_bytes();
-        let value: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|e| ClientError::BadResponse(e.to_string()))?;
         if !status.is_success() {
-            let api: Option<ApiError> = serde_json::from_value(value.clone()).ok();
-            return Err(match api {
-                Some(ApiError { error }) => ClientError::Api {
+            if let Ok(ApiError { error }) = serde_json::from_slice::<ApiError>(&bytes) {
+                return Err(ClientError::Api {
                     status: status.as_u16(),
                     code: error.code,
                     message: error.message,
                     details: error.details,
-                },
-                None => ClientError::BadResponse(format!(
-                    "status {status} with non-error body: {value}"
-                )),
+                });
+            }
+            let body = String::from_utf8_lossy(&bytes).trim().to_string();
+            let message = if body.is_empty() {
+                status
+                    .canonical_reason()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("HTTP {}", status.as_u16()))
+            } else {
+                format!("status {status} with non-error body: {body}")
+            };
+            return Err(ClientError::Api {
+                status: status.as_u16(),
+                code: format!("http_{}", status.as_u16()),
+                message,
+                details: None,
             });
         }
-        Ok(value)
+        serde_json::from_slice(&bytes).map_err(|e| ClientError::BadResponse(e.to_string()))
     }
 
     pub(crate) async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {

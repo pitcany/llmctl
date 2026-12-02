@@ -4107,3 +4107,530 @@ fn health_passes_or_fails_and_the_python_config_files_are_read_in_place() {
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(text(&out).contains("broken: ") && text(&out).contains("dead"), "{}", text(&out));
 }
+
+#[tokio::test]
+async fn selected_gguf_download_pins_commit_expands_shards_preserves_stores_and_handles_replay_cancel() {
+    use llmctl_client::wire::{AcquireSelectedRequest, HfGgufListRequest};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().canonicalize().unwrap();
+    let socket = root.join("control.sock");
+    let ctl = root.join("fake-ctl");
+    std::fs::create_dir_all(&ctl).unwrap();
+    std::fs::write(ctl.join("head_sha"), "1111111111111111111111111111111111111111").unwrap();
+
+    // Fake `hf` supporting `models info`, `models ls`, and `download` (with --dry-run)
+    // while recording every invocation's argv to $FAKE_CTL/argv.log.
+    let bin = root.join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let hf = bin.join("hf");
+    std::fs::write(
+        &hf,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_CTL/argv.log"
+sub="$1"
+if [ "$sub" = "models" ]; then
+  action="$2"
+  if [ -f "$FAKE_CTL/gated_fail" ]; then
+    echo "401 Unauthorized: gated repo access required" >&2
+    exit 1
+  fi
+  if [ "$action" = "info" ]; then
+    sha=$(cat "$FAKE_CTL/head_sha")
+    # If caller pinned an explicit --revision that looks like a 40-char sha, echo it back.
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "--revision" ] && [ "${#a}" -eq 40 ]; then sha="$a"; fi
+      prev="$a"
+    done
+    echo "{\"id\":\"org/demo\",\"sha\":\"$sha\"}"
+    exit 0
+  fi
+  if [ "$action" = "ls" ]; then
+    cat <<'EOF'
+[
+  {"path": "Q4_A", "tree_id": "t1"},
+  {"path": "Q4_A/model-Q4_K_M-00001-of-00003.gguf", "size": 1000000, "blob_id": "b1", "lfs": {"size": 1000000}},
+  {"path": "Q4_A/model-Q4_K_M-00002-of-00003.gguf", "size": 2000000, "blob_id": "b2", "lfs": {"size": 2000000}},
+  {"path": "Q4_A/model-Q4_K_M-00003-of-00003.gguf", "size": 3000000, "blob_id": "b3", "lfs": {"size": 3000000}},
+  {"path": "Q4_B/model-Q4_K_M.gguf", "size": 5000000, "blob_id": "b4", "lfs": {"size": 5000000}},
+  {"path": "Broken/model-Q8_0-00001-of-00003.gguf", "size": 4000000, "blob_id": "b5", "lfs": {"size": 4000000}},
+  {"path": "Broken/model-Q8_0-00003-of-00003.gguf", "size": 4000000, "blob_id": "b6", "lfs": {"size": 4000000}},
+  {"path": "mmproj-BF16.gguf", "size": 500000, "blob_id": "b7", "lfs": {"size": 500000}},
+  {"path": "custom_weights.gguf", "size": 250000, "blob_id": "b8"},
+  {"path": "README.md", "size": 120, "blob_id": "b9"}
+]
+EOF
+    exit 0
+  fi
+fi
+if [ "$sub" = "download" ]; then
+  shift # download
+  repo="$1"; shift
+  dry=0; dest=""; rev=""; files=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dry-run) dry=1; shift ;;
+      --format) shift 2 ;;
+      --revision) rev="$2"; shift 2 ;;
+      --cache-dir|--local-dir) dest="$2"; shift 2 ;;
+      *) files="$files $1"; shift ;;
+    esac
+  done
+  if [ "$dry" = 1 ]; then
+    if [ -f "$FAKE_CTL/size_fail" ]; then
+      echo '[{"file":"Q4_A/model-Q4_K_M-00001-of-00003.gguf","size":"1.0M"}]'
+      exit 1
+    fi
+    if [ -f "$FAKE_CTL/huge" ]; then
+      echo '[{"file":"Q4_A/model-Q4_K_M-00001-of-00003.gguf","size":"999999.0G"}]'
+      exit 0
+    fi
+    printf '['
+    first=1
+    for f in $files; do
+      [ "$first" = 0 ] && printf ','
+      first=0
+      if [ -f "$dest/$f" ]; then
+        sz="-"
+      else
+        sz="1.0M"
+      fi
+      printf '{"file":"%s","size":"%s"}' "$f" "$sz"
+    done
+    printf ']\n'
+    exit 0
+  fi
+  [ -f "$FAKE_CTL/sleep" ] && sleep "$(cat "$FAKE_CTL/sleep")"
+  for f in $files; do
+    mkdir -p "$(dirname "$dest/$f")"
+    printf 'rev=%s file=%s\n' "$rev" "$f" > "$dest/$f"
+  done
+  echo "Downloaded selected files at $rev to $dest"
+  exit 0
+fi
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&hf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let host = "workstation";
+    let inv = serde_json::json!({"inventory": {
+        "host": host, "platform": "linux",
+        "gpus": [{"host": host, "index": 0}],
+        "workloads": [{
+            "name": "coder", "engine": "fake", "model": "fake/coder",
+            "gpus": [{"host": host, "index": 0}], "port": 8100,
+            "unit": {"scope": "user", "name": "llmctl-next-fake-coder.service"},
+            "authority": {"kind": "systemd_unit", "scope": "user", "unit": "llmctl-next-fake-coder.service"},
+            "ownership": {"kind": "external"}
+        }],
+        "stores": [
+            {"name": "hub", "kind": "hf_cache", "path": root.join("hub"), "reserve_gib": 1, "workload": "coder"},
+            {"name": "weights", "kind": "directory", "path": root.join("weights"), "reserve_gib": 1, "workload": "coder"}
+        ],
+        "revision": 1
+    }});
+    std::fs::write(root.join("inventory.json"), inv.to_string()).unwrap();
+
+    // Prepopulate both stores with unrelated files AND one cached shard in directory store.
+    std::fs::create_dir_all(root.join("hub")).unwrap();
+    std::fs::write(root.join("hub/unrelated-hub.txt"), "keep-hub").unwrap();
+    std::fs::create_dir_all(root.join("weights/demo/Q4_A")).unwrap();
+    std::fs::write(root.join("weights/demo/unrelated-dir.txt"), "keep-dir").unwrap();
+    std::fs::write(
+        root.join("weights/demo/Q4_A/model-Q4_K_M-00001-of-00003.gguf"),
+        "already-cached",
+    )
+    .unwrap();
+
+    let child = Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
+        .arg("--socket").arg(&socket).arg("--data-dir").arg(&root).arg("daemon")
+        .env("LLMCTL_NEXT_HF_BIN", &hf)
+        .env("FAKE_CTL", &ctl)
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn daemon");
+    let d = DaemonGuard { child, dir, socket };
+    wait_socket(&d.socket).await;
+    let client = d.client();
+
+    let cli_run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_llmctl"))
+            .arg("--socket").arg(&d.socket)
+            .args(args)
+            .output()
+            .expect("run llmctl")
+    };
+
+    // 1. Gated repo failure during discovery fails closed.
+    std::fs::write(ctl.join("gated_fail"), "1").unwrap();
+    let gated = cli_run(&[
+        "model", "get", "hf:org/demo", "--store", "weights",
+        "--gguf-file", "Q4_B/model-Q4_K_M.gguf", "--dry-run",
+    ]);
+    assert!(!gated.status.success());
+    assert!(String::from_utf8_lossy(&gated.stderr).contains("401 Unauthorized"));
+    std::fs::remove_file(ctl.join("gated_fail")).unwrap();
+
+    // 2. Incomplete shard set is refused naming missing shard 2 of 3.
+    let broken = cli_run(&[
+        "model", "get", "hf:org/demo", "--store", "weights",
+        "--gguf-file", "Broken/model-Q8_0-00001-of-00003.gguf", "--dry-run",
+    ]);
+    assert!(!broken.status.success());
+    assert!(
+        String::from_utf8_lossy(&broken.stderr).contains("missing shard 2 of 3"),
+        "{}",
+        String::from_utf8_lossy(&broken.stderr)
+    );
+
+    // 3. Dry-run of 3-shard Q4_A variant + projector into directory store with shard 1 cached.
+    let dry = cli_run(&[
+        "model", "get", "hf:org/demo", "--store", "weights",
+        "--gguf-file", "Q4_A/model-Q4_K_M-00001-of-00003.gguf",
+        "--gguf-file", "mmproj-BF16.gguf",
+        "--dry-run",
+    ]);
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    assert!(dry_out.contains("pinned revision: 1111111111111111111111111111111111111111"), "{dry_out}");
+    assert!(dry_out.contains("Q4_A/model-Q4_K_M-00002-of-00003.gguf"), "{dry_out}");
+    assert!(dry_out.contains("Q4_A/model-Q4_K_M-00003-of-00003.gguf"), "{dry_out}");
+    assert!(dry_out.contains("mmproj-BF16.gguf"), "{dry_out}");
+    // Shard 1 was cached ("-"), so only 3 uncached files (3.0M ~ 2.9 MiB) remain!
+    assert!(dry_out.contains("remaining 2.9 MiB"), "{dry_out}");
+
+    // 4. Move the branch head SHA; pinned acquisition at commit 1111... still fetches commit 1111...!
+    std::fs::write(ctl.join("head_sha"), "2222222222222222222222222222222222222222").unwrap();
+    let exec_dir = cli_run(&[
+        "model", "get", "hf:org/demo@1111111111111111111111111111111111111111",
+        "--store", "weights",
+        "--gguf-file", "Q4_A/model-Q4_K_M-00001-of-00003.gguf",
+        "--gguf-file", "mmproj-BF16.gguf",
+        "--key", "sel-dir-1",
+        "--wait",
+    ]);
+    assert!(exec_dir.status.success(), "{}", String::from_utf8_lossy(&exec_dir.stderr));
+    // Selected files fetched at pinned commit 1111..., unrelated files untouched, Q4_B NOT fetched!
+    assert_eq!(std::fs::read_to_string(root.join("weights/demo/unrelated-dir.txt")).unwrap(), "keep-dir");
+    assert!(
+        std::fs::read_to_string(root.join("weights/demo/Q4_A/model-Q4_K_M-00002-of-00003.gguf"))
+            .unwrap()
+            .contains("rev=1111111111111111111111111111111111111111")
+    );
+    assert!(root.join("weights/demo/mmproj-BF16.gguf").exists());
+    assert!(!root.join("weights/demo/Q4_B/model-Q4_K_M.gguf").exists());
+
+    // 5. Direct-API guardrails + idempotency replay/conflict behavior:
+    //    - Mutable branch name ("main") is rejected on /v1/models/acquire-selected.
+    let bad_rev = client
+        .acquire_selected(&AcquireSelectedRequest {
+            protocol: PROTOCOL_VERSION,
+            source: "hf:org/demo@main".into(),
+            revision: "main".into(),
+            files: vec!["Q4_B/model-Q4_K_M.gguf".into()],
+            store: "weights".into(),
+            for_workload: None,
+            size_gib: Some(1),
+            dry_run: true,
+            idempotency_key: None,
+        })
+        .await;
+    assert!(
+        matches!(bad_rev, Err(ClientError::Api { ref code, .. }) if code == "invalid_request"),
+        "expected invalid_request for mutable revision, got {bad_rev:?}"
+    );
+
+    //    - Partial split shard or nonexistent file is rejected on the agent even with size_gib.
+    let partial_shard = client
+        .acquire_selected(&AcquireSelectedRequest {
+            protocol: PROTOCOL_VERSION,
+            source: "hf:org/demo".into(),
+            revision: "1111111111111111111111111111111111111111".into(),
+            files: vec!["Q4_A/model-Q4_K_M-00001-of-00003.gguf".into()],
+            store: "weights".into(),
+            for_workload: None,
+            size_gib: Some(1),
+            dry_run: true,
+            idempotency_key: None,
+        })
+        .await;
+    assert!(
+        matches!(partial_shard, Err(ClientError::Api { ref code, .. }) if code == "invalid_request"),
+        "expected invalid_request for partial shard, got {partial_shard:?}"
+    );
+    let missing_file = client
+        .acquire_selected(&AcquireSelectedRequest {
+            protocol: PROTOCOL_VERSION,
+            source: "hf:org/demo".into(),
+            revision: "1111111111111111111111111111111111111111".into(),
+            files: vec!["does-not-exist.gguf".into()],
+            store: "weights".into(),
+            for_workload: None,
+            size_gib: Some(1),
+            dry_run: true,
+            idempotency_key: None,
+        })
+        .await;
+    assert!(
+        matches!(missing_file, Err(ClientError::Api { ref code, .. }) if code == "invalid_request"),
+        "expected invalid_request for nonexistent file, got {missing_file:?}"
+    );
+
+    //    - Unknown --for workload preserves unknown_workload (exit 5), NOT "upgrade the agent".
+    let bad_wl = cli_run(&[
+        "model", "get", "hf:org/demo", "--store", "weights",
+        "--for", "no-such-workload",
+        "--gguf-file", "Q4_B/model-Q4_K_M.gguf", "--dry-run",
+    ]);
+    assert_eq!(bad_wl.status.code(), Some(5), "{}", String::from_utf8_lossy(&bad_wl.stderr));
+    let bad_wl_err = String::from_utf8_lossy(&bad_wl.stderr);
+    assert!(!bad_wl_err.contains("upgrade the agent"), "{bad_wl_err}");
+
+    //    - Same key + same canonical selection replays EVEN IF disk space would now fail;
+    //      same key + different selection OR different size_gib conflicts!
+    let listing = client
+        .hf_gguf_list(&HfGgufListRequest {
+            protocol: PROTOCOL_VERSION,
+            source: "hf:org/demo@1111111111111111111111111111111111111111".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(listing.revision, "1111111111111111111111111111111111111111");
+    std::fs::write(ctl.join("huge"), "1").unwrap();
+    let replay = client
+        .acquire_selected(&AcquireSelectedRequest {
+            protocol: PROTOCOL_VERSION,
+            source: "hf:org/demo".into(),
+            revision: "1111111111111111111111111111111111111111".into(),
+            // Deliberately reversed order: canonical fingerprint must still match & replay!
+            files: vec![
+                "mmproj-BF16.gguf".into(),
+                "Q4_A/model-Q4_K_M-00003-of-00003.gguf".into(),
+                "Q4_A/model-Q4_K_M-00002-of-00003.gguf".into(),
+                "Q4_A/model-Q4_K_M-00001-of-00003.gguf".into(),
+            ],
+            store: "weights".into(),
+            for_workload: None,
+            size_gib: None,
+            dry_run: false,
+            idempotency_key: Some("sel-dir-1".into()),
+        })
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+    std::fs::remove_file(ctl.join("huge")).unwrap();
+
+    let conflict_size = client
+        .acquire_selected(&AcquireSelectedRequest {
+            protocol: PROTOCOL_VERSION,
+            source: "hf:org/demo".into(),
+            revision: "1111111111111111111111111111111111111111".into(),
+            files: vec![
+                "Q4_A/model-Q4_K_M-00001-of-00003.gguf".into(),
+                "Q4_A/model-Q4_K_M-00002-of-00003.gguf".into(),
+                "Q4_A/model-Q4_K_M-00003-of-00003.gguf".into(),
+                "mmproj-BF16.gguf".into(),
+            ],
+            store: "weights".into(),
+            for_workload: None,
+            size_gib: Some(5),
+            dry_run: false,
+            idempotency_key: Some("sel-dir-1".into()),
+        })
+        .await;
+    assert!(
+        matches!(conflict_size, Err(ClientError::Api { ref code, .. }) if code == "idempotency_conflict"),
+        "{conflict_size:?}"
+    );
+
+    let conflict = client
+        .acquire_selected(&AcquireSelectedRequest {
+            protocol: PROTOCOL_VERSION,
+            source: "hf:org/demo".into(),
+            revision: "1111111111111111111111111111111111111111".into(),
+            files: vec!["Q4_B/model-Q4_K_M.gguf".into()],
+            store: "weights".into(),
+            for_workload: None,
+            size_gib: None,
+            dry_run: false,
+            idempotency_key: Some("sel-dir-1".into()),
+        })
+        .await;
+    assert!(
+        matches!(conflict, Err(ClientError::Api { ref code, .. }) if code == "idempotency_conflict"),
+        "{conflict:?}"
+    );
+
+    // 6. Exercise hf_cache store too: only Q4_B fetched, unrelated hub file survives!
+    let exec_hub = cli_run(&[
+        "model", "get", "hf:org/demo", "--store", "hub",
+        "--gguf-file", "Q4_B/model-Q4_K_M.gguf",
+        "--key", "sel-hub-1",
+        "--wait",
+    ]);
+    assert!(exec_hub.status.success(), "{}", String::from_utf8_lossy(&exec_hub.stderr));
+    assert_eq!(std::fs::read_to_string(root.join("hub/unrelated-hub.txt")).unwrap(), "keep-hub");
+    assert!(root.join("hub/Q4_B/model-Q4_K_M.gguf").exists());
+    assert!(!root.join("hub/Q4_A/model-Q4_K_M-00001-of-00003.gguf").exists());
+
+    // 7. Failed size probe (non-zero exit with plausible JSON) is refused.
+    std::fs::write(ctl.join("size_fail"), "1").unwrap();
+    let fail_sz = cli_run(&[
+        "model", "get", "hf:org/demo", "--store", "hub",
+        "--gguf-file", "custom_weights.gguf", "--dry-run",
+    ]);
+    assert!(!fail_sz.status.success());
+    assert!(String::from_utf8_lossy(&fail_sz.stderr).contains("size is unknown"));
+    std::fs::remove_file(ctl.join("size_fail")).unwrap();
+
+    // 8. Insufficient disk space is refused.
+    std::fs::write(ctl.join("huge"), "1").unwrap();
+    let oos = cli_run(&[
+        "model", "get", "hf:org/demo", "--store", "hub",
+        "--gguf-file", "custom_weights.gguf", "--dry-run",
+    ]);
+    assert!(!oos.status.success());
+    assert!(String::from_utf8_lossy(&oos.stderr).contains("not enough disk"));
+    std::fs::remove_file(ctl.join("huge")).unwrap();
+
+    // 9. Cancellation + resume with a new key and the same manifest.
+    std::fs::write(ctl.join("sleep"), "30").unwrap();
+    let slow = client
+        .acquire_selected(&AcquireSelectedRequest {
+            protocol: PROTOCOL_VERSION,
+            source: "hf:org/demo".into(),
+            revision: "2222222222222222222222222222222222222222".into(),
+            files: vec!["custom_weights.gguf".into()],
+            store: "hub".into(),
+            for_workload: None,
+            size_gib: None,
+            dry_run: false,
+            idempotency_key: Some("sel-cancel-1".into()),
+        })
+        .await
+        .unwrap();
+    let op_id = slow.operation.unwrap().id;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    client.cancel(&op_id, None).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let cur = client.operation(&op_id).await.unwrap();
+        if cur.status.is_terminal() {
+            assert_eq!(cur.status, OpStatus::Canceled);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "cancel timed out");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    std::fs::remove_file(ctl.join("sleep")).unwrap();
+    let resumed = client
+        .acquire_selected(&AcquireSelectedRequest {
+            protocol: PROTOCOL_VERSION,
+            source: "hf:org/demo".into(),
+            revision: "2222222222222222222222222222222222222222".into(),
+            files: vec!["custom_weights.gguf".into()],
+            store: "hub".into(),
+            for_workload: None,
+            size_gib: None,
+            dry_run: false,
+            idempotency_key: Some("sel-cancel-2".into()),
+        })
+        .await
+        .unwrap();
+    assert!(!resumed.replayed);
+    let op2 = resumed.operation.unwrap().id;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let cur = client.operation(&op2).await.unwrap();
+        if cur.status.is_terminal() {
+            assert_eq!(cur.status, OpStatus::Succeeded);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "resume timed out");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(root.join("hub/custom_weights.gguf").exists());
+
+    // Verify argv log recorded discovery, sizing (--dry-run), and execution with exact pinned files.
+    let argv_log = std::fs::read_to_string(ctl.join("argv.log")).unwrap();
+    assert!(argv_log.contains("models info org/demo"), "{argv_log}");
+    assert!(argv_log.contains("models ls org/demo -R --revision 1111111111111111111111111111111111111111"), "{argv_log}");
+    assert!(argv_log.contains("download org/demo Q4_A/model-Q4_K_M-00001-of-00003.gguf Q4_A/model-Q4_K_M-00002-of-00003.gguf Q4_A/model-Q4_K_M-00003-of-00003.gguf mmproj-BF16.gguf --revision 1111111111111111111111111111111111111111"), "{argv_log}");
+}
+
+#[tokio::test]
+async fn selected_gguf_refuses_older_agent_with_zero_calls_to_legacy_acquire() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("old-agent.sock");
+    let legacy_calls = Arc::new(AtomicUsize::new(0));
+    let legacy_clone = legacy_calls.clone();
+
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        let health_body = serde_json::json!({
+            "protocol": 1,
+            "supported_protocols": [1],
+            "daemon_version": "0.1.0-old",
+            "host": "old-host",
+            "pid": 1,
+            "started_at": "2026-11-01T00:00:00Z"
+        })
+        .to_string();
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let legacy = legacy_clone.clone();
+            let health_body = health_body.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else { return };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /v1/health ") {
+                    ("200 OK", health_body)
+                } else if first_line.starts_with("POST /v1/models/acquire ") {
+                    legacy.fetch_add(1, Ordering::SeqCst);
+                    ("200 OK", "{}".to_string())
+                } else {
+                    // Empty-body 404 (matching Axum's default for missing routes on older agents).
+                    ("404 Not Found", String::new())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_llmctl"))
+        .arg("--socket").arg(&socket)
+        .args([
+            "model", "get", "hf:org/repo", "--store", "weights",
+            "--gguf-file", "Q4/model.gguf", "--dry-run",
+        ])
+        .output()
+        .await
+        .expect("run llmctl");
+
+    server.abort();
+    let _ = server.await;
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("not supported by this agent"),
+        "expected unsupported-agent error, got: {stderr}"
+    );
+    assert_eq!(
+        legacy_calls.load(Ordering::SeqCst),
+        0,
+        "legacy /v1/models/acquire must receive ZERO calls on an older agent"
+    );
+}

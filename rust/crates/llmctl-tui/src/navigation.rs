@@ -6,6 +6,8 @@ impl App {
         if self.editing {
             let (query, selection) = if self.screen == Screen::Catalog {
                 (&mut self.catalog_query, &mut self.catalog_sel)
+            } else if self.screen == Screen::Hosts {
+                (&mut self.engine_query, &mut self.hosts_sel)
             } else {
                 (&mut self.query, &mut self.model_sel)
             };
@@ -21,9 +23,20 @@ impl App {
                 }
                 _ => {}
             }
-            return Some(Vec::new());
+            return Some(if self.screen == Screen::Hosts {
+                self.sync_lane_preview(false)
+            } else {
+                Vec::new()
+            });
         }
         match key {
+            KeyCode::Char('/') if self.screen == Screen::Hosts && self.open_engine.is_some() => {
+                self.engine_query.clear();
+                self.hosts_sel = 0;
+                self.message = None;
+                self.editing = true;
+                Some(self.sync_lane_preview(false))
+            }
             KeyCode::Char('/') if matches!(self.screen, Screen::Serving | Screen::Run | Screen::Catalog) => {
                 let from_serving = self.screen == Screen::Serving;
                 if from_serving { self.screen = Screen::Run; }
@@ -135,10 +148,13 @@ impl App {
                         self.message = Some(format!("{} has no configured workload on {}", t.name, t.host));
                         Vec::new()
                     }
-                    Some(t) if t.inspect => {
-                        self.modal = Some(Modal::ModelInfo { model: t.model.clone(), host: t.host.clone(), service: t.workload.clone().expect("configured service") });
-                        Vec::new()
-                    }
+                    Some(t) if t.inspect => self.open_model_info(
+                        t.host.clone(),
+                        t.workload.clone().expect("configured service"),
+                        t.model.clone(),
+                        now,
+                        false,
+                    ),
                     Some(t) if t.preset => self.start_preset_preview(&t.host, &t.name, t.stale),
                     Some(t) => self.start_preview(OpKind::Run, t.host.clone(), t.name.clone(), t.stale),
                 };

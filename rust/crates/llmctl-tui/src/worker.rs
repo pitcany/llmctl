@@ -3,6 +3,7 @@
 //! whose expiry counts as "outcome unknown" and goes through the CLI's
 //! lost-ACK check, never as "failed".
 
+mod download;
 mod unload;
 
 use std::sync::Arc;
@@ -20,7 +21,9 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::{AgentApi, ApiErr, ApiResult};
-use crate::app::hosts::{canonical_kind, engine_family, EngineInventory, ModelList};
+use crate::app::hosts::{
+    canonical_kind, engine_family, EngineInventory, HostEngineInventory, ModelList,
+};
 use crate::app::{HostGpu, HostResult, LaneHost, LogPage, LogTarget, Msg, PresetResolved, Request, WatchStatus};
 use crate::fleet::{fetch_one, HostTarget};
 
@@ -72,12 +75,47 @@ impl Worker {
 
     async fn run(self, req: Request) {
         match req {
-            Request::EngineModels { generation, host, kind, services } => {
-                let inventory = match self.api(&host) {
-                    Some(api) => engine_inventory(api, &kind, services, self.timeout).await,
-                    None => EngineInventory { catalog_unavailable: true, ..Default::default() },
+            Request::Download { attempt, host, action } => self.download(attempt, host, action).await,
+            Request::EngineModels { generation, kind, hosts } => {
+                let mut tasks = tokio::task::JoinSet::new();
+                for (host, services) in hosts {
+                    let Some(api) = self.api(&host) else {
+                        continue;
+                    };
+                    let kind = kind.clone();
+                    let limit = self.timeout;
+                    tasks.spawn(async move {
+                        let inv = host_engine_inventory(api, &kind, services, limit).await;
+                        (host, inv)
+                    });
+                }
+                let mut inventory = EngineInventory::default();
+                while let Some(res) = tasks.join_next().await {
+                    if let Ok((host, inv)) = res {
+                        inventory.hosts.insert(host, inv);
+                    }
+                }
+                self.send(Msg::EngineModels { generation, kind, inventory });
+            }
+            Request::LaneSwapPreview { generation, host, workload, lane } => {
+                let result = match self.api(&host) {
+                    Some(api) => {
+                        bounded(self.timeout, api.lanes_swap_preview(workload.clone(), lane.clone()))
+                            .await
+                    }
+                    None => Err(ApiErr::transport(format!("unknown host {host}"))),
                 };
-                self.send(Msg::EngineModels { generation, inventory });
+                self.send(Msg::LaneSwapPreview { generation, host, workload, lane, result });
+            }
+            Request::WorkloadMetrics { generation, host, service, model } => {
+                let result = match self.api(&host) {
+                    Some(api) => {
+                        bounded(self.timeout, api.workload_metrics(service.clone(), model.clone()))
+                            .await
+                    }
+                    None => Err(ApiErr::transport(format!("unknown host {host}"))),
+                };
+                self.send(Msg::WorkloadMetrics { generation, host, service, model, result });
             }
             Request::RefreshHosts { skip, discover } => {
                 // Concurrently, each bounded; each snapshot is posted as
@@ -511,6 +549,24 @@ impl Worker {
         self.follow_admission(api, attempt, host, landed).await;
     }
 
+    async fn follow_keyed_write(&self, api: Arc<dyn AgentApi>, attempt: u64, host: String,
+        key: String, label: &str, result: ApiResult<(OperationView, bool)>) {
+        let result = match result {
+            Err(e) if e.transport || e.code.is_none() => {
+                match bounded(self.timeout, api.operation_by_key(key.clone())).await {
+                    Ok(op) => Ok((op, true)),
+                    Err(lookup) => {
+                        self.send(Msg::AdmissionUnknown { attempt, host,
+                            detail: format!("{label} unconfirmed (key {key}): {e}; lookup: {lookup}. Check Operations before retrying.") });
+                        return;
+                    }
+                }
+            }
+            other => other,
+        };
+        self.follow_admission(api, attempt, host, result).await;
+    }
+
     async fn follow_admission(&self, api: Arc<dyn AgentApi>, attempt: u64, host: String, landed: ApiResult<(OperationView, bool)>) {
         let op_id = landed.as_ref().ok().filter(|(op, _)| !op.status.is_terminal()).map(|(op, _)| op.id.clone());
         self.send(Msg::Admitted { attempt, host: host.clone(), result: landed });
@@ -589,16 +645,35 @@ async fn logs_page(
 async fn service_models(api: Arc<dyn AgentApi>, name: &str, kind: &str, limit: Duration) -> Option<ModelList> {
     let mut list = if kind == "llama_swap" {
         let status = bounded(limit, api.lanes_status(name.to_owned())).await.ok()?;
-        let available: Vec<_> = status.lanes.into_iter().map(|l| l.id).collect();
+        let mut available = Vec::new();
+        let mut lane_engines = std::collections::BTreeMap::new();
+        for l in status.lanes {
+            if !l.engine_kind.is_empty() && l.engine_kind != "unknown" {
+                lane_engines.insert(l.id.clone(), l.engine_kind);
+            }
+            available.push(l.id);
+        }
         let loaded = match available.first() {
             Some(first) => bounded(limit, api.lanes_running(name.to_owned(), first.clone())).await.ok(),
             None => None,
         };
-        ModelList { available, loaded }
+        ModelList {
+            available,
+            loaded,
+            supports_load: true,
+            supports_unload: false,
+            lane_engines,
+        }
     } else {
         let report = bounded(limit, api.engine_report(name.to_owned())).await.ok()?;
         if report.state != "ready" { return None; }
-        ModelList { available: report.servable, loaded: report.loaded }
+        ModelList {
+            available: report.servable,
+            loaded: report.loaded,
+            supports_load: report.supports_load,
+            supports_unload: report.supports_unload,
+            lane_engines: Default::default(),
+        }
     };
     list.available.extend(list.loaded.iter().flatten().cloned());
     list.available.sort();
@@ -606,30 +681,52 @@ async fn service_models(api: Arc<dyn AgentApi>, name: &str, kind: &str, limit: D
     Some(list)
 }
 
-/// Read only the selected host and engine. The catalog also covers stopped engines.
-async fn engine_inventory(api: Arc<dyn AgentApi>, kind: &str, services: Vec<String>, limit: Duration) -> EngineInventory {
+/// Read only one host's inventory for the selected engine. Catalog and presets
+/// also cover stopped services and weights needing setup.
+async fn host_engine_inventory(
+    api: Arc<dyn AgentApi>,
+    kind: &str,
+    services: Vec<(String, String)>,
+    limit: Duration,
+) -> HostEngineInventory {
     let mut tasks = tokio::task::JoinSet::new();
-    for name in services {
+    for (name, service_kind) in services {
         let api = api.clone();
-        let kind = kind.to_owned();
         tasks.spawn(async move {
-            let list = service_models(api, &name, &kind, limit).await?;
+            let list = service_models(api, &name, &service_kind, limit).await?;
             Some((name, list))
         });
     }
-    let mut inventory = EngineInventory::default();
-    match bounded(limit, api.catalog_models(false)).await {
+    let mut inventory = HostEngineInventory::default();
+    let catalog_fut = bounded(limit, api.browse_catalog());
+    let presets_fut = async {
+        if kind == "vllm" {
+            Some(bounded(limit, api.presets()).await)
+        } else {
+            None
+        }
+    };
+    let (catalog_res, presets_res) = tokio::join!(catalog_fut, presets_fut);
+    match catalog_res {
         Ok(catalog) => {
-            inventory.catalog = catalog.models.into_iter()
+            inventory.catalog = catalog
+                .models
+                .into_iter()
                 .filter(|m| m.enabled && engine_family(canonical_kind(&m.engine)) == kind)
-                .map(|m| m.registry_key().1).collect();
-            inventory.catalog.sort();
-            inventory.catalog.dedup();
+                .collect();
+            if kind == "strata" {
+                inventory.strata = catalog.strata;
+            }
         }
         Err(_) => inventory.catalog_unavailable = true,
     }
+    if let Some(Ok(presets)) = presets_res {
+        inventory.presets = presets.presets;
+    }
     while let Some(result) = tasks.join_next().await {
-        if let Ok(Some((service, models))) = result { inventory.services.insert(service, models); }
+        if let Ok(Some((service, models))) = result {
+            inventory.services.insert(service, models);
+        }
     }
     inventory
 }

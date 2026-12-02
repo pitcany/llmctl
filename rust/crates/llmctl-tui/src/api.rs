@@ -13,10 +13,12 @@ use llmctl_client::catalog::{
 };
 use llmctl_client::llamacpp::{RouterLoadRequest, RouterLoadResponse};
 use llmctl_client::wire::{
+    AcquireSelectedRequest, AcquireSelectedResponse, HfGgufListRequest, HfGgufListResponse, StoresResponse,
     AdmitRequest, AdmitResponse, AuditResponse, EngineReport, HealthResponse, LaneLogsRequest,
     LaneLogsResponse, LaneMemoryRequest, LaneMemoryResponse, LaneStatusResponse,
-    LaneSwapRequest, LogsRequest, LogsResponse, OperationListResponse, OperationView,
-    PlanRequest, PlanResponse, StatusResponse, VramResponse, PROTOCOL_VERSION,
+    LaneSwapRequest, LaneSwapResponse, LogsRequest, LogsResponse, OperationListResponse,
+    OperationView, PlanRequest, PlanResponse, StatusResponse, VramResponse,
+    WorkloadMetricsResponse, PROTOCOL_VERSION,
 };
 use llmctl_client::{ClientError, ControlClient};
 
@@ -24,6 +26,8 @@ use llmctl_client::{ClientError, ControlClient};
 /// TUI makes on an error code (`stale_plan`, `unknown_operation`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApiErr {
+    /// The HTTP status code returned by the agent, when known.
+    pub status: Option<u16>,
     /// The agent's machine-matchable code, when the agent answered.
     pub code: Option<String>,
     pub message: String,
@@ -35,15 +39,30 @@ pub struct ApiErr {
 
 impl ApiErr {
     pub fn transport(message: impl Into<String>) -> Self {
-        Self { code: None, message: message.into(), details: None, transport: true }
+        Self { status: None, code: None, message: message.into(), details: None, transport: true }
     }
 
     pub fn api(code: &str, message: impl Into<String>) -> Self {
-        Self { code: Some(code.into()), message: message.into(), details: None, transport: false }
+        Self {
+            status: None,
+            code: Some(code.into()),
+            message: message.into(),
+            details: None,
+            transport: false,
+        }
     }
 
     pub fn is(&self, code: &str) -> bool {
         self.code.as_deref() == Some(code)
+    }
+
+    /// True when the agent explicitly reported a missing route (404 from an
+    /// older agent), never matching transport timeouts (e.g. `0.404 s`) or
+    /// domain 404s like `unknown_workload`.
+    pub fn is_route_not_found(&self) -> bool {
+        !self.transport
+            && (matches!(self.code.as_deref(), Some("not_found" | "http_404"))
+                || (self.status == Some(404) && self.code.is_none()))
     }
 }
 
@@ -59,14 +78,20 @@ impl std::fmt::Display for ApiErr {
 impl From<ClientError> for ApiErr {
     fn from(e: ClientError) -> Self {
         match e {
-            ClientError::Api { code, message, details, .. } => {
-                Self { code: Some(code), message, details, transport: false }
+            ClientError::Api { status, code, message, details } => {
+                Self { status: Some(status), code: Some(code), message, details, transport: false }
             }
             ClientError::Unreachable { .. } | ClientError::Disconnected(_) => {
                 Self::transport(e.to_string())
             }
             ClientError::BadResponse(m) => {
-                Self { code: None, message: format!("malformed response: {m}"), details: None, transport: false }
+                Self {
+                    status: None,
+                    code: None,
+                    message: format!("malformed response: {m}"),
+                    details: None,
+                    transport: false,
+                }
             }
         }
     }
@@ -83,6 +108,9 @@ pub const DRIFT_CODE: &str = llmctl_client::catalog::codes::PRESET_DRIFT;
 /// agent; the three writes (`admit`, `cancel`, `acknowledge`) are the same
 /// admitted operations the CLI issues.
 pub trait AgentApi: Send + Sync {
+    fn stores(&self) -> BoxFut<'_, StoresResponse>;
+    fn gguf_listing(&self, source: String) -> BoxFut<'_, HfGgufListResponse>;
+    fn acquire_selected(&self, req: AcquireSelectedRequest) -> BoxFut<'_, AcquireSelectedResponse>;
     fn health(&self) -> BoxFut<'_, HealthResponse>;
     fn status(&self) -> BoxFut<'_, StatusResponse>;
     fn operations(&self) -> BoxFut<'_, OperationListResponse>;
@@ -100,7 +128,12 @@ pub trait AgentApi: Send + Sync {
     /// lane the records know (`lane`): it admits nothing and answers with
     /// `running`.
     fn lanes_running(&self, workload: String, lane: String) -> BoxFut<'_, Vec<String>>;
+    /// Preview loading `lane` on a llama-swap workload (`dry_run=true`,
+    /// `unload=false`, `force=false`). Read-only; admits nothing.
+    fn lanes_swap_preview(&self, workload: String, lane: String) -> BoxFut<'_, LaneSwapResponse>;
     fn engine_report(&self, workload: String) -> BoxFut<'_, EngineReport>;
+    /// Read-only llama.cpp `/metrics` snapshot for an inspected model in Serving.
+    fn workload_metrics(&self, workload: String, model: String) -> BoxFut<'_, WorkloadMetricsResponse>;
     fn router_model(&self, req: RouterLoadRequest) -> BoxFut<'_, RouterLoadResponse>;
     fn plan(&self, req: PlanRequest) -> BoxFut<'_, PlanResponse>;
     fn admit(&self, req: AdmitRequest) -> BoxFut<'_, AdmitResponse>;
@@ -138,6 +171,15 @@ macro_rules! call {
 }
 
 impl AgentApi for ClientApi {
+    fn stores(&self) -> BoxFut<'_, StoresResponse> {
+        call!(self.0.stores())
+    }
+    fn gguf_listing(&self, source: String) -> BoxFut<'_, HfGgufListResponse> {
+        call!(self.0.hf_gguf_list(&HfGgufListRequest { protocol: PROTOCOL_VERSION, source }))
+    }
+    fn acquire_selected(&self, req: AcquireSelectedRequest) -> BoxFut<'_, AcquireSelectedResponse> {
+        call!(self.0.acquire_selected(&req))
+    }
     fn health(&self) -> BoxFut<'_, HealthResponse> {
         call!(self.0.health())
     }
@@ -194,8 +236,25 @@ impl AgentApi for ClientApi {
             self.0.lanes_swap(&req).await.map(|r| r.running).map_err(ApiErr::from)
         })
     }
+    fn lanes_swap_preview(&self, workload: String, lane: String) -> BoxFut<'_, LaneSwapResponse> {
+        Box::pin(async move {
+            let req = LaneSwapRequest {
+                protocol: PROTOCOL_VERSION,
+                workload,
+                lane,
+                dry_run: true,
+                force: false,
+                idempotency_key: None,
+                unload: false,
+            };
+            self.0.lanes_swap(&req).await.map_err(ApiErr::from)
+        })
+    }
     fn engine_report(&self, workload: String) -> BoxFut<'_, EngineReport> {
         Box::pin(async move { self.0.engine_report(&workload).await.map_err(ApiErr::from) })
+    }
+    fn workload_metrics(&self, workload: String, model: String) -> BoxFut<'_, WorkloadMetricsResponse> {
+        Box::pin(async move { self.0.workload_metrics(&workload, &model).await.map_err(ApiErr::from) })
     }
     fn plan(&self, req: PlanRequest) -> BoxFut<'_, PlanResponse> {
         call!(self.0.plan(req))
@@ -257,6 +316,9 @@ macro_rules! down {
 
 impl AgentApi for Unreachable {
     down! {
+        stores() -> StoresResponse;
+        gguf_listing(source: String) -> HfGgufListResponse;
+        acquire_selected(req: AcquireSelectedRequest) -> AcquireSelectedResponse;
         health() -> HealthResponse;
         status() -> StatusResponse;
         operations() -> OperationListResponse;
@@ -269,7 +331,9 @@ impl AgentApi for Unreachable {
         lanes_status(workload: String) -> LaneStatusResponse;
         lanes_memory(workload: String) -> LaneMemoryResponse;
         lanes_running(workload: String, lane: String) -> Vec<String>;
+        lanes_swap_preview(workload: String, lane: String) -> LaneSwapResponse;
         engine_report(workload: String) -> EngineReport;
+        workload_metrics(workload: String, model: String) -> WorkloadMetricsResponse;
         router_model(req: RouterLoadRequest) -> RouterLoadResponse;
         plan(req: PlanRequest) -> PlanResponse;
         admit(req: AdmitRequest) -> AdmitResponse;

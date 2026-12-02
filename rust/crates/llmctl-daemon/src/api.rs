@@ -34,6 +34,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/audit/unexplained", get(audit_unexplained))
         .route("/v1/stores", get(stores))
         .route("/v1/models/acquire", post(models_acquire))
+        .route("/v1/models/gguf-listing", post(models_gguf_listing))
+        .route("/v1/models/acquire-selected", post(models_acquire_selected))
         .route("/v1/models/remove", post(models_remove))
         .route("/v1/stores/add", post(stores_add))
         .route("/v1/stores/remove", post(stores_remove))
@@ -66,6 +68,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/workloads/{name}/recipe", post(workload_recipe))
         .route("/v1/workloads/{name}/forget", post(workload_forget))
         .route("/v1/workloads/{name}/engine", get(workload_engine))
+        .route("/v1/workloads/{name}/metrics", get(workload_metrics))
         .route("/v1/unloads", post(admit_unload))
         .route("/v1/loads", post(admit_load))
         .route("/v1/lanes/import", post(lanes_import))
@@ -182,6 +185,34 @@ async fn models_acquire(
 ) -> Result<Response, ApiError> {
     check_protocol(req.protocol)?;
     let (mut resp, outcome) = crate::acquire::acquire(&state, &req).await?;
+    let status = match &outcome {
+        Some(AdmitOutcome::Admitted(row)) => {
+            resp.operation = Some(operation_view(row));
+            StatusCode::ACCEPTED
+        }
+        Some(AdmitOutcome::Replayed(row)) => {
+            resp.operation = Some(operation_view(row));
+            StatusCode::OK
+        }
+        None => StatusCode::OK,
+    };
+    Ok((status, Json(resp)).into_response())
+}
+
+async fn models_gguf_listing(
+    Json(req): Json<llmctl_client::wire::HfGgufListRequest>,
+) -> Result<Json<llmctl_client::wire::HfGgufListResponse>, ApiError> {
+    check_protocol(req.protocol)?;
+    let resp = crate::acquire::hf_gguf_listing(&req).await?;
+    Ok(Json(resp))
+}
+
+async fn models_acquire_selected(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<llmctl_client::wire::AcquireSelectedRequest>,
+) -> Result<Response, ApiError> {
+    check_protocol(req.protocol)?;
+    let (mut resp, outcome) = crate::acquire::acquire_selected(&state, &req).await?;
     let status = match &outcome {
         Some(AdmitOutcome::Admitted(row)) => {
             resp.operation = Some(operation_view(row));
@@ -706,6 +737,21 @@ async fn admit_unload(
         }),
     )
         .into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct MetricsQuery {
+    #[serde(default)]
+    model: String,
+}
+
+async fn workload_metrics(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<MetricsQuery>,
+) -> Result<Json<llmctl_client::wire::WorkloadMetricsResponse>, ApiError> {
+    let resp = crate::metrics::query(&state, &name, &q.model).await?;
+    Ok(Json(resp))
 }
 
 /// Engine-level view of one workload: readiness, servable and loaded

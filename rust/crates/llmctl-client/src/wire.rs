@@ -558,6 +558,68 @@ pub struct AcquireResponse {
     pub replayed: bool,
 }
 
+/// Discover all `.gguf` files in a Hugging Face repository at one resolved
+/// commit on the selected host (using the host's `hf` CLI and auth context).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HfGgufListRequest {
+    pub protocol: u32,
+    /// `hf:org/repo[@ref]`
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HfGgufListResponse {
+    pub repo: String,
+    /// Exact commit SHA resolved once on the host.
+    pub revision: String,
+    /// Every `.gguf` file at `revision`, canonically sorted by path.
+    pub files: Vec<llmctl_core::gguf::GgufFile>,
+}
+
+/// Download an exact, pinned manifest of files from a Hugging Face repository
+/// into a declared store. Sent on a distinct route (`/v1/models/acquire-selected`)
+/// so older agents reject it instead of falling back to a whole-repo download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcquireSelectedRequest {
+    pub protocol: u32,
+    /// `hf:org/repo` (or `hf:org/repo@revision` matching `revision`).
+    pub source: String,
+    /// Required pinned revision (commit SHA).
+    pub revision: String,
+    /// Required non-empty exact repository-relative file paths.
+    pub files: Vec<String>,
+    pub store: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_workload: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_gib: Option<u64>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcquireSelectedResponse {
+    pub repo: String,
+    pub revision: String,
+    pub files: Vec<String>,
+    pub store: String,
+    pub path: String,
+    pub destination: String,
+    pub workload: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    pub need_bytes: Option<u64>,
+    pub free_bytes: u64,
+    pub reserve_gib: u64,
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<OperationView>,
+    #[serde(default)]
+    pub replayed: bool,
+}
+
 /// Measured VRAM per workload and the cards' free memory (M4c VRAM fit).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VramResponse {
@@ -854,6 +916,10 @@ pub struct LaneSwapResponse {
     /// The request was a stop (`unload`), not a load.
     #[serde(default)]
     pub unload: bool,
+    /// `Some(true)` when `running` came from a verified `GET /running` read
+    /// (an empty list is a valid observation). Absent on older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_checked: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -927,6 +993,37 @@ pub struct EngineReport {
     /// The `load` verb can preload one model (M5c item 4; Ollama today).
     #[serde(default)]
     pub supports_load: bool,
+}
+
+/// Scope of observed llama.cpp `/metrics` counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricsScope {
+    /// Dedicated backend verified to serve this exact model.
+    Model,
+    /// Shared router whose identity is verified; counters are service-wide.
+    Service,
+}
+
+/// Read-only llama.cpp runtime metrics snapshot for one inspected model in
+/// Serving. Missing or malformed gauges stay `None` independently without
+/// affecting workload health or readiness.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkloadMetricsResponse {
+    pub workload: String,
+    pub model: String,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<MetricsScope>,
+    /// `llamacpp:requests_processing` (measured zero is `Some(0)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_slots: Option<u64>,
+    /// `llamacpp:predicted_tokens_seconds` (measured zero is `Some(0.0)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_gen_tok_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub sampled_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

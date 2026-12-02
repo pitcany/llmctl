@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 
 use crate::app::serving::ServingRow;
-use crate::app::hosts::{HostRow, engine_kind, engine_label, model_server};
+use crate::app::hosts::{HostRow, LanePreviewState, ModelEvidence, engine_kind, engine_label, model_server};
 use crate::app::{op_active, short, App, CatalogRow, Modal, PreviewPlan, Progress, RunRow, Screen, WatchStatus};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -19,6 +19,11 @@ const GOOD: Style = Style::new().fg(Color::Green);
 const SEL: Style = Style::new().add_modifier(Modifier::REVERSED);
 
 pub fn draw(f: &mut Frame, app: &App) {
+    if let Some(Modal::Download(dialog)) = &app.modal {
+        dialog.draw(f);
+        scrub(f);
+        return;
+    }
     let area = f.area();
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -124,7 +129,12 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn action_hints(app: &App) -> &'static str {
+fn action_hints(app: &App) -> String {
+    let hints = screen_hints(app);
+    if app.download_available() { format!("D Download model… · {hints}") } else { hints.to_owned() }
+}
+
+fn screen_hints(app: &App) -> &'static str {
     use crate::search::Browse;
     match app.screen {
         _ if app.editing => "Type to filter · Backspace erase · Enter finish",
@@ -153,20 +163,57 @@ fn action_hints(app: &App) -> &'static str {
         Screen::Catalog if app.read_only => "/ search · s scan · ↑↓ select",
         Screen::Ops if app.ops.is_empty() => "r refresh · ? help",
         Screen::Ops if app.read_only => "↑↓ operation · l service logs · PgUp/PgDn details · r refresh",
+        Screen::Hosts if app.editing => "Type to filter · Enter done · Esc cancel",
         Screen::Hosts => match app.host_rows().get(app.hosts_sel) {
             Some(HostRow::Engine { .. }) => "Enter show models · ↑↓ select engine · r refresh · ? help",
-            Some(HostRow::Model { owner: None, .. }) => "↑↓ select model · Esc engines · r refresh",
-            Some(HostRow::Model { owner: Some(row), .. } | HostRow::Service(row)) if row.stale => "↑↓ select · Esc back · r refresh · ? help",
-            Some(HostRow::Service(_) | HostRow::Model { .. }) if app.read_only => "Enter logs · ↑↓ select · Esc back · r refresh · ? help",
-            Some(HostRow::Service(row)) if engine_kind(row.workload) == "llama_cpp_router" =>
-                "s Stop router · Enter logs · ↑↓ select · Esc back",
-            Some(HostRow::Service(row)) if engine_kind(row.workload) == "llama_cpp" =>
-                "s Stop service · Enter logs · ↑↓ select · Esc back",
-            Some(HostRow::Model { owner: Some(row), state, .. }) if engine_kind(row.workload) == "llama_cpp_router" =>
-                if *state == "Loaded" { "u Unload model · Enter logs · ↑↓ select · Esc back" }
-                else { "Enter logs · ↑↓ select · Esc back" },
-            Some(HostRow::Service(_) | HostRow::Model { .. }) => "s stop service · Enter logs · ↑↓ select · Esc back · ? help",
-            None => "↑↓ select · Esc back · r refresh · ? help",
+            Some(HostRow::Model(m)) if m.owner.is_none() => "↑↓ select model · / filter · Esc engines · r refresh",
+            Some(HostRow::Model(m)) if m.owner.as_ref().is_some_and(|r| r.stale) => "↑↓ select · / filter · Esc engines · r refresh",
+            Some(HostRow::Service(row)) if row.stale => "↑↓ select · / filter · Esc engines · r refresh",
+            Some(HostRow::Service(row)) if engine_kind(row.workload) == "llama_cpp_router" && !app.read_only =>
+                "s Stop router · Enter logs · / filter · Esc engines",
+            Some(HostRow::Service(_)) if app.read_only => "Enter logs · / filter · Esc engines · r refresh",
+            Some(HostRow::Service(_)) => "s Stop service · Enter logs · / filter · Esc engines",
+            Some(HostRow::Model(m)) => {
+                let is_router = m.owner.as_ref().is_some_and(|r| engine_kind(r.workload) == "llama_cpp_router");
+                let is_swap = m.owner.as_ref().is_some_and(|r| engine_kind(r.workload) == "llama_swap");
+                let can_preview_load = m.state == "Configured" && !app.read_only
+                    && (m.preset.is_some() || m.owner.as_ref().is_some_and(|r| !model_server(engine_kind(r.workload))));
+                if is_swap {
+                    if app.read_only {
+                        "↑↓ preview lane swap · Enter logs · / filter · Esc engines"
+                    } else {
+                        "↑↓ preview lane swap · s stop service · Enter logs · / filter · Esc engines"
+                    }
+                } else if is_router {
+                    if m.state == "Loaded" && !app.read_only {
+                        "u Unload model · i Inspect · Enter logs · / filter · Esc engines"
+                    } else if m.state == "Loaded" {
+                        "i Inspect · Enter logs · / filter · Esc engines"
+                    } else {
+                        "Enter logs · / filter · Esc engines"
+                    }
+                } else if m.state == "Serving" {
+                    if app.read_only {
+                        "i Inspect · Enter logs · / filter · Esc engines"
+                    } else {
+                        "i Inspect · s Stop service · Enter logs · / filter · Esc engines"
+                    }
+                } else if m.state == "Loaded" {
+                    if app.read_only {
+                        "i Inspect · Enter logs · / filter · Esc engines"
+                    } else {
+                        "i Inspect · s stop service · Enter logs · / filter · Esc engines"
+                    }
+                } else if can_preview_load {
+                    "p Preview load · Enter logs · / filter · Esc engines"
+                } else if app.read_only {
+                    "Enter logs · / filter · Esc engines · r refresh"
+                } else {
+                    "s stop service · Enter logs · / filter · Esc engines"
+                }
+            }
+            None if !app.engine_query.is_empty() => "/ new filter · Esc clear filter · r refresh",
+            None => "↑↓ select · Esc engines · r refresh · ? help",
         },
         Screen::Run if app.read_only => "↑↓ select · l logs · b models · p launch configurations",
         Screen::Run => match app.run_rows().get(app.run_sel) {
@@ -255,38 +302,6 @@ fn workload_item(app: &App, w: &WorkloadView, stale: bool, indent: &str) -> List
     ListItem::new(lines)
 }
 
-fn host_header(app: &App, h: &crate::fleet::HostSnapshot) -> Line<'static> {
-    let agent = h.agent_version.clone().unwrap_or_else(|| "?".into());
-    match &h.observation {
-        crate::fleet::HostObservation::Fresh(s) => Line::from(vec![
-            Span::styled(format!("{:<12}", h.name), BOLD),
-            Span::raw(format!(
-                " agent {agent}  {}  seen {}  revision {}  {} workload(s)",
-                s.platform,
-                app.ago(s.generated_at),
-                s.inventory_revision,
-                s.workloads.len()
-            )),
-        ]),
-        crate::fleet::HostObservation::Offline { cached, .. } => {
-            let since = match h.last_seen {
-                Some(t) => format!("last seen {}", app.ago(t)),
-                None => "never seen".into(),
-            };
-            let what = if cached.is_some() {
-                "last observations shown"
-            } else {
-                "no cached observations"
-            };
-            Line::from(vec![
-                Span::styled(format!("{:<12}", h.name), BOLD),
-                Span::styled(" STALE ", STALE.add_modifier(Modifier::REVERSED)),
-                Span::styled(format!(" {since} · {what}"), STALE),
-            ])
-        }
-    }
-}
-
 fn draw_serving(f: &mut Frame, app: &App, area: Rect) {
     let width = area.width.saturating_sub(2);
     let height = area.height.saturating_sub(2);
@@ -325,113 +340,423 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
     let rows = app.host_rows();
     let selected = rows.get(app.hosts_sel);
     let title = match (&app.open_engine, selected) {
-        (Some((host, kind)), _) if kind == "llama_cpp" => format!(" Hosts · {host} / llama.cpp · Services and models "),
-        (Some((host, kind)), _) => format!(" Hosts · {host} / {} · Models ", engine_label(kind)),
-
-        (_, Some(HostRow::Engine { host, kind, .. })) => format!(" Hosts · {host} / {} · Selected engine ", engine_label(kind)),
-        _ => " Hosts ".into(),
+        (Some(kind), _) if !app.engine_query.is_empty() || app.editing => {
+            let cursor = if app.editing { "█" } else { "" };
+            format!(
+                " Engines · {} · filter: {}{} ",
+                engine_label(kind),
+                app.engine_query,
+                cursor
+            )
+        }
+        (Some(kind), _) => format!(" Engines · {} · Models ", engine_label(kind)),
+        (None, Some(HostRow::Engine { kind, .. })) => {
+            format!(" Engines · {} · Selected engine ", engine_label(kind))
+        }
+        _ => " Engines ".into(),
     };
     let mut items = Vec::new();
     let mut highlight = None;
     if app.hosts.is_empty() {
         items.push(ListItem::new("asking the agents…"));
-    }
-    for host in &app.hosts {
-        if app.open_engine.as_ref().is_some_and(|(h, _)| h != &host.name) { continue; }
-        items.push(ListItem::new(host_header(app, host)));
-        if let crate::fleet::HostObservation::Offline { error, .. } = &host.observation {
-            items.push(ListItem::new(Line::styled(format!("  ({error})"), STALE)));
-        }
-        for (n, row) in rows.iter().enumerate().filter(|(_, r)| r.host() == host.name) {
-            if n == app.hosts_sel { highlight = Some(items.len()); }
-            match row {
-                HostRow::Engine { kind, services, running, .. } => {
-                    let state = if host.is_stale() { "last seen running" } else { "running" };
-                    let noun = if *services == 1 { "service" } else { "services" };
-                    let marker = if n == app.hosts_sel { "→ ▸" } else { "  ▸" };
-                    items.push(ListItem::new(format!("{marker} {}   {services} {noun} · {running} {state}", engine_label(kind))));
+    } else if app.open_engine.is_none() {
+        for (n, row) in rows.iter().enumerate() {
+            if n == app.hosts_sel {
+                highlight = Some(items.len());
+            }
+            if let HostRow::Engine {
+                kind,
+                hosts,
+                services,
+                running,
+                stale_running,
+            } = row
+            {
+                let marker = if n == app.hosts_sel { "→ ▸" } else { "  ▸" };
+                let host_names: Vec<String> = hosts
+                    .iter()
+                    .map(|h| {
+                        if h.stale {
+                            format!("{} [STALE]", h.host)
+                        } else {
+                            h.host.to_string()
+                        }
+                    })
+                    .collect();
+                let noun = if *services == 1 { "service" } else { "services" };
+                let mut counts = format!("{services} {noun} · {running} running");
+                if *stale_running > 0 {
+                    counts.push_str(&format!(" · {stale_running} last seen running"));
                 }
-                HostRow::Model { id, state, owner, .. } => {
-                    if owner.as_ref().is_some_and(|row| engine_kind(row.workload) == "llama_cpp_router") {
-                        items.push(ListItem::new(format!("    {id} · {state}")));
+                items.push(ListItem::new(format!(
+                    "{marker} {}   {}   {counts}",
+                    engine_label(kind),
+                    host_names.join(", ")
+                )));
+            }
+        }
+        for host in &app.hosts {
+            if let crate::fleet::HostObservation::Offline { error, .. } = &host.observation {
+                items.push(ListItem::new(Line::styled(
+                    format!("  {} STALE ({error})", host.name),
+                    STALE,
+                )));
+            }
+        }
+    } else {
+        let open_kind = app.open_engine.as_deref().unwrap_or("");
+        if rows.is_empty() && !app.engine_query.is_empty() {
+            items.push(ListItem::new(Line::styled(
+                format!(
+                    "  No matching models in {} for {:?}",
+                    engine_label(open_kind),
+                    app.engine_query
+                ),
+                DIM,
+            )));
+        }
+        for (n, row) in rows.iter().enumerate() {
+            if n == app.hosts_sel {
+                highlight = Some(items.len());
+            }
+            match row {
+                HostRow::Engine { .. } => {}
+                HostRow::Model(m) => {
+                    let is_router = m
+                        .owner
+                        .as_ref()
+                        .is_some_and(|w| engine_kind(w.workload) == "llama_cpp_router");
+                    let is_dedicated_llama = m
+                        .owner
+                        .as_ref()
+                        .is_some_and(|w| engine_kind(w.workload) == "llama_cpp");
+                    let is_swap = m
+                        .owner
+                        .as_ref()
+                        .is_some_and(|w| engine_kind(w.workload) == "llama_swap");
+                    let title_line = match &m.variant {
+                        Some(v) => format!("{}  ({v})", m.id),
+                        None if is_dedicated_llama => format!("Dedicated · {}", m.id),
+                        None => m.id.clone(),
+                    };
+                    let state_text = match &m.state_detail {
+                        Some(d) => format!("{} ({d})", m.state),
+                        None => m.state.to_string(),
+                    };
+                    let svc_suffix = match &m.owner {
+                        Some(w) if is_swap => match &m.lane_engine {
+                            Some(eng) => format!(" · manager {} ({})", w.workload.name, engine_label(eng)),
+                            None => format!(" · manager {}", w.workload.name),
+                        },
+                        Some(w) => format!(" · service {}", w.workload.name),
+                        None => String::new(),
+                    };
+                    if is_router {
+                        items.push(ListItem::new(format!(
+                            "    {} · {} · {}",
+                            title_line, m.host, state_text
+                        )));
                     } else {
-                        let suffix = owner.as_ref().map(|r| format!(" · service {}", r.workload.name)).unwrap_or_default();
                         items.push(ListItem::new(vec![
-                            Line::raw(format!("  {id}")), Line::styled(format!("    {state}{suffix}"), DIM)
+                            Line::raw(format!("  {title_line}")),
+                            Line::styled(
+                                format!("    {} · {state_text}{svc_suffix}", m.host),
+                                if m.state == "Unknown" { STALE } else { DIM },
+                            ),
                         ]));
                     }
                 }
                 HostRow::Service(w) => {
                     let kind = engine_kind(w.workload);
+                    let host_inv = app
+                        .engine_inventory
+                        .as_ref()
+                        .and_then(|inv| inv.hosts.get(w.host));
                     let model = if kind == "llama_cpp_router" {
                         format!("Multi-model · {}", w.workload.name)
-                    } else if kind == "llama_cpp" {
-                        format!("Dedicated · {}", w.workload.served_model.as_deref().unwrap_or(&w.workload.model))
                     } else if model_server(kind) {
-                        let reason = if w.stale { "Host offline" }
-                            else if w.workload.process.eq_ignore_ascii_case("stopped") { "Service stopped" }
-                            else if app.engine_inventory.is_none() { "Checking available models…" }
-                            else if app.engine_inventory.as_ref().is_some_and(|inv| inv.services.contains_key(&w.workload.name)) { "No models reported" }
-                            else { "Model inventory unavailable" };
+                        let reason = if w.stale {
+                            "Host offline"
+                        } else if w.workload.process.eq_ignore_ascii_case("stopped") {
+                            "Service stopped"
+                        } else if app.engine_inventory.is_none() {
+                            "Checking available models…"
+                        } else if host_inv.is_some_and(|inv| inv.services.contains_key(&w.workload.name)) {
+                            "No models reported"
+                        } else {
+                            "Unknown · model inventory unavailable"
+                        };
                         format!("{reason} · service {}", w.workload.name)
                     } else {
-                        w.workload.served_model.as_deref().unwrap_or(&w.workload.model).to_string()
+                        w.workload
+                            .served_model
+                            .as_deref()
+                            .unwrap_or(&w.workload.model)
+                            .to_string()
                     };
                     let freshness = if w.stale { "STALE · " } else { "" };
-                    let mut status = format!("    {freshness}{} · {}", w.workload.process, w.workload.readiness);
-                    if kind == "llama_cpp_router" && !w.stale && w.workload.process.eq_ignore_ascii_case("running") {
-                        match &app.engine_inventory {
-                            None => status.push_str(" · Checking models…"),
+                    let mut status = format!(
+                        "    {} · {freshness}{} · {}",
+                        w.host, w.workload.process, w.workload.readiness
+                    );
+                    if kind == "llama_cpp_router"
+                        && !w.stale
+                        && w.workload.process.eq_ignore_ascii_case("running")
+                    {
+                        match host_inv {
+                            None if app.engine_inventory.is_none() => {
+                                status.push_str(" · Checking models…")
+                            }
+                            None => status.push_str(" · Unknown · model inventory unavailable"),
                             Some(inv) => match inv.services.get(&w.workload.name) {
-                                None => status.push_str(" · Model inventory unavailable"),
-                                Some(list) if list.available.is_empty() => status.push_str(" · No models reported"),
+                                None => status.push_str(" · Unknown · model inventory unavailable"),
+                                Some(list) if list.available.is_empty() => {
+                                    status.push_str(" · No models reported")
+                                }
                                 _ => {}
                             },
                         }
                     } else if kind != "llama_cpp_router" {
                         status.push_str(&format!(" · service {}", w.workload.name));
                     }
-                    items.push(ListItem::new(vec![Line::raw(format!("  {model}")), Line::styled(status, DIM)]));
+                    items.push(ListItem::new(vec![
+                        Line::raw(format!("  {model}")),
+                        Line::styled(status, if w.stale { STALE } else { DIM }),
+                    ]));
                 }
             }
         }
-    }
-    if app.engine_inventory.as_ref().is_some_and(|i| i.catalog_unavailable) {
-        items.push(ListItem::new(Line::styled("  Host catalog unavailable", STALE)));
-    }
-    let mut list_area = area;
-    if let Some(HostRow::Model { host, id, state, owner }) = selected {
-        let service = owner.as_ref().map(|w| format!(" / {}", w.workload.name)).unwrap_or_default();
-        let detail = Paragraph::new(format!("{host}{service} · {state}\nModel  {id}")).wrap(Wrap { trim: false });
-        let height = detail.line_count(area.width).min(usize::from(area.height / 2)) as u16;
-        let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).split(area);
-        list_area = parts[0];
-        f.render_widget(detail, parts[1]);
-    } else if let Some(HostRow::Service(row)) = selected {
-        let w = row.workload;
-        let observed = w.served_model.as_deref();
-        if app.open_engine.is_some() || area.width < 112 || observed.is_some_and(|m| m.chars().count() > 28) {
-            let (model, label) = match observed {
-                Some(m) if row.stale => (m, "Last observed"),
-                Some(m) if w.served_model_verified => (m, "Verified"),
-                Some(m) => (m, "Unverified"),
-                None => (w.model.as_str(), "Configured"),
-            };
-            let mut identity = format!("{} / {} · {} · {}\n{label} model  {model}", row.host, w.name, w.process, w.readiness);
-            if model_server(engine_kind(w)) {
-                identity = format!("{} / {} · {} · {}", row.host, w.name, w.process, w.readiness);
-            } else if observed.is_some() && w.model != model && !w.model.is_empty() && w.model != "-" {
-                identity.push_str(&format!("\nConfigured model  {}", w.model));
+        // Surface offline hosts and unavailable catalogs for this engine without hiding reachable hosts.
+        for host_name in app.engine_hosts(open_kind) {
+            if app.host_stale(host_name) {
+                items.push(ListItem::new(Line::styled(
+                    format!("  {host_name} STALE · offline — live models unknown"),
+                    STALE,
+                )));
+            } else if app
+                .engine_inventory
+                .as_ref()
+                .and_then(|inv| inv.hosts.get(host_name))
+                .is_some_and(|h| h.catalog_unavailable)
+            {
+                items.push(ListItem::new(Line::styled(
+                    format!("  {host_name} catalog unavailable"),
+                    STALE,
+                )));
             }
-            let detail = Paragraph::new(identity).wrap(Wrap { trim: false });
-            let height = detail.line_count(area.width).min(usize::from(area.height / 2)) as u16;
+        }
+    }
+
+    let mut list_area = area;
+    if let Some(HostRow::Model(m)) = selected {
+        let open_kind = app.open_engine.as_deref().unwrap_or("");
+        let is_swap = m
+            .owner
+            .as_ref()
+            .is_some_and(|w| engine_kind(w.workload) == "llama_swap");
+        if let (true, Some(owner)) = (is_swap, &m.owner) {
+            let engine_note = m
+                .lane_engine
+                .as_deref()
+                .map(|eng| format!(" · engine {}", engine_label(eng)))
+                .unwrap_or_default();
+            let mut detail_lines = vec![Line::styled(
+                format!(
+                    "{} / {} · manager llama-swap{} · Preview if loaded",
+                    m.host, owner.workload.name, engine_note
+                ),
+                BOLD,
+            )];
+            let preview = app.lane_preview.as_ref().filter(|p| {
+                p.key.host == m.host
+                    && p.key.workload == owner.workload.name
+                    && p.key.lane == m.id
+            });
+            match preview.map(|p| &p.state) {
+                None | Some(LanePreviewState::Loading) => {
+                    detail_lines.push(Line::raw(format!("Target          {}", m.id)));
+                    detail_lines.push(Line::styled("Checking running lanes…", DIM));
+                }
+                Some(LanePreviewState::Unavailable(reason)) => {
+                    detail_lines.push(Line::raw(format!("Target          {}", m.id)));
+                    let msg = if reason.contains("preview unavailable") {
+                        reason.clone()
+                    } else {
+                        format!("Preview unavailable: {reason}")
+                    };
+                    detail_lines.push(Line::styled(msg, STALE));
+                }
+                Some(LanePreviewState::Ready(resp)) => {
+                    let list = |items: &[&str]| {
+                        if items.is_empty() {
+                            "none".to_string()
+                        } else {
+                            items.join(", ")
+                        }
+                    };
+                    let running_refs: Vec<&str> = resp.running.iter().map(String::as_str).collect();
+                    let stays: Vec<&str> = resp
+                        .running
+                        .iter()
+                        .filter(|r| !resp.evicts.iter().any(|e| e == *r))
+                        .map(String::as_str)
+                        .collect();
+                    let evicts_refs: Vec<&str> = resp.evicts.iter().map(String::as_str).collect();
+                    if resp.already_loaded {
+                        detail_lines.push(Line::styled(
+                            format!("Already loaded  {} · nothing to load or evict", resp.lane),
+                            GOOD,
+                        ));
+                        detail_lines.push(Line::raw(format!("Would stay      {}", list(&stays))));
+                        detail_lines.push(Line::raw(format!("Running         {}", list(&running_refs))));
+                    } else {
+                        detail_lines.push(Line::raw(format!("Target          {}", resp.lane)));
+                        let unload_style = if evicts_refs.is_empty() {
+                            Style::new()
+                        } else {
+                            STALE
+                        };
+                        detail_lines.push(Line::styled(
+                            format!("Would unload    {}", list(&evicts_refs)),
+                            unload_style,
+                        ));
+                        detail_lines.push(Line::raw(format!("Would stay      {}", list(&stays))));
+                        if !resp.set.is_empty() {
+                            detail_lines.push(Line::styled(
+                                format!("Selected set    {} · Eviction cost {}", resp.set, resp.cost),
+                                DIM,
+                            ));
+                        }
+                        detail_lines.push(Line::raw(format!("Running         {}", list(&running_refs))));
+                    }
+                    if resp.already_loaded && !resp.set.is_empty() {
+                        detail_lines.push(Line::styled(
+                            format!("Selected set    {} · Eviction cost {}", resp.set, resp.cost),
+                            DIM,
+                        ));
+                    }
+                }
+            }
+            let also_on = app.other_engine_targets(open_kind, &m.id);
+            if !also_on.is_empty() {
+                let formatted: Vec<String> = also_on
+                    .iter()
+                    .map(|(eng, host, _svc)| format!("{eng} ({host})"))
+                    .collect();
+                detail_lines.push(Line::styled(format!("Also on         {}", formatted.join(", ")), DIM));
+            }
+            let detail = Paragraph::new(detail_lines)
+                .wrap(Wrap { trim: false })
+                .block(Block::default().borders(Borders::TOP));
+            let height = detail
+                .line_count(area.width)
+                .min(usize::from(area.height / 2).max(6)) as u16;
+            let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).split(area);
+            list_area = parts[0];
+            f.render_widget(detail, parts[1]);
+        } else {
+            let service_part = m
+                .owner
+                .as_ref()
+                .map(|w| format!(" / {}", w.workload.name))
+                .unwrap_or_default();
+            let engine_part = match &m.owner {
+                Some(w) if engine_kind(w.workload) == "llama_swap" => match &m.lane_engine {
+                    Some(eng) => format!("manager llama-swap · engine {}", engine_label(eng)),
+                    None => "manager llama-swap".to_string(),
+                },
+                Some(w) => engine_label(engine_kind(w.workload)).to_string(),
+                None => engine_label(open_kind).to_string(),
+            };
+            let state_part = match &m.state_detail {
+                Some(d) => format!("{} ({d})", m.state),
+                None => m.state.to_string(),
+            };
+            let model_label = match m.state {
+                "Serving" => "Verified model  ",
+                "Configured" => "Configured model  ",
+                _ => "Model    ",
+            };
+            let mut detail_lines = vec![
+                Line::raw(format!("{}{service_part} · {engine_part} · {state_part}", m.host)),
+                Line::raw(format!("{model_label}{}", m.id)),
+            ];
+            match &m.evidence {
+                ModelEvidence::Strata { weights, pack, configs, workloads } => {
+                    let mut v = format!("Variant  {weights}");
+                    if let Some(p) = pack {
+                        v.push_str(&format!(" · pack {p}"));
+                    }
+                    detail_lines.push(Line::raw(v));
+                    if workloads.is_empty() {
+                        let missing = if configs.is_empty() {
+                            "no launch config or service"
+                        } else {
+                            "no launch service for this config"
+                        };
+                        detail_lines.push(Line::styled(format!("Missing  {missing}"), STALE));
+                    }
+                }
+                ModelEvidence::Preset { alias, linked, missing } => {
+                    detail_lines.push(Line::raw(format!("Preset   {alias}")));
+                    if !linked {
+                        detail_lines.push(Line::styled(
+                            format!(
+                                "Missing  {}",
+                                missing.as_deref().unwrap_or("no linked launch service")
+                            ),
+                            STALE,
+                        ));
+                    }
+                }
+                ModelEvidence::Catalog { source, path, store } => {
+                    let mut ev = "Evidence catalog record only".to_string();
+                    if let Some(p) = path {
+                        ev.push_str(&format!(" · path {p}"));
+                    } else if let Some(s) = source {
+                        ev.push_str(&format!(" · source {s}"));
+                    }
+                    if let Some(st) = store {
+                        ev.push_str(&format!(" · store {st}"));
+                    }
+                    detail_lines.push(Line::styled(ev, DIM));
+                    detail_lines.push(Line::styled("Missing  no launch service or workload configured", STALE));
+                }
+                ModelEvidence::Service => {}
+            }
+            let also_on = app.other_engine_targets(open_kind, &m.id);
+            if !also_on.is_empty() {
+                let formatted: Vec<String> = also_on
+                    .iter()
+                    .map(|(eng, host, _svc)| format!("{eng} ({host})"))
+                    .collect();
+                detail_lines.push(Line::styled(format!("Also on  {}", formatted.join(", ")), DIM));
+            }
+            let detail = Paragraph::new(detail_lines)
+                .wrap(Wrap { trim: false })
+                .block(Block::default().borders(Borders::TOP));
+            let height = detail.line_count(area.width).min(usize::from(area.height / 2).max(4)) as u16;
             let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).split(area);
             list_area = parts[0];
             f.render_widget(detail, parts[1]);
         }
+    } else if let Some(HostRow::Service(row)) = selected {
+        let w = row.workload;
+        let identity = format!("{} / {} · {} · {}", row.host, w.name, w.process, w.readiness);
+        let detail = Paragraph::new(identity)
+            .wrap(Wrap { trim: false })
+            .block(Block::default().borders(Borders::TOP));
+        let height = detail.line_count(area.width).min(usize::from(area.height / 2)) as u16;
+        let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).split(area);
+        list_area = parts[0];
+        f.render_widget(detail, parts[1]);
     }
     let mut state = ListState::default().with_selected(highlight);
-    f.render_stateful_widget(List::new(items).block(boxed(title)).highlight_style(SEL), list_area, &mut state);
+    f.render_stateful_widget(
+        List::new(items).block(boxed(title)).highlight_style(SEL),
+        list_area,
+        &mut state,
+    );
 }
 
 // ---- Run ----------------------------------------------------------------
@@ -1467,14 +1792,64 @@ pub fn plan_lines(p: &PlanResponse, host: &str) -> Vec<Line<'static>> {
 
 fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
     let (title, lines): (String, Vec<Line>) = match m {
+        Modal::Download(_) => return, // Drawn full-screen with the shared GGUF picker.
         Modal::ModelInfo { model, host, service } => {
+            use crate::app::serving::ServingMetricsState;
+            use llmctl_client::wire::MetricsScope;
+
             let state = app.inspected_state(host, service, model)
                 .unwrap_or_else(|| "Current model state unavailable".into());
-            (" Model information · read only ".into(), vec![
-                Line::styled(model.clone(), BOLD), Line::raw(format!("Host  {host}")),
-                Line::raw(format!("Service  {service}")), Line::raw(format!("State  {state}")),
-                Line::styled("Esc / Enter back", DIM),
-            ])
+            let mut lines = vec![
+                Line::styled(model.clone(), BOLD),
+                Line::raw(format!("Host  {host}")),
+                Line::raw(format!("Service  {service}")),
+                Line::raw(format!("State  {state}")),
+            ];
+            let metrics = app.serving_metrics.as_ref().filter(|m| {
+                m.key.host == *host && m.key.service == *service && m.key.model == *model
+            });
+            match metrics.map(|m| &m.state) {
+                Some(ServingMetricsState::Loading) => {
+                    lines.push(Line::styled("Active slots  checking…", DIM));
+                    lines.push(Line::styled("Average generation  checking…", DIM));
+                }
+                Some(ServingMetricsState::Unavailable(reason)) => {
+                    lines.push(Line::styled(format!("Active slots  — ({reason})"), DIM));
+                    lines.push(Line::styled(format!("Average generation  — ({reason})"), DIM));
+                }
+                Some(ServingMetricsState::Sample(resp)) => {
+                    let missing_why = resp
+                        .reason
+                        .as_deref()
+                        .unwrap_or("unavailable");
+                    let slots_str = match resp.active_slots {
+                        Some(n) => n.to_string(),
+                        None => format!("— ({missing_why})"),
+                    };
+                    let gen_str = match resp.avg_gen_tok_s {
+                        Some(v) if (v - v.round()).abs() < 0.05 => format!("{:.0} tok/s", v),
+                        Some(v) => format!("{:.1} tok/s", v),
+                        None => format!("— ({missing_why})"),
+                    };
+                    lines.push(Line::raw(format!("Active slots  {slots_str}")));
+                    lines.push(Line::raw(format!("Average generation  {gen_str}")));
+                    let scope_label = match resp.scope {
+                        Some(MetricsScope::Service) => "Entire service",
+                        Some(MetricsScope::Model) => "Model backend",
+                        None => "Unavailable",
+                    };
+                    lines.push(Line::styled(
+                        format!("Scope  {scope_label} · sampled {}", app.ago(resp.sampled_at)),
+                        DIM,
+                    ));
+                }
+                None => {
+                    lines.push(Line::styled("Active slots  — (unavailable)", DIM));
+                    lines.push(Line::styled("Average generation  — (unavailable)", DIM));
+                }
+            }
+            lines.push(Line::styled("Esc / Enter back", DIM));
+            (" Model information · read only ".into(), lines)
         }
         Modal::AuditDetail { host, event } => (
             " Audit event · PgUp/PgDn scroll · Esc back ".into(),
@@ -1489,8 +1864,8 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
         Modal::Help => (
             format!(" Help · {} ", app.screen.title()),
             vec![
-                Line::raw("h Serving · / Find a model from Serving · d Hosts · w Run · o Operations"),
-                Line::raw("l Logs · g GPUs/memory · m Catalog · a Audit"),
+                Line::raw("d Engines · h Serving · w Run · o Operations · l Logs"),
+                Line::raw("g GPUs/memory · m Catalog · a Audit · / Filter models"),
                 Line::styled("Available here", BOLD),
                 Line::raw(action_hints(app)),
                 Line::raw("r refresh · q quit · any key closes help"),
@@ -1691,6 +2066,9 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                             WatchStatus::Retrying(e) => Line::styled(format!("Last known status · retrying: {e}"), STALE),
                             WatchStatus::Expired => Line::styled("Updates paused after 30 min offline. Esc, then o for Operations.", STALE),
                         });
+                    }
+                    if *kind == llmctl_core::OpKind::Acquire && op.status == llmctl_client::wire::OpStatus::Succeeded {
+                        l.push(Line::styled(format!("Downloaded to {host}"), GOOD));
                     }
                     l.extend(op_detail(app, host, op, app.preview_details));
                 }

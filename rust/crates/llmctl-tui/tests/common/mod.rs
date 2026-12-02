@@ -14,11 +14,13 @@ use llmctl_client::catalog::{
 };
 use llmctl_client::llamacpp::{RouterLoadRequest, RouterLoadResponse};
 use llmctl_client::wire::{
+    AcquireSelectedRequest, AcquireSelectedResponse, HfGgufListResponse, StoresResponse, StoreView,
     AdmitRequest, AdmitResponse, AuditFinding, AuditResponse, EngineReport, GpuOccupantView,
     GpuView, HealthResponse, LaneLogsRequest, LaneLogsResponse, LaneMemoryResponse,
-    LaneStatusResponse, LaneSummary, LogEntry, LogSource, LogsRequest, LogsResponse, OpStatus,
-    OperationListResponse, OperationView, PhaseStatus, PhaseView, PlanRequest, PlanResponse,
-    StatusResponse, VramRecordView, VramResponse, WorkloadView,
+    LaneStatusResponse, LaneSummary, LaneSwapResponse, LogEntry, LogSource, LogsRequest,
+    LogsResponse, OpStatus, OperationListResponse, OperationView, PhaseStatus, PhaseView,
+    PlanRequest, PlanResponse, StatusResponse, VramRecordView, VramResponse,
+    WorkloadMetricsResponse, WorkloadView,
 };
 use llmctl_core::{GpuId, HostId, OpKind, OperationId, Plan, PlanStep, UnitName, WorkloadName};
 use llmctl_tui::api::{AgentApi, ApiErr, BoxFut};
@@ -204,6 +206,18 @@ pub struct Fake {
     pub catalog: Mutex<Vec<CatalogModel>>,
     /// Weights the scan finds (record None = not cataloged).
     pub scan_found: Mutex<Vec<ScanFound>>,
+    /// Optional real SwapConfig used by `lanes_swap_preview` (calls `predict_swap`).
+    pub lane_preview_config: Mutex<Option<llmctl_core::swap::SwapConfig>>,
+    /// Force `lanes_swap_preview` to return this error.
+    pub lane_preview_error: Mutex<Option<ApiErr>>,
+    /// Value for `LaneSwapResponse::running_checked` (`None` simulates an older agent).
+    pub lane_preview_checked: Mutex<Option<bool>>,
+    /// Per-lane delay for `lanes_swap_preview` (for out-of-order response tests).
+    pub lane_preview_delays: Mutex<BTreeMap<String, Duration>>,
+    /// Canned responses for `workload_metrics`, keyed by `(workload, model)`.
+    pub metrics: Mutex<BTreeMap<(String, String), Result<WorkloadMetricsResponse, ApiErr>>>,
+    /// Per-`(workload, model)` delay for `workload_metrics` (for switch-during-pending-read tests).
+    pub metrics_delays: Mutex<BTreeMap<(String, String), Duration>>,
 }
 
 #[derive(Clone)]
@@ -238,6 +252,12 @@ impl Fake {
             preset_profile: Mutex::new(Some(String::new())),
             catalog: Mutex::new(Vec::new()),
             scan_found: Mutex::new(Vec::new()),
+            lane_preview_config: Mutex::new(None),
+            lane_preview_error: Mutex::new(None),
+            lane_preview_checked: Mutex::new(Some(true)),
+            lane_preview_delays: Mutex::new(BTreeMap::new()),
+            metrics: Mutex::new(BTreeMap::new()),
+            metrics_delays: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -270,6 +290,41 @@ macro_rules! fake {
 }
 
 impl AgentApi for Fake {
+    fn stores(&self) -> BoxFut<'_, StoresResponse> {
+        fake!(self, "stores".into(), Ok(StoresResponse {
+            host: self.host.clone(),
+            stores: ["ollama", "directory", "hf_cache"].map(|kind| StoreView {
+                name: kind.into(), kind: kind.into(), path: format!("/{kind}"),
+                reserve_gib: 2, workload: None, exists: true, free_bytes: Some(1024),
+            }).into(),
+        }))
+    }
+
+    fn gguf_listing(&self, source: String) -> BoxFut<'_, HfGgufListResponse> {
+        fake!(self, format!("listing {source}"), Ok(HfGgufListResponse {
+            repo: "org/demo".into(), revision: "a".repeat(40),
+            files: vec![llmctl_core::gguf::GgufFile { path: "weights-Q4.gguf".into(), size_bytes: 128 }],
+        }))
+    }
+
+    fn acquire_selected(&self, req: AcquireSelectedRequest) -> BoxFut<'_, AcquireSelectedResponse> {
+        fake!(self, format!("acquire-selected {}", serde_json::to_string(&req).unwrap()), {
+            let workload = req.for_workload.unwrap();
+            let operation = req.idempotency_key.map(|key| {
+                let mut download = op("test-download", OpKind::Acquire, &workload, OpStatus::Executing, &[]);
+                download.idempotency_key = key;
+                self.ops.lock().unwrap().push(download.clone());
+                download
+            });
+            Ok(AcquireSelectedResponse {
+                repo: "org/demo".into(), revision: req.revision, files: req.files,
+                path: format!("/{}", req.store), destination: format!("/{}/demo", req.store),
+                workload, store: req.store, total_bytes: Some(128), need_bytes: Some(64),
+                free_bytes: 1024, reserve_gib: 0, command: vec![], operation, replayed: false,
+            })
+        })
+    }
+
     fn health(&self) -> BoxFut<'_, HealthResponse> {
         fake!(self, "health".into(), Ok(HealthResponse {
             protocol: 1,
@@ -416,6 +471,58 @@ impl AgentApi for Fake {
             Ok(self.lanes.lock().unwrap().clone().map(|l| l.running).unwrap_or_default())
         })
     }
+    fn lanes_swap_preview(&self, workload: String, lane: String) -> BoxFut<'_, LaneSwapResponse> {
+        Box::pin(async move {
+            self.pause().await;
+            let extra_delay = self.lane_preview_delays.lock().unwrap().get(&lane).copied();
+            if let Some(d) = extra_delay {
+                tokio::time::sleep(d).await;
+            }
+            self.log(format!("lanes-swap-preview {workload} {lane}"));
+            if let Some(err) = self.lane_preview_error.lock().unwrap().clone() {
+                return Err(err);
+            }
+            let running = self.lanes.lock().unwrap().clone().map(|l| l.running).unwrap_or_default();
+            let running_checked = *self.lane_preview_checked.lock().unwrap();
+            if let Some(cfg) = self.lane_preview_config.lock().unwrap().clone() {
+                let p = llmctl_core::swap::predict_swap(&cfg, &lane, &running)
+                    .map_err(|e| ApiErr::api("lanes_refused", e))?;
+                return Ok(LaneSwapResponse {
+                    workload,
+                    lane,
+                    running,
+                    evicts: p.evicts,
+                    set: p.set,
+                    cost: p.cost,
+                    already_loaded: p.already_loaded,
+                    operation: None,
+                    replayed: false,
+                    unload: false,
+                    running_checked,
+                });
+            }
+            let already_loaded = running.iter().any(|r| r == &lane);
+            let evicts = if already_loaded {
+                Vec::new()
+            } else {
+                running.iter().filter(|r| *r != &lane).cloned().collect()
+            };
+            let cost = evicts.len() as i64;
+            Ok(LaneSwapResponse {
+                workload,
+                lane,
+                running,
+                evicts,
+                set: String::new(),
+                cost,
+                already_loaded,
+                operation: None,
+                replayed: false,
+                unload: false,
+                running_checked,
+            })
+        })
+    }
     fn engine_report(&self, workload: String) -> BoxFut<'_, EngineReport> {
         fake!(self, format!("engine {workload}"), {
             self.engines
@@ -425,6 +532,40 @@ impl AgentApi for Fake {
                 .find(|e| e.workload == workload)
                 .cloned()
                 .ok_or_else(|| ApiErr::api("unsupported", "no engine report"))
+        })
+    }
+    fn workload_metrics(&self, workload: String, model: String) -> BoxFut<'_, WorkloadMetricsResponse> {
+        Box::pin(async move {
+            self.pause().await;
+            let extra = self
+                .metrics_delays
+                .lock()
+                .unwrap()
+                .get(&(workload.clone(), model.clone()))
+                .copied();
+            if let Some(d) = extra {
+                tokio::time::sleep(d).await;
+            }
+            self.log(format!("metrics {workload} {model}"));
+            if let Some(res) = self
+                .metrics
+                .lock()
+                .unwrap()
+                .get(&(workload.clone(), model.clone()))
+                .cloned()
+            {
+                return res;
+            }
+            Ok(WorkloadMetricsResponse {
+                workload,
+                model,
+                available: false,
+                scope: None,
+                active_slots: None,
+                avg_gen_tok_s: None,
+                reason: Some("unavailable".into()),
+                sampled_at: t0(),
+            })
         })
     }
     fn router_model(&self, req: RouterLoadRequest) -> BoxFut<'_, RouterLoadResponse> {

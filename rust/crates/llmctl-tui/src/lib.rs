@@ -14,6 +14,7 @@
 pub mod api;
 pub mod app;
 pub mod fleet;
+pub mod gguf_picker;
 pub mod search;
 pub mod ui;
 pub mod worker;
@@ -51,7 +52,10 @@ pub struct Runner<B: Backend> {
 
 fn kind_of_req(r: &Request) -> &'static str {
     match r {
+        Request::Download { .. } => "download",
         Request::EngineModels { .. } => "engine models",
+        Request::LaneSwapPreview { .. } => "lane preview",
+        Request::WorkloadMetrics { .. } => "metrics",
         Request::RefreshHosts { .. } => "hosts",
         Request::RefreshOps { .. } => "ops",
         Request::RefreshAudit { .. } => "audit",
@@ -75,9 +79,12 @@ fn kind_of_req(r: &Request) -> &'static str {
 
 fn kind_of_msg(m: &Msg) -> &'static str {
     match m {
+        Msg::Download { .. } => "download",
         Msg::Hosts(_) => "host",
         Msg::ServiceModels { .. } => "model discovery",
         Msg::EngineModels { .. } => "engine models",
+        Msg::LaneSwapPreview { .. } => "lane preview",
+        Msg::WorkloadMetrics { .. } => "metrics",
         Msg::HostsDone => "hosts",
         Msg::Ops(_) => "ops",
         Msg::Audit(_) => "audit",

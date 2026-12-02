@@ -12,8 +12,8 @@ use llmctl_client::catalog::{
     CatalogListResponse, CatalogModel, PresetListResponse, PresetSummary, ScanFound, ScanResponse, StrataVariant,
 };
 use llmctl_client::wire::{
-    AuditFinding, EngineReport, LogEntry, LogSource, OpStatus, OperationView, PlanResponse,
-    ProfileRequest, VramResponse, WorkloadView,
+    AuditFinding, EngineReport, LaneSwapResponse, LogEntry, LogSource, OpStatus, OperationView,
+    PlanResponse, ProfileRequest, VramResponse, WorkloadMetricsResponse, WorkloadView,
 };
 use llmctl_core::OpKind;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -22,11 +22,14 @@ use crate::api::ApiErr;
 use crate::fleet::HostSnapshot;
 use crate::search::{catalog_key, run_key, Browse};
 
+#[path = "download.rs"]
+pub mod download;
+
 #[path = "hosts.rs"]
 pub mod hosts;
 
 #[path = "serving.rs"]
-pub(crate) mod serving;
+pub mod serving;
 
 #[path = "navigation.rs"]
 mod navigation;
@@ -41,6 +44,8 @@ pub const AUDIT_EVERY: Duration = Duration::from_secs(30);
 pub const PRESETS_EVERY: Duration = Duration::from_secs(30);
 pub const CATALOG_EVERY: Duration = Duration::from_secs(30);
 pub const LOGS_FOLLOW_EVERY: Duration = Duration::from_secs(1);
+/// How often Serving model metrics refresh while the inspect modal is open.
+pub const METRICS_EVERY: Duration = Duration::from_secs(2);
 /// An unreachable host is asked again on its own at most this often:
 /// every ssh attempt can wake a sleeping Mac (DarkWake), and each costs a
 /// full status timeout. `r` asks at once.
@@ -62,8 +67,8 @@ pub enum Screen {
 
 impl Screen {
     pub const ALL: [Screen; 8] = [
-        Screen::Serving,
         Screen::Hosts,
+        Screen::Serving,
         Screen::Run,
         Screen::Ops,
         Screen::Logs,
@@ -88,7 +93,7 @@ impl Screen {
     pub fn title(self) -> &'static str {
         match self {
             Screen::Serving => "Serving",
-            Screen::Hosts => "Hosts",
+            Screen::Hosts => "Engines",
             Screen::Run => "Run",
             Screen::Ops => "Operations",
             Screen::Logs => "Logs",
@@ -124,8 +129,26 @@ impl LogTarget {
 /// Work for the worker. Every variant is one bounded agent conversation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
+    Download { attempt: u64, host: String, action: download::DownloadRequest },
     Unload { attempt: u64, host: String, workload: String, model: String, dry_run: bool },
-    EngineModels { generation: u64, host: String, kind: String, services: Vec<String> },
+    EngineModels {
+        generation: u64,
+        kind: String,
+        /// Reachable hosts reporting `kind`, each with `(service_name, service_kind)` for model servers.
+        hosts: Vec<(String, Vec<(String, String)>)>,
+    },
+    LaneSwapPreview {
+        generation: u64,
+        host: String,
+        workload: String,
+        lane: String,
+    },
+    WorkloadMetrics {
+        generation: u64,
+        host: String,
+        service: String,
+        model: String,
+    },
     /// The bounded multi-host status call; `skip` = unreachable hosts not
     /// due for another try (their snapshot stays as it is).
     RefreshHosts { skip: Vec<String>, discover: bool },
@@ -222,9 +245,24 @@ pub enum LogPage {
 /// Answers from the worker.
 #[derive(Debug, Clone)]
 pub enum Msg {
+    Download { attempt: u64, result: download::DownloadReply },
     UnloadPlanned { attempt: u64, result: Result<llmctl_client::llamacpp::RouterLoadResponse, ApiErr> },
     UnloadSkipped { attempt: u64, reason: String },
-    EngineModels { generation: u64, inventory: hosts::EngineInventory },
+    EngineModels { generation: u64, kind: String, inventory: hosts::EngineInventory },
+    LaneSwapPreview {
+        generation: u64,
+        host: String,
+        workload: String,
+        lane: String,
+        result: Result<LaneSwapResponse, ApiErr>,
+    },
+    WorkloadMetrics {
+        generation: u64,
+        host: String,
+        service: String,
+        model: String,
+        result: Result<WorkloadMetricsResponse, ApiErr>,
+    },
     /// Snapshots as they land: one host's answer (or timeout) at a time, so
     /// a sleeping host never holds back the others.
     Hosts(Vec<HostSnapshot>),
@@ -308,6 +346,7 @@ impl From<Result<PlanResponse, ApiErr>> for PreviewPlan {
 
 #[derive(Debug, Clone)]
 pub enum Modal {
+    Download(Box<download::Download>),
     Unload { attempt: u64, host: String, workload: String, model: String, plan: Option<Result<llmctl_client::llamacpp::RouterLoadResponse, ApiErr>> },
     ModelInfo { model: String, host: String, service: String },
     Help,
@@ -450,11 +489,16 @@ pub struct App {
     pub serving_sel: usize,
     pub serving_scroll: std::cell::Cell<u16>,
     pub service_models: BTreeMap<String, BTreeMap<String, hosts::ModelList>>,
-    pub open_engine: Option<(String, String)>,
+    pub open_engine: Option<String>,
+    pub engine_query: String,
     engine_generation: u64,
     engine_initial_selection: bool,
     engine_requested: Option<Instant>,
     pub engine_inventory: Option<hosts::EngineInventory>,
+    pub lane_preview: Option<hosts::LanePreview>,
+    lane_preview_generation: u64,
+    pub serving_metrics: Option<serving::ServingMetrics>,
+    serving_metrics_generation: u64,
     pub run_sel: usize,
     pub browse: Browse,
     pub query: String,
@@ -504,7 +548,7 @@ pub struct App {
 impl App {
     pub fn new(host_order: Vec<String>, read_only: bool) -> Self {
         Self {
-            screen: Screen::Serving,
+            screen: Screen::Hosts,
             now: Utc::now(),
             local_time: true,
             read_only,
@@ -516,10 +560,15 @@ impl App {
             serving_scroll: Default::default(),
             service_models: BTreeMap::new(),
             open_engine: None,
+            engine_query: String::new(),
             engine_generation: 0,
             engine_initial_selection: false,
             engine_requested: None,
             engine_inventory: None,
+            lane_preview: None,
+            lane_preview_generation: 0,
+            serving_metrics: None,
+            serving_metrics_generation: 0,
             run_sel: 0,
             browse: Browse::Models,
             query: String::new(),
@@ -734,6 +783,11 @@ impl App {
 
     // ---- time ---------------------------------------------------------------
 
+    /// True while a host status refresh is in flight.
+    pub fn hosts_refresh_in_flight(&self) -> bool {
+        self.hosts_pace.in_flight()
+    }
+
     /// Periodic work for the shown screen. Called by the loop on every
     /// pass; returns at most one request per kind, never while the same
     /// kind is still in flight.
@@ -745,6 +799,9 @@ impl App {
         if self.hosts.is_empty() {
             // Nothing else can be asked before the first status answer.
             return out;
+        }
+        if let Some(req) = self.poll_serving_metrics(now) {
+            out.push(req);
         }
         match self.screen {
             Screen::Hosts if self.open_engine.is_some() && self.engine_requested.is_none_or(|t| now.duration_since(t) >= CATALOG_EVERY) => {
@@ -871,7 +928,10 @@ impl App {
             out.push(self.presets_request(now));
         }
         match self.screen {
-            Screen::Hosts => out.extend(self.request_engine_models(now)),
+            Screen::Hosts => {
+                out.extend(self.request_engine_models(now));
+                out.extend(self.sync_lane_preview(true));
+            }
             Screen::Ops if !self.ops_pace.in_flight() => out.push(self.ops_request(now)),
             Screen::Audit if !self.audit_pace.in_flight() => out.push(self.audit_request(now)),
             Screen::Gpu if !self.gpu_pace.in_flight() => out.push(self.gpu_request(now)),
@@ -928,6 +988,9 @@ impl App {
 
     fn on_enter(&mut self, now: Instant) -> Vec<Request> {
         let mut out = Vec::new();
+        if self.screen != Screen::Hosts {
+            self.clear_lane_preview();
+        }
         if self.hosts.is_empty() {
             return out;
         }
@@ -935,10 +998,23 @@ impl App {
             out.push(self.presets_request(now));
         }
         match self.screen {
+            Screen::Hosts => out.extend(self.sync_lane_preview(false)),
+            Screen::Serving => {
+                if !self.hosts_pace.in_flight() && self.service_models.is_empty() {
+                    out.push(self.hosts_request(now, false));
+                }
+            }
             Screen::Ops if !self.ops_pace.in_flight() => out.push(self.ops_request(now)),
             Screen::Audit if !self.audit_pace.in_flight() => out.push(self.audit_request(now)),
             Screen::Gpu if !self.gpu_pace.in_flight() => out.push(self.gpu_request(now)),
-            Screen::Run if !self.presets_pace.in_flight() => out.push(self.presets_request(now)),
+            Screen::Run => {
+                if !self.hosts_pace.in_flight() && self.service_models.is_empty() {
+                    out.push(self.hosts_request(now, false));
+                }
+                if !self.presets_pace.in_flight() {
+                    out.push(self.presets_request(now));
+                }
+            }
             Screen::Catalog if !self.catalog_pace.in_flight() => out.push(self.catalog_request(now)),
             _ => {}
         }
@@ -951,10 +1027,7 @@ impl App {
             matches!(key.code, KeyCode::Down | KeyCode::Char('j')),
         );
         match self.screen {
-            Screen::Serving => {
-                self.serving_key(key.code);
-                Vec::new()
-            }
+            Screen::Serving => self.serving_key(key.code, now),
             Screen::Hosts => self.host_key(key.code, now),
             Screen::Run => {
                 let n = self.run_rows().len();
@@ -1224,12 +1297,22 @@ impl App {
             return Vec::new();
         }
         let (host, alias) = (host.to_string(), alias.to_string());
-        self.selected_model = self.all_run_rows().iter().find_map(|r| match r {
-            RunRow::Preset { host: h, preset, .. } if *h == host && preset.alias == alias => {
-                Some(preset.served_name.clone())
-            }
-            _ => None,
-        });
+        self.selected_model = self
+            .all_run_rows()
+            .iter()
+            .find_map(|r| match r {
+                RunRow::Preset { host: h, preset, .. } if *h == host && preset.alias == alias => {
+                    Some(preset.served_name.clone())
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                self.engine_inventory
+                    .as_ref()
+                    .and_then(|inv| inv.hosts.get(&host))
+                    .and_then(|h| h.presets.iter().find(|p| p.alias == alias))
+                    .map(|p| p.served_name.clone())
+            });
         self.preview_generation += 1;
         self.preview_details = false;
         self.preview_scroll = 0;
@@ -1363,6 +1446,7 @@ impl App {
         let yes = matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y'));
         let no = matches!(key.code, KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q'));
         match self.modal.take() {
+            Some(Modal::Download(dialog)) => self.download_key(dialog, key),
             None => Vec::new(),
             Some(Modal::Unload { attempt, host, workload, model, plan }) => {
                 if no {
@@ -1379,7 +1463,11 @@ impl App {
                 Vec::new()
             }
             Some(m @ Modal::ModelInfo { .. }) => {
-                if !(no || key.code == KeyCode::Enter) { self.modal = Some(m); }
+                if no || key.code == KeyCode::Enter {
+                    self.clear_serving_metrics();
+                } else {
+                    self.modal = Some(m);
+                }
                 Vec::new()
             }
             Some(Modal::Help) => Vec::new(),
@@ -1563,8 +1651,9 @@ impl App {
         let old_serving = serving(self);
         let old = (hosts(self), runs(self), cats(self), models(self));
         let sels = (self.hosts_sel, self.run_sel, self.catalog_sel, self.model_sel);
-        let initial_models = self.engine_initial_selection && matches!(&msg, Msg::EngineModels { generation, .. } if *generation == self.engine_generation);
-        let requests = self.apply_msg(msg, now);
+        let initial_models = self.engine_initial_selection
+            && matches!(&msg, Msg::EngineModels { generation, kind, .. } if *generation == self.engine_generation && self.open_engine.as_deref() == Some(kind.as_str()));
+        let mut requests = self.apply_msg(msg, now);
         let new_serving = serving(self);
         let selected_was_notice = old_serving.get(self.serving_sel).is_some_and(|k| k.2.is_none());
         let first_model = new_serving.iter().position(|k| k.2.is_some());
@@ -1581,6 +1670,7 @@ impl App {
             self.hosts_sel = 0;
             self.engine_initial_selection = false;
         }
+        requests.extend(self.sync_lane_preview(false));
         self.run_sel = restore(&old.1, sels.1, &runs(self));
         self.catalog_sel = restore(&old.2, sels.2, &cats(self));
         self.model_sel = restore(&old.3, sels.3, &models(self));
@@ -1600,9 +1690,72 @@ impl App {
 
     fn apply_msg(&mut self, msg: Msg, now: Instant) -> Vec<Request> {
         match msg {
-            Msg::EngineModels { generation, inventory } => {
-                if self.open_engine.is_some() && generation == self.engine_generation {
+            Msg::Download { attempt, result } => {
+                if let Some(Modal::Download(dialog)) = &mut self.modal {
+                    if dialog.attempt == attempt { dialog.receive(result); }
+                }
+                Vec::new()
+            }
+            Msg::EngineModels { generation, kind, inventory } => {
+                if self.open_engine.as_deref() == Some(kind.as_str())
+                    && generation == self.engine_generation
+                {
                     self.engine_inventory = Some(inventory);
+                }
+                Vec::new()
+            }
+            Msg::LaneSwapPreview { generation, host, workload, lane, result } => {
+                if self.screen == Screen::Hosts {
+                    if let Some(preview) = &mut self.lane_preview {
+                        if preview.key.generation == generation
+                            && preview.key.host == host
+                            && preview.key.workload == workload
+                            && preview.key.lane == lane
+                        {
+                            preview.state = match result {
+                                Ok(resp) if resp.running_checked == Some(true) => {
+                                    hosts::LanePreviewState::Ready(resp)
+                                }
+                                Ok(_) => hosts::LanePreviewState::Unavailable(
+                                    "preview unavailable on this agent".into(),
+                                ),
+                                Err(e) if e.is_route_not_found() => {
+                                    hosts::LanePreviewState::Unavailable(
+                                        "preview unavailable on this agent".into(),
+                                    )
+                                }
+                                Err(e) => hosts::LanePreviewState::Unavailable(e.message),
+                            };
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            Msg::WorkloadMetrics { generation, host, service, model, result } => {
+                let open_matches = matches!(
+                    &self.modal,
+                    Some(Modal::ModelInfo { host: mh, service: ms, model: mm })
+                        if *mh == host && *ms == service && *mm == model
+                );
+                if open_matches {
+                    if let Some(m) = &mut self.serving_metrics {
+                        if m.key.generation == generation
+                            && m.key.host == host
+                            && m.key.service == service
+                            && m.key.model == model
+                        {
+                            m.in_flight = false;
+                            m.state = match result {
+                                Ok(resp) => serving::ServingMetricsState::Sample(resp),
+                                Err(e) if e.is_route_not_found() => {
+                                    serving::ServingMetricsState::Unavailable(
+                                        "unavailable on this agent".into(),
+                                    )
+                                }
+                                Err(e) => serving::ServingMetricsState::Unavailable(e.message),
+                            };
+                        }
+                    }
                 }
                 Vec::new()
             }
@@ -1618,14 +1771,60 @@ impl App {
             }
             Msg::Hosts(snaps) => {
                 for s in snaps {
+                    let previous = self
+                        .hosts
+                        .iter()
+                        .find(|h| h.name == s.name)
+                        .and_then(HostSnapshot::shown);
                     if s.is_stale() || !matches!(self.screen, Screen::Run | Screen::Serving) {
                         self.service_models.remove(&s.name);
                     } else if let Some(known) = self.service_models.get_mut(&s.name) {
-                        let previous = self.hosts.iter().find(|h| h.name == s.name).and_then(HostSnapshot::shown);
                         known.retain(|service, _| s.shown().into_iter().flat_map(|h| &h.workloads).any(|w| {
                             w.name == *service && !w.observation_unknown && w.process.eq_ignore_ascii_case("running")
                                 && previous.is_some_and(|old| old.workloads.iter().any(|p| p.name == *service && p.pid == w.pid && hosts::engine_kind(p) == hosts::engine_kind(w)))
                         }));
+                    }
+                    if let Some(host_inv) = self
+                        .engine_inventory
+                        .as_mut()
+                        .and_then(|inv| inv.hosts.get_mut(&s.name))
+                    {
+                        if !s.is_stale() {
+                            host_inv.services.retain(|service, list| {
+                                let Some(w) = s
+                                    .shown()
+                                    .into_iter()
+                                    .flat_map(|h| &h.workloads)
+                                    .find(|w| w.name == *service)
+                                else {
+                                    return false;
+                                };
+                                let cur_kind = hosts::engine_kind(w);
+                                let same_instance = previous.is_some_and(|old| {
+                                    old.workloads.iter().any(|p| {
+                                        p.name == *service
+                                            && p.pid == w.pid
+                                            && hosts::engine_kind(p) == cur_kind
+                                    })
+                                });
+                                let running = !w.observation_unknown
+                                    && w.process.eq_ignore_ascii_case("running");
+                                if cur_kind == "llama_swap" {
+                                    if !running || !same_instance {
+                                        list.loaded = None;
+                                    }
+                                    // Retain lane definitions as long as workload kind did not change.
+                                    previous.is_none_or(|old| {
+                                        old.workloads
+                                            .iter()
+                                            .find(|p| p.name == *service)
+                                            .is_none_or(|p| hosts::engine_kind(p) == cur_kind)
+                                    })
+                                } else {
+                                    running && same_instance
+                                }
+                            });
+                        }
                     }
                     match self.hosts.iter_mut().find(|h| h.name == s.name) {
                         Some(h) => h.replace_with(s),
@@ -1638,6 +1837,7 @@ impl App {
                 clamp(&mut self.hosts_sel, n);
                 let run_n = self.run_rows().len();
                 clamp(&mut self.run_sel, run_n);
+                self.sync_serving_metrics_on_hosts();
                 // The first answer unblocks the shown screen's own request.
                 self.on_enter_if_idle(now)
             }

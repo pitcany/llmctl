@@ -1,4 +1,4 @@
- llmctl  h Serving  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
+ llmctl  d Engines  h Serving  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
 ┌ Audit: foreign writes (1) · Changes outside llmctl · mbp2 STALE, skipped ────────────────────────────────────────────────────────┐
 │workstation  no foreign writes                                                                                                    │
 │m5           1 foreign write(s)                                                                                                   │

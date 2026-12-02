@@ -69,6 +69,56 @@ async fn fetch_json_body(port: u16, path: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Persistent loopback HTTP/1.1 connection for issuing a verification GET and
+/// follow-up GET (such as `/models` -> `/metrics`) against the exact same
+/// backend process over one TCP socket.
+pub struct Http1Conn {
+    port: u16,
+    sender: hyper::client::conn::http1::SendRequest<Empty<Bytes>>,
+    conn: tokio::task::JoinHandle<hyper::Result<()>>,
+}
+
+impl Http1Conn {
+    pub async fn connect(port: u16, timeout: Duration) -> Result<Self, ()> {
+        let fut = async {
+            let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .map_err(|_| ())?;
+            let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .map_err(|_| ())?;
+            let conn = tokio::spawn(conn);
+            Ok(Self { port, sender, conn })
+        };
+        tokio::time::timeout(timeout, fut).await.unwrap_or(Err(()))
+    }
+
+    pub async fn get(&mut self, path: &str, timeout: Duration) -> Result<(u16, Bytes), ()> {
+        let fut = async {
+            self.sender.ready().await.map_err(|_| ())?;
+            let req = hyper::Request::get(path)
+                .header(hyper::header::HOST, format!("127.0.0.1:{}", self.port))
+                .body(Empty::<Bytes>::new())
+                .map_err(|_| ())?;
+            let resp = self.sender.send_request(req).await.map_err(|_| ())?;
+            let status = resp.status().as_u16();
+            let bytes = Limited::new(resp.into_body(), MAX_MODELS_BODY)
+                .collect()
+                .await
+                .map_err(|_| ())?
+                .to_bytes();
+            Ok((status, bytes))
+        };
+        tokio::time::timeout(timeout, fut).await.unwrap_or(Err(()))
+    }
+}
+
+impl Drop for Http1Conn {
+    fn drop(&mut self) {
+        self.conn.abort();
+    }
+}
+
 /// One HTTP/1.1 request to `127.0.0.1:<port>` with an optional JSON body:
 /// the response status and (size-capped) body, or `Err(())` for any
 /// transport failure. The engine protocols (M4b) build on this.

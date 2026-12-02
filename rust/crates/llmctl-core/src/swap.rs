@@ -1389,7 +1389,7 @@ pub struct SwapPrediction {
 /// Refuse a prediction when native configuration selects semantics this
 /// compatibility predictor does not implement. Import and round-trip remain
 /// lossless for these fields; preserving YAML is not proof of its behavior.
-fn require_supported_prediction(cfg: &SwapConfig) -> Result<(), String> {
+pub fn require_supported_prediction(cfg: &SwapConfig) -> Result<(), String> {
     for (key, _) in &cfg.globals {
         if matches!(key.as_str(), "groups" | "routing" | "selectors" | "profiles" | "capacity") {
             return Err(format!(
