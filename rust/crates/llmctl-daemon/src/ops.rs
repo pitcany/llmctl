@@ -989,6 +989,46 @@ impl OpManager {
         Ok(())
     }
 
+    /// Fast-path idempotency lookup before running expensive preflight checks
+    /// (such as remote HF metadata/dry-run probes or disk-space checks).
+    /// Returns `Ok(Some(Replayed))` on matching key + fingerprint,
+    /// `Err(IdempotencyConflict)` on same key + different fingerprint, or
+    /// `Ok(None)` when the key has not been admitted yet.
+    pub async fn check_idempotency(
+        &self,
+        params: &AdmitParams,
+    ) -> Result<Option<AdmitOutcome>, OpsError> {
+        if params.protocol != PROTOCOL_VERSION {
+            return Err(OpsError::ProtocolMismatch {
+                got: params.protocol,
+                supported: vec![PROTOCOL_VERSION],
+            });
+        }
+        let key = llmctl_core::IdempotencyKey::new(&params.idempotency_key)
+            .map_err(|e| OpsError::Invalid(e.to_string()))?;
+        let _name =
+            WorkloadName::new(&params.workload).map_err(|e| OpsError::Invalid(e.to_string()))?;
+        if self.protected_socket.is_some() {
+            return Err(OpsError::Unsupported(
+                "this host delegates mutations to protected native transactions".into(),
+            ));
+        }
+        let fingerprint = params.fingerprint();
+        let _guard = self.admit_lock.lock().await;
+        if let Some(existing) = self.db.find_by_key(key.as_str()).await? {
+            if existing.request_fingerprint.as_deref() == Some(fingerprint.as_str()) {
+                return Ok(Some(AdmitOutcome::Replayed(existing)));
+            }
+            return Err(OpsError::IdempotencyConflict {
+                key: params.idempotency_key.clone(),
+                existing: existing.id.to_string(),
+                existing_kind: existing.kind,
+                existing_workload: existing.workload.to_string(),
+            });
+        }
+        Ok(None)
+    }
+
     pub async fn admit(self: &Arc<Self>, params: AdmitParams) -> Result<AdmitOutcome, OpsError> {
         if params.protocol != PROTOCOL_VERSION {
             return Err(OpsError::ProtocolMismatch {

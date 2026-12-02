@@ -120,6 +120,16 @@ impl App {
             return Some(state);
         }
         if model_server(engine_kind(workload)) {
+            if workload.observation_unknown {
+                return Some("Unknown · observation unavailable".into());
+            }
+            if !workload.process.eq_ignore_ascii_case("running") {
+                return Some(if workload.process.eq_ignore_ascii_case("stopped") {
+                    "Configured · service stopped".into()
+                } else {
+                    "Unknown · service state unknown".into()
+                });
+            }
             if let Some(list) = self
                 .engine_inventory
                 .as_ref()

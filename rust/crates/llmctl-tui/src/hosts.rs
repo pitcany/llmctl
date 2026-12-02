@@ -45,6 +45,12 @@ pub enum LanePreviewState {
 pub struct LanePreview {
     pub key: LanePreviewKey,
     pub state: LanePreviewState,
+    /// True when this preview entry was recorded while the host was stale/offline
+    /// so returning online triggers a fresh read.
+    pub offline: bool,
+    /// Loaded lane list observed in engine inventory when this preview was
+    /// requested; a change invalidates the cached preview.
+    pub observed_running: Option<Vec<String>>,
 }
 
 fn known_kind(kind: &str) -> Option<&str> {
@@ -157,16 +163,32 @@ impl<'a> HostRow<'a> {
         match self {
             Self::Engine { kind, .. } => (String::new(), 0, (*kind).to_string(), None, None),
             Self::Service(row) => (row.host.to_owned(), 1, row.workload.name.clone(), None, None),
-            Self::Model(m) => (
-                m.host.to_string(),
-                2,
-                m.owner
-                    .as_ref()
-                    .map(|w| w.workload.name.clone())
-                    .unwrap_or_default(),
-                Some(m.id.clone()),
-                m.variant.clone().or_else(|| m.preset.clone()),
-            ),
+            Self::Model(m) => {
+                let discriminator = match &m.evidence {
+                    ModelEvidence::Strata { weights, pack, .. } => Some(format!(
+                        "strata:{weights}:{}",
+                        pack.as_deref().unwrap_or("")
+                    )),
+                    ModelEvidence::Catalog { source, path, store } => Some(format!(
+                        "catalog:{}:{}:{}",
+                        path.as_deref().unwrap_or(""),
+                        source.as_deref().unwrap_or(""),
+                        store.as_deref().unwrap_or("")
+                    )),
+                    ModelEvidence::Preset { alias, .. } => Some(format!("preset:{alias}")),
+                    ModelEvidence::Service => m.variant.clone().or_else(|| m.preset.clone()),
+                };
+                (
+                    m.host.to_string(),
+                    2,
+                    m.owner
+                        .as_ref()
+                        .map(|w| w.workload.name.clone())
+                        .unwrap_or_default(),
+                    Some(m.id.clone()),
+                    discriminator,
+                )
+            }
         }
     }
 }
@@ -274,6 +296,9 @@ impl App {
     ) -> Vec<(String, String, String)> {
         let mut found = std::collections::BTreeSet::new();
         for row in self.workload_rows() {
+            if row.stale {
+                continue;
+            }
             let w = row.workload;
             let svc_kind = engine_kind(w);
             let fam = engine_family(svc_kind);
@@ -313,6 +338,9 @@ impl App {
             }
         }
         for host_presets in &self.presets {
+            if self.host_stale(&host_presets.host) {
+                continue;
+            }
             let Ok(list) = &host_presets.result else {
                 continue;
             };
@@ -336,6 +364,9 @@ impl App {
         }
         if current_kind != "strata" {
             for host_cat in &self.catalog {
+                if self.host_stale(&host_cat.host) {
+                    continue;
+                }
                 let Ok(cat) = &host_cat.result else { continue };
                 for v in &cat.strata {
                     if !v.workloads.is_empty()
@@ -365,6 +396,7 @@ impl App {
                 .and_then(|inv| inv.hosts.get(host));
             let strata_variants: &[llmctl_client::catalog::StrataVariant] = if kind == "strata" {
                 host_inv
+                    .filter(|i| !i.catalog_unavailable)
                     .map(|i| i.strata.as_slice())
                     .or_else(|| {
                         self.catalog
@@ -388,6 +420,7 @@ impl App {
                 })
                 .unwrap_or(&[]);
             let host_catalog: &[llmctl_client::catalog::CatalogModel] = host_inv
+                .filter(|i| !i.catalog_unavailable)
                 .map(|i| i.catalog.as_slice())
                 .or_else(|| {
                     self.catalog
@@ -522,6 +555,16 @@ impl App {
 
             // Strata weight variants: preserve distinct (weights, pack) even when they share served_name.
             if kind == "strata" {
+                // Count how many weight variants reference the same (workload, served_name)
+                // so two weight sets sharing one workload never both claim "Serving".
+                let mut workload_served_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+                for v in strata_variants {
+                    if let Some(sn) = v.served_name.as_deref() {
+                        for wn in &v.workloads {
+                            *workload_served_counts.entry((wn.as_str(), sn)).or_default() += 1;
+                        }
+                    }
+                }
                 for v in strata_variants {
                     let id = v
                         .served_name
@@ -537,6 +580,15 @@ impl App {
                             })
                         })
                     }).flatten();
+                    let ambiguous_serving = serving_owner.is_some_and(|owner| {
+                        v.served_name.as_deref().is_some_and(|sn| {
+                            workload_served_counts
+                                .get(&(owner.workload.name.as_str(), sn))
+                                .copied()
+                                .unwrap_or(0)
+                                > 1
+                        })
+                    });
                     let configured_owner = serving_owner.or_else(|| {
                         v.workloads.iter().find_map(|wn| {
                             host_workloads.iter().find(|r| r.workload.name == *wn)
@@ -544,6 +596,11 @@ impl App {
                     });
                     let (state, state_detail) = if host_stale {
                         ("Unknown", Some("host offline".into()))
+                    } else if ambiguous_serving {
+                        (
+                            "Unknown",
+                            Some("multiple weight variants share this service".into()),
+                        )
                     } else if serving_owner.is_some() {
                         ("Serving", Some("verified ready".into()))
                     } else if configured_owner.is_some() {
@@ -802,16 +859,23 @@ impl App {
             self.clear_lane_preview();
             return Vec::new();
         };
+        let observed_running = self
+            .engine_inventory
+            .as_ref()
+            .and_then(|inv| inv.hosts.get(&host))
+            .and_then(|h| h.services.get(&workload))
+            .and_then(|m| m.loaded.clone())
+            .or_else(|| {
+                self.service_models
+                    .get(&host)
+                    .and_then(|s| s.get(&workload))
+                    .and_then(|m| m.loaded.clone())
+            });
         let same_target = self.lane_preview.as_ref().is_some_and(|p| {
             p.key.host == host && p.key.workload == workload && p.key.lane == lane
         });
         if stale {
-            if !same_target
-                || !matches!(
-                    self.lane_preview.as_ref().map(|p| &p.state),
-                    Some(LanePreviewState::Unavailable(_))
-                )
-            {
+            if !same_target || !self.lane_preview.as_ref().is_some_and(|p| p.offline) {
                 self.lane_preview_generation += 1;
                 self.lane_preview = Some(LanePreview {
                     key: LanePreviewKey {
@@ -823,11 +887,17 @@ impl App {
                     state: LanePreviewState::Unavailable(
                         "host offline · swap preview unavailable".into(),
                     ),
+                    offline: true,
+                    observed_running: None,
                 });
             }
             return Vec::new();
         }
-        if !force && same_target {
+        let still_current = same_target
+            && self.lane_preview.as_ref().is_some_and(|p| {
+                !p.offline && p.observed_running == observed_running
+            });
+        if !force && still_current {
             return Vec::new();
         }
         self.lane_preview_generation += 1;
@@ -840,6 +910,8 @@ impl App {
                 generation,
             },
             state: LanePreviewState::Loading,
+            offline: false,
+            observed_running,
         });
         vec![Request::LaneSwapPreview {
             generation,

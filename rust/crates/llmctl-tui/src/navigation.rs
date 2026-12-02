@@ -35,7 +35,7 @@ impl App {
                 self.hosts_sel = 0;
                 self.message = None;
                 self.editing = true;
-                Some(Vec::new())
+                Some(self.sync_lane_preview(false))
             }
             KeyCode::Char('/') if matches!(self.screen, Screen::Serving | Screen::Run | Screen::Catalog) => {
                 let from_serving = self.screen == Screen::Serving;

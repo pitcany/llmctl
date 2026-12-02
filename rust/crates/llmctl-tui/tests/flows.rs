@@ -270,7 +270,12 @@ async fn a_sleeping_host_shows_stale_from_the_cache_within_the_timeout() {
 
     // Other screens skip it rather than wait on it.
     r.step(key('o')).unwrap();
-    settle(&mut r, Duration::from_secs(2), "ops", |r| !r.app.ops_errors.iter().any(|_| true) && screen_text(r).contains("m5 STALE, skipped")).await;
+    settle(&mut r, Duration::from_secs(2), "ops and hosts refresh done", |r| {
+        !r.app.ops_errors.iter().any(|_| true)
+            && !r.app.hosts_refresh_in_flight()
+            && screen_text(r).contains("m5 STALE, skipped")
+    })
+    .await;
     // And the next automatic status refresh does not dial it again (a dial
     // can wake it); `r` does.
     let req = r.app.tick(Instant::now() + Duration::from_secs(6));

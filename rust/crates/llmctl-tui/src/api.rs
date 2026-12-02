@@ -25,6 +25,8 @@ use llmctl_client::{ClientError, ControlClient};
 /// TUI makes on an error code (`stale_plan`, `unknown_operation`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApiErr {
+    /// The HTTP status code returned by the agent, when known.
+    pub status: Option<u16>,
     /// The agent's machine-matchable code, when the agent answered.
     pub code: Option<String>,
     pub message: String,
@@ -36,15 +38,30 @@ pub struct ApiErr {
 
 impl ApiErr {
     pub fn transport(message: impl Into<String>) -> Self {
-        Self { code: None, message: message.into(), details: None, transport: true }
+        Self { status: None, code: None, message: message.into(), details: None, transport: true }
     }
 
     pub fn api(code: &str, message: impl Into<String>) -> Self {
-        Self { code: Some(code.into()), message: message.into(), details: None, transport: false }
+        Self {
+            status: None,
+            code: Some(code.into()),
+            message: message.into(),
+            details: None,
+            transport: false,
+        }
     }
 
     pub fn is(&self, code: &str) -> bool {
         self.code.as_deref() == Some(code)
+    }
+
+    /// True when the agent explicitly reported a missing route (404 from an
+    /// older agent), never matching transport timeouts (e.g. `0.404 s`) or
+    /// domain 404s like `unknown_workload`.
+    pub fn is_route_not_found(&self) -> bool {
+        !self.transport
+            && (matches!(self.code.as_deref(), Some("not_found" | "http_404"))
+                || (self.status == Some(404) && self.code.is_none()))
     }
 }
 
@@ -60,14 +77,20 @@ impl std::fmt::Display for ApiErr {
 impl From<ClientError> for ApiErr {
     fn from(e: ClientError) -> Self {
         match e {
-            ClientError::Api { code, message, details, .. } => {
-                Self { code: Some(code), message, details, transport: false }
+            ClientError::Api { status, code, message, details } => {
+                Self { status: Some(status), code: Some(code), message, details, transport: false }
             }
             ClientError::Unreachable { .. } | ClientError::Disconnected(_) => {
                 Self::transport(e.to_string())
             }
             ClientError::BadResponse(m) => {
-                Self { code: None, message: format!("malformed response: {m}"), details: None, transport: false }
+                Self {
+                    status: None,
+                    code: None,
+                    message: format!("malformed response: {m}"),
+                    details: None,
+                    transport: false,
+                }
             }
         }
     }

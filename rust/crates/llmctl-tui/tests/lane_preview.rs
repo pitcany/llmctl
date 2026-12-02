@@ -261,6 +261,35 @@ async fn lane_preview_covers_empty_old_agent_refusals_and_rapid_superseded_moves
     assert_eq!(p.key.lane, "qwen27b-vision-m5", "late superseded reply must not overwrite selection");
     assert!(screen_text(&r).contains("Target          qwen27b-vision-m5"));
 
+    // Transport timeout containing "0.404" preserves the real timeout reason.
+    *mac.lane_preview_error.lock().unwrap() =
+        Some(ApiErr::transport("no answer within 0.404 s"));
+    select_lane(&mut r, "flash-m5");
+    settle(&mut r, T, "timeout error preserved", |r| {
+        matches!(
+            &r.app.lane_preview,
+            Some(p) if p.key.lane == "flash-m5"
+                && matches!(p.state, llmctl_tui::app::hosts::LanePreviewState::Unavailable(_))
+        )
+    })
+    .await;
+    let timeout_frame = screen_text(&r);
+    assert!(timeout_frame.contains("no answer within 0.404 s"), "{timeout_frame}");
+    assert!(!timeout_frame.contains("preview unavailable on this agent"), "{timeout_frame}");
+
+    // Pressing '/' while on a non-first lane resets selection to row 0 and triggers its preview.
+    *mac.lane_preview_error.lock().unwrap() = None;
+    r.step(code(KeyCode::Char('/'))).unwrap();
+    assert_eq!(r.app.hosts_sel, 0);
+    settle(&mut r, T, "preview synced after '/'", |r| {
+        matches!(
+            &r.app.lane_preview,
+            Some(p) if matches!(p.state, llmctl_tui::app::hosts::LanePreviewState::Ready(_))
+        )
+    })
+    .await;
+    r.step(code(KeyCode::Esc)).unwrap();
+
     // Still zero admitted operations.
     assert!(mac.ops.lock().unwrap().is_empty());
 }

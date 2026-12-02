@@ -27,6 +27,7 @@ pub struct ServingMetrics {
     pub state: ServingMetricsState,
     pub in_flight: bool,
     pub last_req: Option<Instant>,
+    pub probe_swap: bool,
 }
 
 pub(crate) enum ServingRow<'a> {
@@ -147,6 +148,7 @@ impl App {
         });
         let stale = self.host_stale(&host);
         let workload = self.workload_on(&host, &service);
+        let unknown_obs = workload.is_none_or(|w| w.observation_unknown);
         let running = workload.is_some_and(|w| {
             !w.observation_unknown && w.process.eq_ignore_ascii_case("running")
         });
@@ -162,15 +164,16 @@ impl App {
                     service,
                     model,
                 },
-                state: ServingMetricsState::Unavailable(
-                    if stale {
-                        "host offline".into()
-                    } else {
-                        "workload not running".into()
-                    },
-                ),
+                state: ServingMetricsState::Unavailable(if stale {
+                    "host offline".into()
+                } else if unknown_obs {
+                    "workload state unknown".into()
+                } else {
+                    "workload not running".into()
+                }),
                 in_flight: false,
                 last_req: None,
+                probe_swap,
             });
             return Vec::new();
         }
@@ -186,6 +189,7 @@ impl App {
                 state: ServingMetricsState::Unavailable("metrics unsupported for this engine".into()),
                 in_flight: false,
                 last_req: None,
+                probe_swap,
             });
             return Vec::new();
         }
@@ -201,6 +205,7 @@ impl App {
             state: ServingMetricsState::Loading,
             in_flight: true,
             last_req: Some(now),
+            probe_swap,
         });
         vec![Request::WorkloadMetrics {
             generation,
@@ -215,7 +220,9 @@ impl App {
             return;
         };
         let stale = self.host_stale(host);
-        let running = self.workload_on(host, service).is_some_and(|w| {
+        let workload = self.workload_on(host, service);
+        let unknown_obs = workload.is_none_or(|w| w.observation_unknown);
+        let running = workload.is_some_and(|w| {
             !w.observation_unknown && w.process.eq_ignore_ascii_case("running")
         });
         if stale || !running {
@@ -223,6 +230,8 @@ impl App {
                 m.in_flight = false;
                 m.state = ServingMetricsState::Unavailable(if stale {
                     "host offline".into()
+                } else if unknown_obs {
+                    "workload state unknown".into()
                 } else {
                     "workload stopped".into()
                 });
@@ -248,10 +257,12 @@ impl App {
             return None;
         }
         let kind = workload.map(hosts::engine_kind).unwrap_or("unspecified");
-        if !matches!(kind, "llama_cpp" | "llama_cpp_router" | "llama_swap") {
+        let is_llama = matches!(kind, "llama_cpp" | "llama_cpp_router");
+        let is_swap = kind == "llama_swap";
+        let metrics = self.serving_metrics.as_mut()?;
+        if !(is_llama || (metrics.probe_swap && is_swap)) {
             return None;
         }
-        let metrics = self.serving_metrics.as_mut()?;
         if metrics.key.host != host
             || metrics.key.service != service
             || metrics.key.model != model

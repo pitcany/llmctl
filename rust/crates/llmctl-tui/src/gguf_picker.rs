@@ -7,10 +7,12 @@
 
 use std::future::Future;
 use std::io;
+use std::time::Duration;
 
 use llmctl_client::wire::AcquireSelectedResponse;
 use llmctl_core::gguf::{GgufCatalog, GgufVariant};
 use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -55,7 +57,11 @@ pub enum ReviewFocus {
 #[derive(Debug, Clone)]
 pub enum PickerStep {
     List,
-    Review { plan: ReviewPlan, focus: ReviewFocus },
+    Review {
+        plan: ReviewPlan,
+        focus: ReviewFocus,
+        scroll: u16,
+    },
 }
 
 /// Pure UI state for the GGUF picker.
@@ -150,6 +156,7 @@ impl PickerState {
                 preview,
             },
             focus,
+            scroll: 0,
         };
     }
 
@@ -214,39 +221,43 @@ impl PickerState {
                 }
                 _ => PickerAction::Continue,
             },
-            PickerStep::Review { plan, focus } => match key.code {
-                KeyCode::Char('q') => PickerAction::Finish(PickOutcome::Cancelled),
-                KeyCode::Esc | KeyCode::Char('b') => {
-                    self.step = PickerStep::List;
-                    self.notice = None;
-                    PickerAction::Continue
-                }
-                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
-                    *focus = match *focus {
-                        ReviewFocus::Download => ReviewFocus::Back,
-                        ReviewFocus::Back => ReviewFocus::Download,
-                    };
-                    PickerAction::Continue
-                }
-                KeyCode::Char('y') => {
-                    if self.dry_run {
-                        PickerAction::Finish(PickOutcome::Cancelled)
-                    } else if plan.preview.is_ok() {
-                        PickerAction::Finish(PickOutcome::Download {
-                            files: plan.files.clone(),
-                            total_bytes: plan.total_bytes,
-                        })
-                    } else {
-                        PickerAction::Continue
-                    }
-                }
-                KeyCode::Enter => match *focus {
-                    ReviewFocus::Back => {
+            PickerStep::Review {
+                plan,
+                focus,
+                scroll,
+            } => {
+                let max_scroll = plan.files.len().saturating_sub(1).min(u16::MAX as usize) as u16;
+                match key.code {
+                    KeyCode::Char('q') => PickerAction::Finish(PickOutcome::Cancelled),
+                    KeyCode::Esc | KeyCode::Char('b') => {
                         self.step = PickerStep::List;
                         self.notice = None;
                         PickerAction::Continue
                     }
-                    ReviewFocus::Download => {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *scroll = scroll.saturating_sub(1);
+                        PickerAction::Continue
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *scroll = scroll.saturating_add(1).min(max_scroll);
+                        PickerAction::Continue
+                    }
+                    KeyCode::PageUp => {
+                        *scroll = scroll.saturating_sub(8);
+                        PickerAction::Continue
+                    }
+                    KeyCode::PageDown => {
+                        *scroll = scroll.saturating_add(8).min(max_scroll);
+                        PickerAction::Continue
+                    }
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                        *focus = match *focus {
+                            ReviewFocus::Download => ReviewFocus::Back,
+                            ReviewFocus::Back => ReviewFocus::Download,
+                        };
+                        PickerAction::Continue
+                    }
+                    KeyCode::Char('y') => {
                         if self.dry_run {
                             PickerAction::Finish(PickOutcome::Cancelled)
                         } else if plan.preview.is_ok() {
@@ -258,9 +269,28 @@ impl PickerState {
                             PickerAction::Continue
                         }
                     }
-                },
-                _ => PickerAction::Continue,
-            },
+                    KeyCode::Enter => match *focus {
+                        ReviewFocus::Back => {
+                            self.step = PickerStep::List;
+                            self.notice = None;
+                            PickerAction::Continue
+                        }
+                        ReviewFocus::Download => {
+                            if self.dry_run {
+                                PickerAction::Finish(PickOutcome::Cancelled)
+                            } else if plan.preview.is_ok() {
+                                PickerAction::Finish(PickOutcome::Download {
+                                    files: plan.files.clone(),
+                                    total_bytes: plan.total_bytes,
+                                })
+                            } else {
+                                PickerAction::Continue
+                            }
+                        }
+                    },
+                    _ => PickerAction::Continue,
+                }
+            }
         }
     }
 }
@@ -366,8 +396,15 @@ pub fn draw_picker(f: &mut Frame, state: &PickerState) {
             };
             f.render_widget(Paragraph::new(Line::styled(hint, DIM)), chunks[2]);
         }
-        PickerStep::Review { plan, focus } => {
-            let mut lines = vec![
+        PickerStep::Review {
+            plan,
+            focus,
+            scroll,
+        } => {
+            let review_parts =
+                Layout::vertical([Constraint::Min(4), Constraint::Length(7)]).split(chunks[1]);
+
+            let mut file_lines = vec![
                 Line::raw(format!("Pinned revision  {}", state.revision)),
                 Line::raw(format!("Selected files   {}", plan.files.len())),
             ];
@@ -377,15 +414,29 @@ pub fn draw_picker(f: &mut Frame, state: &PickerState) {
                 } else {
                     ""
                 };
-                lines.push(Line::raw(format!("  • {path}{tag}")));
+                file_lines.push(Line::raw(format!("  • {path}{tag}")));
             }
-            lines.push(Line::raw(format!("Total size       {}", fmt_bytes(plan.total_bytes))));
+            let manifest_title = if file_lines.len() > review_parts[0].height.saturating_sub(2) as usize {
+                " Review download — files (↑↓/PgUp/PgDn to scroll) "
+            } else {
+                " Review download — files "
+            };
+            f.render_widget(
+                Paragraph::new(file_lines)
+                    .scroll((*scroll, 0))
+                    .block(Block::default().borders(Borders::ALL).title(manifest_title)),
+                review_parts[0],
+            );
 
+            let mut summary_lines = vec![Line::raw(format!(
+                "Total size       {}",
+                fmt_bytes(plan.total_bytes)
+            ))];
             let action_label = match &plan.preview {
                 Ok(resp) => {
                     let need = resp.need_bytes.map(fmt_bytes).unwrap_or_else(|| "unknown".into());
-                    lines.push(Line::raw(format!("Destination      {}", resp.destination)));
-                    lines.push(Line::raw(format!(
+                    summary_lines.push(Line::raw(format!("Destination      {}", resp.destination)));
+                    summary_lines.push(Line::raw(format!(
                         "Remaining fetch  {need} · Free {} · Reserve {} GiB",
                         fmt_bytes(resp.free_bytes),
                         resp.reserve_gib
@@ -398,11 +449,11 @@ pub fn draw_picker(f: &mut Frame, state: &PickerState) {
                     }
                 }
                 Err(err) => {
-                    lines.push(Line::styled(format!("Preview refused: {err}"), ERR));
+                    summary_lines.push(Line::styled(format!("Preview refused: {err}"), ERR));
                     "Download unavailable".to_string()
                 }
             };
-            lines.push(Line::raw(""));
+            summary_lines.push(Line::raw(""));
             let dl_style = if *focus == ReviewFocus::Download && plan.preview.is_ok() {
                 SEL
             } else if plan.preview.is_ok() {
@@ -411,25 +462,49 @@ pub fn draw_picker(f: &mut Frame, state: &PickerState) {
                 DIM
             };
             let back_style = if *focus == ReviewFocus::Back { SEL } else { BOLD };
-            lines.push(Line::from(vec![
+            summary_lines.push(Line::from(vec![
                 Span::styled(format!(" [{action_label}] "), dl_style),
                 Span::raw("   "),
                 Span::styled(" [Back] ", back_style),
             ]));
             f.render_widget(
-                Paragraph::new(lines)
+                Paragraph::new(summary_lines)
                     .wrap(Wrap { trim: false })
-                    .block(Block::default().borders(Borders::ALL).title(" Review download ")),
-                chunks[1],
+                    .block(Block::default().borders(Borders::ALL).title(" Confirmation ")),
+                review_parts[1],
             );
             let hint = if state.dry_run {
-                "Esc/b Back to variants · Enter/q exit dry run"
+                "↑↓ scroll files · Enter/Esc/b Back to variants · q exit dry run"
             } else {
-                "←/→/Tab choose action · Enter confirm · y download · Esc/b Back · q cancel"
+                "↑↓ scroll files · ←/→/Tab choose action · Enter confirm · y download · Esc/b Back · q cancel"
             };
             f.render_widget(Paragraph::new(Line::styled(hint, DIM)), chunks[2]);
         }
     }
+}
+
+struct TermGuard {
+    raw: bool,
+    alt: bool,
+}
+
+impl Drop for TermGuard {
+    fn drop(&mut self) {
+        if self.alt {
+            let _ = io::stdout().execute(LeaveAlternateScreen);
+        }
+        if self.raw {
+            let _ = disable_raw_mode();
+        }
+        let _ = io::stdout().execute(Show);
+    }
+}
+
+fn drain_pending_events() -> io::Result<()> {
+    while event::poll(Duration::ZERO)? {
+        let _ = event::read()?;
+    }
+    Ok(())
 }
 
 /// Run the interactive picker on the controlling terminal, invoking `preview`
@@ -442,13 +517,19 @@ where
     F: FnMut(Vec<String>) -> Fut,
     Fut: Future<Output = Result<AcquireSelectedResponse, String>>,
 {
+    let mut guard = TermGuard {
+        raw: false,
+        alt: false,
+    };
     enable_raw_mode()?;
+    guard.raw = true;
     let mut stdout = io::stdout();
     stdout.execute(EnterAlternateScreen)?;
+    guard.alt = true;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let res = loop {
+    loop {
         terminal.draw(|f| draw_picker(f, &state))?;
         let ev = event::read()?;
         let Event::Key(key) = ev else {
@@ -459,24 +540,56 @@ where
         }
         match state.on_key(key) {
             PickerAction::Continue => {}
-            PickerAction::Finish(outcome) => break Ok(outcome),
+            PickerAction::Finish(outcome) => return Ok(outcome),
             PickerAction::FetchPreview {
                 files,
                 projector,
                 total_bytes,
             } => {
-                state.notice = Some("Checking remaining transfer size on host…".into());
+                state.notice =
+                    Some("Checking remaining transfer size on host… (Esc to cancel)".into());
                 terminal.draw(|f| draw_picker(f, &state))?;
-                let result = preview(files.clone()).await;
-                state.on_preview_ready(files, projector, total_bytes, result);
+                let mut preview_fut = std::pin::pin!(preview(files.clone()));
+                let preview_result = loop {
+                    tokio::select! {
+                        res = &mut preview_fut => break Some(res),
+                        _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                            let mut cancelled = false;
+                            let mut abort_picker = false;
+                            while event::poll(Duration::ZERO)? {
+                                if let Event::Key(k) = event::read()? {
+                                    if k.kind == KeyEventKind::Press {
+                                        if k.modifiers.contains(KeyModifiers::CONTROL)
+                                            && k.code == KeyCode::Char('c')
+                                        {
+                                            abort_picker = true;
+                                        } else if matches!(k.code, KeyCode::Esc | KeyCode::Char('q')) {
+                                            cancelled = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if abort_picker {
+                                return Ok(PickOutcome::Cancelled);
+                            }
+                            if cancelled {
+                                break None;
+                            }
+                        }
+                    }
+                };
+                // Drop any queued keys pressed during preview so stale Enter/y
+                // cannot auto-confirm Download before the Review screen is drawn.
+                drain_pending_events()?;
+                match preview_result {
+                    Some(result) => state.on_preview_ready(files, projector, total_bytes, result),
+                    None => {
+                        state.notice = Some("Preview canceled.".into());
+                    }
+                }
             }
         }
-    };
-
-    let _ = disable_raw_mode();
-    let _ = terminal.backend_mut().execute(LeaveAlternateScreen);
-    let _ = terminal.show_cursor();
-    res
+    }
 }
 
 #[cfg(test)]
@@ -578,5 +691,70 @@ mod tests {
             state.on_key(key(KeyCode::Esc)),
             PickerAction::Finish(PickOutcome::Cancelled)
         );
+    }
+
+    #[test]
+    fn large_shard_review_keeps_confirmation_visible_at_80x25_and_scrolls() {
+        let listing: Vec<GgufFile> = (1..=24)
+            .map(|i| GgufFile {
+                path: format!("Big/model-Q4_K_M-{i:05}-of-00024.gguf"),
+                size_bytes: 1_000_000_000,
+            })
+            .collect();
+        let catalog = catalog_from_listing(&listing).unwrap();
+        let mut state = PickerState::new(
+            "workstation".into(),
+            "org/big".into(),
+            "0123456789abcdef0123456789abcdef01234567".into(),
+            "weights".into(),
+            true,
+            catalog,
+        );
+        let PickerAction::FetchPreview {
+            files,
+            projector,
+            total_bytes,
+        } = state.on_key(key(KeyCode::Enter))
+        else {
+            panic!("expected FetchPreview");
+        };
+        state.on_preview_ready(
+            files.clone(),
+            projector,
+            total_bytes,
+            Ok(AcquireSelectedResponse {
+                repo: "org/big".into(),
+                revision: state.revision.clone(),
+                files,
+                store: "weights".into(),
+                path: "/weights".into(),
+                destination: "/weights/big".into(),
+                workload: "coder".into(),
+                total_bytes: Some(total_bytes),
+                need_bytes: Some(24 * 1_000_000_000),
+                free_bytes: 200 * 1_000_000_000,
+                reserve_gib: 20,
+                command: vec!["hf".into(), "download".into()],
+                operation: None,
+                replayed: false,
+            }),
+        );
+        let frame = render_picker(&state, 80, 25);
+        assert!(frame.contains("Destination      /weights/big"), "{frame}");
+        assert!(frame.contains("Remaining fetch"), "{frame}");
+        assert!(frame.contains("Dry run only"), "{frame}");
+        assert!(frame.contains("[Back]"), "{frame}");
+        assert!(frame.contains("Enter/Esc/b Back to variants"), "{frame}");
+
+        // Scrolling reveals later shards while keeping confirmation visible.
+        state.on_key(key(KeyCode::PageDown));
+        state.on_key(key(KeyCode::PageDown));
+        let scrolled = render_picker(&state, 80, 25);
+        assert!(scrolled.contains("00024-of-00024.gguf"), "{scrolled}");
+        assert!(scrolled.contains("[Back]"), "{scrolled}");
+
+        // On dry-run review, Enter activates Back (returns to List).
+        assert_eq!(state.on_key(key(KeyCode::Enter)), PickerAction::Continue);
+        assert!(matches!(state.step, PickerStep::List));
     }
 }

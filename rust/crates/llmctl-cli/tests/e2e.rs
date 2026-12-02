@@ -4322,7 +4322,74 @@ exit 1
     assert!(root.join("weights/demo/mmproj-BF16.gguf").exists());
     assert!(!root.join("weights/demo/Q4_B/model-Q4_K_M.gguf").exists());
 
-    // 5. Same key + same canonical selection replays; same key + different selection conflicts!
+    // 5. Direct-API guardrails + idempotency replay/conflict behavior:
+    //    - Mutable branch name ("main") is rejected on /v1/models/acquire-selected.
+    let bad_rev = client
+        .acquire_selected(&AcquireSelectedRequest {
+            protocol: PROTOCOL_VERSION,
+            source: "hf:org/demo@main".into(),
+            revision: "main".into(),
+            files: vec!["Q4_B/model-Q4_K_M.gguf".into()],
+            store: "weights".into(),
+            for_workload: None,
+            size_gib: Some(1),
+            dry_run: true,
+            idempotency_key: None,
+        })
+        .await;
+    assert!(
+        matches!(bad_rev, Err(ClientError::Api { ref code, .. }) if code == "invalid_request"),
+        "expected invalid_request for mutable revision, got {bad_rev:?}"
+    );
+
+    //    - Partial split shard or nonexistent file is rejected on the agent even with size_gib.
+    let partial_shard = client
+        .acquire_selected(&AcquireSelectedRequest {
+            protocol: PROTOCOL_VERSION,
+            source: "hf:org/demo".into(),
+            revision: "1111111111111111111111111111111111111111".into(),
+            files: vec!["Q4_A/model-Q4_K_M-00001-of-00003.gguf".into()],
+            store: "weights".into(),
+            for_workload: None,
+            size_gib: Some(1),
+            dry_run: true,
+            idempotency_key: None,
+        })
+        .await;
+    assert!(
+        matches!(partial_shard, Err(ClientError::Api { ref code, .. }) if code == "invalid_request"),
+        "expected invalid_request for partial shard, got {partial_shard:?}"
+    );
+    let missing_file = client
+        .acquire_selected(&AcquireSelectedRequest {
+            protocol: PROTOCOL_VERSION,
+            source: "hf:org/demo".into(),
+            revision: "1111111111111111111111111111111111111111".into(),
+            files: vec!["does-not-exist.gguf".into()],
+            store: "weights".into(),
+            for_workload: None,
+            size_gib: Some(1),
+            dry_run: true,
+            idempotency_key: None,
+        })
+        .await;
+    assert!(
+        matches!(missing_file, Err(ClientError::Api { ref code, .. }) if code == "invalid_request"),
+        "expected invalid_request for nonexistent file, got {missing_file:?}"
+    );
+
+    //    - Unknown --for workload preserves unknown_workload (exit 5), NOT "upgrade the agent".
+    let bad_wl = cli_run(&[
+        "model", "get", "hf:org/demo", "--store", "weights",
+        "--for", "no-such-workload",
+        "--gguf-file", "Q4_B/model-Q4_K_M.gguf", "--dry-run",
+    ]);
+    assert_eq!(bad_wl.status.code(), Some(5), "{}", String::from_utf8_lossy(&bad_wl.stderr));
+    let bad_wl_err = String::from_utf8_lossy(&bad_wl.stderr);
+    assert!(!bad_wl_err.contains("upgrade the agent"), "{bad_wl_err}");
+
+    //    - Same key + same canonical selection replays EVEN IF disk space would now fail;
+    //      same key + different selection OR different size_gib conflicts!
     let listing = client
         .hf_gguf_list(&HfGgufListRequest {
             protocol: PROTOCOL_VERSION,
@@ -4331,6 +4398,7 @@ exit 1
         .await
         .unwrap();
     assert_eq!(listing.revision, "1111111111111111111111111111111111111111");
+    std::fs::write(ctl.join("huge"), "1").unwrap();
     let replay = client
         .acquire_selected(&AcquireSelectedRequest {
             protocol: PROTOCOL_VERSION,
@@ -4352,6 +4420,30 @@ exit 1
         .await
         .unwrap();
     assert!(replay.replayed);
+    std::fs::remove_file(ctl.join("huge")).unwrap();
+
+    let conflict_size = client
+        .acquire_selected(&AcquireSelectedRequest {
+            protocol: PROTOCOL_VERSION,
+            source: "hf:org/demo".into(),
+            revision: "1111111111111111111111111111111111111111".into(),
+            files: vec![
+                "Q4_A/model-Q4_K_M-00001-of-00003.gguf".into(),
+                "Q4_A/model-Q4_K_M-00002-of-00003.gguf".into(),
+                "Q4_A/model-Q4_K_M-00003-of-00003.gguf".into(),
+                "mmproj-BF16.gguf".into(),
+            ],
+            store: "weights".into(),
+            for_workload: None,
+            size_gib: Some(5),
+            dry_run: false,
+            idempotency_key: Some("sel-dir-1".into()),
+        })
+        .await;
+    assert!(
+        matches!(conflict_size, Err(ClientError::Api { ref code, .. }) if code == "idempotency_conflict"),
+        "{conflict_size:?}"
+    );
 
     let conflict = client
         .acquire_selected(&AcquireSelectedRequest {
@@ -4505,10 +4597,8 @@ async fn selected_gguf_refuses_older_agent_with_zero_calls_to_legacy_acquire() {
                     legacy.fetch_add(1, Ordering::SeqCst);
                     ("200 OK", "{}".to_string())
                 } else {
-                    (
-                        "404 Not Found",
-                        r#"{"code":"not_found","message":"route not found"}"#.to_string(),
-                    )
+                    // Empty-body 404 (matching Axum's default for missing routes on older agents).
+                    ("404 Not Found", String::new())
                 };
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

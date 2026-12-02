@@ -597,11 +597,10 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                             format!("Already loaded  {} · nothing to load or evict", resp.lane),
                             GOOD,
                         ));
-                        detail_lines.push(Line::raw(format!("Running         {}", list(&running_refs))));
                         detail_lines.push(Line::raw(format!("Would stay      {}", list(&stays))));
+                        detail_lines.push(Line::raw(format!("Running         {}", list(&running_refs))));
                     } else {
                         detail_lines.push(Line::raw(format!("Target          {}", resp.lane)));
-                        detail_lines.push(Line::raw(format!("Running         {}", list(&running_refs))));
                         let unload_style = if evicts_refs.is_empty() {
                             Style::new()
                         } else {
@@ -612,8 +611,15 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                             unload_style,
                         ));
                         detail_lines.push(Line::raw(format!("Would stay      {}", list(&stays))));
+                        if !resp.set.is_empty() {
+                            detail_lines.push(Line::styled(
+                                format!("Selected set    {} · Eviction cost {}", resp.set, resp.cost),
+                                DIM,
+                            ));
+                        }
+                        detail_lines.push(Line::raw(format!("Running         {}", list(&running_refs))));
                     }
-                    if !resp.set.is_empty() {
+                    if resp.already_loaded && !resp.set.is_empty() {
                         detail_lines.push(Line::styled(
                             format!("Selected set    {} · Eviction cost {}", resp.set, resp.cost),
                             DIM,

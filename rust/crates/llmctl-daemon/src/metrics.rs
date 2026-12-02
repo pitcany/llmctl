@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use llmctl_client::wire::{MetricsScope, WorkloadMetricsResponse};
+use llmctl_core::llamacpp::ModelState;
 use llmctl_core::{EngineKind, ProcessState, ServedModel, WorkloadName};
 
 use crate::app::AppState;
@@ -25,13 +26,13 @@ pub struct ParsedMetrics {
     pub avg_gen_tok_s: Option<f64>,
 }
 
-/// Parse one Prometheus gauge independently from text exposition output.
+/// Extract the raw value token for one Prometheus gauge from text exposition.
 ///
-/// - Accepts integers, decimals, measured zeros, and scientific notation.
-/// - Treats missing, malformed, negative, nonfinite (`NaN`/`Inf`), or
-///   ambiguous (multiple matching sample lines) values as `None`.
-fn parse_single_gauge(body: &str, metric_name: &str) -> Option<f64> {
-    let mut found: Option<f64> = None;
+/// - Rejects missing, malformed, or duplicate sample lines.
+/// - Validates the optional trailing timestamp (either absent or a valid
+///   integer) so trailing garbage fails closed.
+fn parse_single_gauge_token<'a>(body: &'a str, metric_name: &str) -> Option<&'a str> {
+    let mut found: Option<&'a str> = None;
     for raw_line in body.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -59,31 +60,71 @@ fn parse_single_gauge(body: &str, metric_name: &str) -> Option<f64> {
         if found.is_some() {
             return None;
         }
-        let val_token = after_labels.split_whitespace().next()?;
-        let val: f64 = val_token.parse().ok()?;
-        if !val.is_finite() || val < 0.0 {
-            return None;
+        let mut tokens = after_labels.split_whitespace();
+        let val_token = tokens.next()?;
+        if let Some(ts) = tokens.next() {
+            if ts.parse::<i64>().is_err() || tokens.next().is_some() {
+                return None;
+            }
         }
-        found = Some(val);
+        found = Some(val_token);
     }
     found
+}
+
+/// Parse one non-negative finite floating-point gauge.
+fn parse_nonneg_f64(token: &str) -> Option<f64> {
+    let val: f64 = token.parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    Some(val)
+}
+
+/// Parse an exact non-negative integer gauge in `0..=u64::MAX`, supporting
+/// plain integers (`0`, `2`, `18446744073709551615`), integral decimals (`0.0`),
+/// and integral scientific notation (`1e2`), while rejecting overflow such as
+/// `18446744073709551616` (`2^64`).
+fn parse_nonneg_u64(token: &str) -> Option<u64> {
+    let stripped = token.strip_prefix('+').unwrap_or(token);
+    if !stripped.contains(['.', 'e', 'E']) {
+        return stripped.parse::<u64>().ok();
+    }
+    let v = parse_nonneg_f64(token)?;
+    // `18446744073709551616.0` is exactly `2^64` in IEEE-754 `f64`.
+    const TWO_POW_64: f64 = 18446744073709551616.0;
+    if v.fract() == 0.0 && v < TWO_POW_64 {
+        Some(v as u64)
+    } else {
+        None
+    }
 }
 
 /// Parse `llamacpp:requests_processing` and `llamacpp:predicted_tokens_seconds`
 /// independently.
 pub fn parse_llamacpp_metrics(body: &str) -> ParsedMetrics {
-    let active_slots = parse_single_gauge(body, ACTIVE_SLOTS_METRIC).and_then(|v| {
-        if v.fract() == 0.0 && v <= u64::MAX as f64 {
-            Some(v as u64)
-        } else {
-            None
-        }
-    });
-    let avg_gen_tok_s = parse_single_gauge(body, AVG_GEN_METRIC);
+    let active_slots =
+        parse_single_gauge_token(body, ACTIVE_SLOTS_METRIC).and_then(parse_nonneg_u64);
+    let avg_gen_tok_s =
+        parse_single_gauge_token(body, AVG_GEN_METRIC).and_then(parse_nonneg_f64);
     ParsedMetrics {
         active_slots,
         avg_gen_tok_s,
     }
+}
+
+/// RFC 3986 percent-encoding for a single query parameter value.
+fn encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 /// Parse a static loopback proxy URL like `http://127.0.0.1:18147`.
@@ -112,17 +153,14 @@ fn unavailable(workload: &str, model: &str, reason: impl Into<String>) -> Worklo
     }
 }
 
-/// Probe `GET /metrics` on a verified loopback port with a bounded timeout and
-/// body cap, converting any failure into an availability result (never a
-/// health/readiness mutation).
-pub async fn probe_port(
+/// Interpret a `/metrics` HTTP response into a `WorkloadMetricsResponse`.
+fn response_from_metrics_http(
     workload: &str,
     model: &str,
-    port: u16,
     scope: MetricsScope,
-    timeout: Duration,
+    result: Result<(u16, hyper::body::Bytes), ()>,
 ) -> WorkloadMetricsResponse {
-    match crate::probe_http::request(port, hyper::Method::GET, "/metrics", None, timeout).await {
+    match result {
         Ok((status, body)) if (200..300).contains(&status) => {
             let text = String::from_utf8_lossy(&body);
             let parsed = parse_llamacpp_metrics(&text);
@@ -154,6 +192,202 @@ pub async fn probe_port(
         Ok((status, _)) => unavailable(workload, model, format!("/metrics returned HTTP {status}")),
         Err(()) => unavailable(workload, model, "metrics probe timed out or failed"),
     }
+}
+
+/// Probe `GET /metrics` on a verified loopback port with a bounded timeout and
+/// body cap, converting any failure into an availability result (never a
+/// health/readiness mutation).
+pub async fn probe_port(
+    workload: &str,
+    model: &str,
+    port: u16,
+    scope: MetricsScope,
+    timeout: Duration,
+) -> WorkloadMetricsResponse {
+    probe_port_path(workload, model, port, "/metrics", scope, timeout).await
+}
+
+async fn probe_port_path(
+    workload: &str,
+    model: &str,
+    port: u16,
+    path: &str,
+    scope: MetricsScope,
+    timeout: Duration,
+) -> WorkloadMetricsResponse {
+    let result = crate::probe_http::request(port, hyper::Method::GET, path, None, timeout).await;
+    response_from_metrics_http(workload, model, scope, result)
+}
+
+/// Inspect a `GET /models` JSON body for `expected_id` and classify whether
+/// probing `/metrics` is safe (never wake a sleeping model).
+enum ModelStatusCheck {
+    /// Model is explicitly `loaded` (or present without a status field when
+    /// `require_explicit_loaded` is false).
+    Ready,
+    /// Model is sleeping — must NOT probe `/metrics`.
+    Sleeping,
+    /// Model is unloaded, loading, downloading, or not present.
+    Unavailable(String),
+}
+
+fn check_models_body(
+    body: &[u8],
+    expected_id: &str,
+    require_explicit_loaded: bool,
+) -> Option<ModelStatusCheck> {
+    let val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let rows = llmctl_core::llamacpp::parse_models(&val)?;
+    let Some(entry) = rows.iter().find(|r| r.id == expected_id) else {
+        return Some(ModelStatusCheck::Unavailable(
+            "model identity not verified on this backend".into(),
+        ));
+    };
+    match &entry.state {
+        ModelState::Loaded => Some(ModelStatusCheck::Ready),
+        ModelState::Sleeping => Some(ModelStatusCheck::Sleeping),
+        ModelState::Unloaded | ModelState::Loading | ModelState::Downloading => Some(
+            ModelStatusCheck::Unavailable(format!("model is {} on backend", entry.state)),
+        ),
+        ModelState::Other(other) => {
+            if require_explicit_loaded {
+                Some(ModelStatusCheck::Unavailable(format!(
+                    "model state is {other} on router"
+                )))
+            } else {
+                // Classic single-model llama-server omits `status.value`,
+                // which `parse_models` maps to `Other("unknown")`.
+                Some(ModelStatusCheck::Ready)
+            }
+        }
+    }
+}
+
+/// Verify model identity + awake state on `port` and scrape `metrics_path` on
+/// the same HTTP/1.1 keep-alive connection whenever the server supports
+/// keep-alive. Returns `(response, bound_same_conn)`: when `bound_same_conn`
+/// is `false` (server sent `Connection: close` between requests), the caller
+/// must re-confirm backend identity/PID before trusting the sample.
+async fn verify_and_probe(
+    workload: &str,
+    model: &str,
+    port: u16,
+    expected_id: &str,
+    require_explicit_loaded: bool,
+    metrics_path: &str,
+    scope: MetricsScope,
+    timeout: Duration,
+) -> (WorkloadMetricsResponse, bool) {
+    let Ok(mut conn) = crate::probe_http::Http1Conn::connect(port, timeout).await else {
+        return (
+            unavailable(workload, model, "metrics probe timed out or failed"),
+            false,
+        );
+    };
+
+    // Check `/models` first (which reports `status.value` including `sleeping`
+    // on router and sleep-capable llama-server builds). For dedicated/lane
+    // servers that only expose `/v1/models`, fall back when `/models` returns 404.
+    let mut verified_via_models = false;
+    match conn.get("/models", timeout).await {
+        Ok((status, body)) if (200..300).contains(&status) => {
+            match check_models_body(&body, expected_id, require_explicit_loaded) {
+                Some(ModelStatusCheck::Ready) => {
+                    verified_via_models = true;
+                }
+                Some(ModelStatusCheck::Sleeping) => {
+                    return (
+                        unavailable(
+                            workload,
+                            model,
+                            "model is sleeping — skipping metrics to avoid waking",
+                        ),
+                        true,
+                    );
+                }
+                Some(ModelStatusCheck::Unavailable(reason)) => {
+                    return (unavailable(workload, model, reason), true);
+                }
+                None => {
+                    if require_explicit_loaded {
+                        return (
+                            unavailable(workload, model, "router /models response unreadable"),
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+        Ok((404, _)) if !require_explicit_loaded => {}
+        _ if require_explicit_loaded => {
+            return (
+                unavailable(workload, model, "model not loaded on verified router"),
+                true,
+            );
+        }
+        _ => {}
+    }
+
+    if !verified_via_models {
+        // Fallback to `/v1/models` for dedicated/lane servers without `/models`.
+        let v1_res = match conn.get("/v1/models", timeout).await {
+            Ok(r) => Ok(r),
+            Err(()) => {
+                // Server may have closed the connection after 404 on `/models`.
+                if let Ok(mut fresh) = crate::probe_http::Http1Conn::connect(port, timeout).await {
+                    let r = fresh.get("/v1/models", timeout).await;
+                    conn = fresh;
+                    r
+                } else {
+                    Err(())
+                }
+            }
+        };
+        let verified = match v1_res {
+            Ok((status, body)) if (200..300).contains(&status) => {
+                match check_models_body(&body, expected_id, false) {
+                    Some(ModelStatusCheck::Ready) => true,
+                    Some(ModelStatusCheck::Sleeping) => {
+                        return (
+                            unavailable(
+                                workload,
+                                model,
+                                "model is sleeping — skipping metrics to avoid waking",
+                            ),
+                            true,
+                        );
+                    }
+                    Some(ModelStatusCheck::Unavailable(reason)) => {
+                        return (unavailable(workload, model, reason), true);
+                    }
+                    None => crate::probe_http::parse_models(&body)
+                        .is_some_and(|ids| ids.iter().any(|id| id == expected_id)),
+                }
+            }
+            _ => false,
+        };
+        if !verified {
+            return (
+                unavailable(workload, model, "model identity not verified on this backend"),
+                true,
+            );
+        }
+    }
+
+    // Issue `/metrics` on the SAME TCP connection so verification and scrape
+    // are bound to the exact same backend process.
+    if let Ok(metrics_res) = conn.get(metrics_path, timeout).await {
+        return (
+            response_from_metrics_http(workload, model, scope, Ok(metrics_res)),
+            true,
+        );
+    }
+
+    // Server closed the connection (e.g. `Connection: close`): fall back to a
+    // fresh request and tell the caller (`bound_same_conn = false`) so it can
+    // re-confirm backend identity/PID after the scrape.
+    let resp = probe_port_path(workload, model, port, metrics_path, scope, timeout).await;
+    (resp, false)
 }
 
 /// Read-only agent query for llama.cpp metrics of `(workload, model)`.
@@ -205,30 +439,95 @@ pub(crate) async fn query_with_timeout(
                     "model identity not verified on this backend",
                 ));
             }
-            Ok(probe_port(workload, model, def.port, MetricsScope::Model, timeout).await)
+            let (resp, bound) = verify_and_probe(
+                workload,
+                model,
+                def.port,
+                model,
+                false,
+                "/metrics",
+                MetricsScope::Model,
+                timeout,
+            )
+            .await;
+            if resp.available && !bound {
+                let recheck = state
+                    .ops
+                    .engine()
+                    .observe(&inv)
+                    .await
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|o| o.workload == name));
+                let same_instance = recheck.is_some_and(|after| {
+                    after.process == ProcessState::Running
+                        && after.pid == obs.pid
+                        && matches!(&after.served_model, ServedModel::Verified { model: id } if id == model)
+                });
+                if !same_instance {
+                    return Ok(unavailable(
+                        workload,
+                        model,
+                        "backend instance changed during metrics probe",
+                    ));
+                }
+            }
+            Ok(resp)
         }
         EngineKind::LlamaCppRouter => {
-            let protocol = crate::engine_api::EngineProtocol::for_kind(&def.engine_kind);
-            let ans = crate::engine_api::probe_local(protocol, def.port, timeout).await;
-            let loaded_match = matches!(ans.probe, crate::probe_http::HttpProbe::Models(_))
-                && ans
-                    .loaded
-                    .as_ref()
-                    .is_some_and(|ids| ids.iter().any(|id| id == model));
-            if !loaded_match {
-                return Ok(unavailable(
-                    workload,
-                    model,
-                    "model not loaded on verified router",
-                ));
+            let metrics_path = format!("/metrics?model={}", encode_query_component(model));
+            let (resp, bound) = verify_and_probe(
+                workload,
+                model,
+                def.port,
+                model,
+                true,
+                &metrics_path,
+                MetricsScope::Model,
+                timeout,
+            )
+            .await;
+            if resp.available && !bound {
+                let recheck = state
+                    .ops
+                    .engine()
+                    .observe(&inv)
+                    .await
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|o| o.workload == name));
+                let same_pid = recheck.is_some_and(|after| {
+                    after.process == ProcessState::Running && after.pid == obs.pid
+                });
+                let still_loaded = match crate::probe_http::request(
+                    def.port,
+                    hyper::Method::GET,
+                    "/models",
+                    None,
+                    timeout,
+                )
+                .await
+                {
+                    Ok((status, body)) if (200..300).contains(&status) => matches!(
+                        check_models_body(&body, model, true),
+                        Some(ModelStatusCheck::Ready)
+                    ),
+                    _ => false,
+                };
+                if !same_pid || !still_loaded {
+                    return Ok(unavailable(
+                        workload,
+                        model,
+                        "router instance or model state changed during metrics probe",
+                    ));
+                }
             }
-            Ok(probe_port(workload, model, def.port, MetricsScope::Service, timeout).await)
+            Ok(resp)
         }
         EngineKind::Other(k) if matches!(k.as_str(), "llama_swap" | "llama-swap") => {
             // Only bind a llama-swap lane when its lane record is unchanged,
             // confirmed running, declares llama_cpp with an explicit static
-            // loopback proxy port, AND that loopback port's /v1/models verifies
-            // the lane's served model identity.
+            // loopback proxy port, AND that loopback port's /models or
+            // /v1/models verifies the lane's served model identity and awake
+            // state on the same backend instance.
             let Ok(Some(store)) =
                 crate::lanes::read_store(&crate::lanes::store_path(state, workload)).await
             else {
@@ -280,18 +579,34 @@ pub(crate) async fn query_with_timeout(
                 ));
             };
             let expected_id = lane.str_field("useModelName").unwrap_or(model);
-            let verified = matches!(
-                crate::probe_http::probe_models(lane_port, timeout).await,
-                crate::probe_http::HttpProbe::Models(ids) if ids.iter().any(|id| id == expected_id)
-            );
-            if !verified {
-                return Ok(unavailable(
-                    workload,
-                    model,
-                    "lane backend identity not verified",
-                ));
+            let (resp, bound) = verify_and_probe(
+                workload,
+                model,
+                lane_port,
+                expected_id,
+                false,
+                "/metrics",
+                MetricsScope::Model,
+                timeout,
+            )
+            .await;
+            if resp.available && !bound {
+                let still_running = crate::lanes::running_on_checked(def.port)
+                    .await
+                    .is_some_and(|ids| ids.iter().any(|id| id == model));
+                let still_verified = matches!(
+                    crate::probe_http::probe_models(lane_port, timeout).await,
+                    crate::probe_http::HttpProbe::Models(ids) if ids.iter().any(|id| id == expected_id)
+                );
+                if !still_running || !still_verified {
+                    return Ok(unavailable(
+                        workload,
+                        model,
+                        "lane backend changed during metrics probe",
+                    ));
+                }
             }
-            Ok(probe_port(workload, model, lane_port, MetricsScope::Model, timeout).await)
+            Ok(resp)
         }
         _ => Ok(unavailable(
             workload,
@@ -354,6 +669,23 @@ llamacpp:predicted_tokens_seconds 4.25e+01
         let d = parse_llamacpp_metrics(dup);
         assert_eq!(d.active_slots, None);
         assert_eq!(d.avg_gen_tok_s, Some(35.0));
+
+        // 2^64 overflows u64 and must be rejected; u64::MAX is accepted.
+        let overflow = "llamacpp:requests_processing 18446744073709551616\n";
+        assert_eq!(parse_llamacpp_metrics(overflow).active_slots, None);
+        let max_u64 = "llamacpp:requests_processing 18446744073709551615\n";
+        assert_eq!(parse_llamacpp_metrics(max_u64).active_slots, Some(u64::MAX));
+
+        // Valid optional integer timestamp is accepted; trailing garbage is rejected.
+        let with_ts = "llamacpp:requests_processing 2 1700000000000\nllamacpp:predicted_tokens_seconds 19.5 1700000000000\n";
+        let ts = parse_llamacpp_metrics(with_ts);
+        assert_eq!(ts.active_slots, Some(2));
+        assert_eq!(ts.avg_gen_tok_s, Some(19.5));
+
+        let trailing_garbage = "llamacpp:requests_processing 2 garbage\nllamacpp:predicted_tokens_seconds 19.5 extra tokens\n";
+        let g = parse_llamacpp_metrics(trailing_garbage);
+        assert_eq!(g.active_slots, None);
+        assert_eq!(g.avg_gen_tok_s, None);
     }
 
     #[tokio::test]
@@ -402,7 +734,8 @@ llamacpp:predicted_tokens_seconds 4.25e+01
                             let _ = sock.write_all(resp.as_bytes()).await;
                         }
                         Mode::Oversized => {
-                            let big = vec![b'a'; (1 << 20) + 4096];
+                            let mut big = b"llamacpp:requests_processing 1\n".to_vec();
+                            big.resize((1 << 20) + 4096, b'a');
                             let head = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 big.len()
@@ -546,6 +879,119 @@ llamacpp:predicted_tokens_seconds 4.25e+01
 
         // Zero journal entries written.
         assert!(state.ops.db().list_ops(50).await.unwrap().is_empty());
+
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn router_passes_encoded_model_query_and_skips_sleeping_models_without_hitting_metrics() {
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_c = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let reqs = reqs_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let Ok(n) = sock.read(&mut buf).await else { return };
+                    let first = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    reqs.lock().unwrap().push(first.clone());
+                    let (status, body) = if first.starts_with("GET /models ") {
+                        (
+                            "200 OK",
+                            r#"{"data":[{"id":"qwen/27b","status":{"value":"loaded"}},{"id":"sleepy/model","status":{"value":"sleeping"}}]}"#,
+                        )
+                    } else if first.starts_with("GET /metrics?model=qwen%2F27b ") {
+                        (
+                            "200 OK",
+                            "llamacpp:requests_processing 2\nllamacpp:predicted_tokens_seconds 51.2\n",
+                        )
+                    } else {
+                        ("400 Bad Request", "missing model query")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let inv_json = serde_json::json!({
+            "inventory": {
+                "host": "ws",
+                "platform": "linux",
+                "gpus": [{"host": "ws", "index": 0}],
+                "workloads": [{
+                    "name": "llama-router",
+                    "engine": "fake",
+                    "engine_kind": "llama_cpp_router",
+                    "model": "router",
+                    "gpus": [{"host": "ws", "index": 0}],
+                    "port": port,
+                    "unit": {"scope": "user", "name": "llama-router.service"},
+                    "authority": {"kind": "systemd_unit", "scope": "user", "unit": "llama-router.service"},
+                    "ownership": {"kind": "external"}
+                }],
+                "stores": [],
+                "revision": 1
+            }
+        });
+        std::fs::write(dir.path().join("inventory.json"), inv_json.to_string()).unwrap();
+        let state = AppState::open(crate::app::DevPaths::new(dir.path(), None), None)
+            .await
+            .unwrap();
+        let inv = state.ops.inventory().await;
+        let def = inv.workload(&WorkloadName::new("llama-router").unwrap()).unwrap();
+        state
+            .ops
+            .engine()
+            .apply(crate::engine::Effect::StartUnit {
+                workload: def.name.clone(),
+                unit: def.unit.clone(),
+                model: def.model.clone(),
+                gpus: def.gpus.clone(),
+            })
+            .await
+            .unwrap();
+
+        // Sleeping model: MUST NOT send GET /metrics at all!
+        let sleepy = query_with_timeout(&state, "llama-router", "sleepy/model", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(!sleepy.available, "{sleepy:?}");
+        assert!(sleepy.reason.as_deref().unwrap().contains("sleeping"), "{sleepy:?}");
+        assert!(
+            !requests.lock().unwrap().iter().any(|r| r.contains("/metrics")),
+            "sleeping model must never trigger /metrics: {:?}",
+            requests.lock().unwrap()
+        );
+
+        // Loaded model: sends GET /metrics?model=qwen%2F27b and returns metrics.
+        let loaded = query_with_timeout(&state, "llama-router", "qwen/27b", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(loaded.available, "{loaded:?}");
+        assert_eq!(loaded.active_slots, Some(2));
+        assert_eq!(loaded.avg_gen_tok_s, Some(51.2));
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("GET /metrics?model=qwen%2F27b ")),
+            "expected encoded ?model= query: {:?}",
+            requests.lock().unwrap()
+        );
 
         server.abort();
         let _ = server.await;

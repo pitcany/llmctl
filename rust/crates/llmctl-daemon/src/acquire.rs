@@ -16,7 +16,10 @@ use llmctl_client::wire::{
     HfGgufListRequest, HfGgufListResponse, StoreView, StoresResponse,
 };
 use llmctl_core::acquire::{check_space, hf_dry_run_bytes, GIB};
-use llmctl_core::gguf::{is_gguf_path, validate_pinned_revision, validate_repo_path, GgufFile};
+use llmctl_core::gguf::{
+    is_gguf_path, resolve_selected_files, validate_pinned_revision, validate_repo_path,
+    validate_selected_path, GgufFile,
+};
 use llmctl_core::{ModelStore, OpKind, Plan, PlanStep, Source, StoreKind, WorkloadName};
 
 use crate::app::AppState;
@@ -244,9 +247,20 @@ pub async fn hf_gguf_listing(req: &HfGgufListRequest) -> Result<HfGgufListRespon
     validate_pinned_revision(&pinned_sha).map_err(OpsError::InvalidState)?;
 
     // Step 2: enumerate every file at that exact pinned commit recursively.
+    let files = hf_gguf_listing_at_commit(&repo, &pinned_sha).await?;
+    Ok(HfGgufListResponse {
+        repo,
+        revision: pinned_sha,
+        files,
+    })
+}
+
+/// Enumerate every `.gguf` file at one exact pinned Hugging Face commit SHA.
+async fn hf_gguf_listing_at_commit(repo: &str, pinned_sha: &str) -> Result<Vec<GgufFile>, OpsError> {
+    let hf = tool(HF_BIN_ENV, "hf");
     let mut ls_cmd = tokio::process::Command::new(&hf);
     ls_cmd
-        .args(["models", "ls", &repo, "-R", "--revision", &pinned_sha, "--format", "json"])
+        .args(["models", "ls", repo, "-R", "--revision", pinned_sha, "--format", "json"])
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let ls_out = tokio::time::timeout(Duration::from_secs(90), ls_cmd.output())
@@ -310,11 +324,7 @@ pub async fn hf_gguf_listing(req: &HfGgufListRequest) -> Result<HfGgufListRespon
         }
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(HfGgufListResponse {
-        repo,
-        revision: pinned_sha,
-        files,
-    })
+    Ok(files)
 }
 
 /// Preview or admit a pinned, exact-file Hugging Face acquisition on the
@@ -346,7 +356,7 @@ pub async fn acquire_selected(
     }
     let mut canonical_set = std::collections::BTreeSet::new();
     for path in &req.files {
-        validate_repo_path(path).map_err(OpsError::Invalid)?;
+        validate_selected_path(path).map_err(OpsError::Invalid)?;
         canonical_set.insert(path.clone());
     }
     let canonical_files: Vec<String> = canonical_set.into_iter().collect();
@@ -389,8 +399,75 @@ pub async fn acquire_selected(
         .workload(&workload)
         .ok_or_else(|| OpsError::UnknownWorkload(workload.to_string()))?;
 
-    // Build argv ONCE and use it for both size dry-run and execution.
     let (argv, destination) = selected_hf_command(&repo, &req.revision, &canonical_files, store);
+    let fingerprint_payload = serde_json::json!({
+        "route": "acquire_selected",
+        "repo": repo,
+        "revision": req.revision,
+        "files": canonical_files,
+        "store": store.name,
+        "workload": workload.to_string(),
+        "size_gib": req.size_gib,
+    });
+
+    // Honor idempotency replay / conflict before running remote HF probes or
+    // volatile disk-space checks so retries still replay even if disk space
+    // dropped or the network hiccupped after admission.
+    if !req.dry_run {
+        if let Some(key) = &req.idempotency_key {
+            let check_params = AdmitParams {
+                protocol: llmctl_client::wire::PROTOCOL_VERSION,
+                idempotency_key: key.clone(),
+                kind: OpKind::Acquire,
+                workload: workload.to_string(),
+                expected_revision: None,
+                expected_stop_targets: None,
+                force: false,
+                profile: None,
+                request_payload: Some(fingerprint_payload.clone()),
+                plan_override: None,
+            };
+            if let Some(outcome) = state.ops.check_idempotency(&check_params).await? {
+                let free = free_bytes(Path::new(&store.path)).await.unwrap_or(0);
+                let resp = AcquireSelectedResponse {
+                    repo: repo.clone(),
+                    revision: req.revision.clone(),
+                    files: canonical_files,
+                    store: store.name.clone(),
+                    path: store.path.clone(),
+                    destination,
+                    workload: workload.to_string(),
+                    total_bytes: None,
+                    need_bytes: req.size_gib.map(|g| g.saturating_mul(GIB)),
+                    free_bytes: free,
+                    reserve_gib: store.reserve_gib,
+                    command: argv,
+                    operation: None,
+                    replayed: true,
+                };
+                return Ok((resp, Some(outcome)));
+            }
+        }
+    }
+
+    // Validate selected files against the pinned commit listing on the agent so
+    // direct API callers cannot request non-existent files or partial shards.
+    let listing_files = hf_gguf_listing_at_commit(&repo, &req.revision).await?;
+    let resolved = resolve_selected_files(&listing_files, &canonical_files)
+        .map_err(OpsError::Invalid)?;
+    if resolved != canonical_files {
+        return Err(OpsError::Invalid(format!(
+            "incomplete split shard selection: expected complete manifest {}",
+            resolved.join(", ")
+        )));
+    }
+    let total_bytes: u64 = listing_files
+        .iter()
+        .filter(|f| canonical_files.iter().any(|sel| sel == &f.path))
+        .map(|f| f.size_bytes)
+        .fold(0u64, u64::saturating_add);
+
+    // Use the exact same `argv` for both size dry-run and execution.
     let need = match req.size_gib {
         Some(g) => Some(g.saturating_mul(GIB)),
         None => hf_size(&argv).await,
@@ -412,7 +489,7 @@ pub async fn acquire_selected(
         path: store.path.clone(),
         destination,
         workload: workload.to_string(),
-        total_bytes: None,
+        total_bytes: Some(total_bytes),
         need_bytes: need,
         free_bytes: free,
         reserve_gib: store.reserve_gib,
@@ -449,14 +526,6 @@ pub async fn acquire_selected(
             store.name,
             chrono::Utc::now().timestamp_millis()
         )
-    });
-    let fingerprint_payload = serde_json::json!({
-        "route": "acquire_selected",
-        "repo": repo,
-        "revision": req.revision,
-        "files": canonical_files,
-        "store": store.name,
-        "workload": workload.to_string(),
     });
     let outcome = state
         .ops

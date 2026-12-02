@@ -2189,10 +2189,11 @@ async fn cmd_model(cli: &Cli, cmd: ModelCmd) -> Result<u8, CliError> {
 
 fn map_selected_agent_err(e: ClientError) -> CliError {
     match &e {
-        ClientError::Api { status: 404, .. } => CliError::Daemon(
-            "selected GGUF acquisition is not supported by this agent — upgrade the agent".into(),
-        ),
-        ClientError::BadResponse(msg) if msg.contains("404") => CliError::Daemon(
+        ClientError::Api {
+            status: 404,
+            code,
+            ..
+        } if matches!(code.as_str(), "not_found" | "http_404") => CliError::Daemon(
             "selected GGUF acquisition is not supported by this agent — upgrade the agent".into(),
         ),
         _ => CliError::Client(e),
@@ -2345,8 +2346,13 @@ async fn cmd_model_get_gguf(
         op.id, op.idempotency_key, resp.workload
     );
     if !wait {
+        let host_flag = cli
+            .host
+            .as_deref()
+            .map(|h| format!(" --host {h}"))
+            .unwrap_or_default();
         println!(
-            "progress: llmctl op {} --watch   cancel: llmctl cancel {}",
+            "progress: llmctl{host_flag} op {} --watch   cancel: llmctl{host_flag} cancel {}",
             op.id, op.id
         );
         return Ok(0);

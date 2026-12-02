@@ -67,24 +67,35 @@ pub fn validate_repo_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate a pinned Hugging Face revision string (commit SHA or plain ref).
+/// Validate a path selected for `hf download`. In addition to
+/// `validate_repo_path`, rejects glob metacharacters (`*`, `?`, `[`, `]`)
+/// because `hf download <repo> <file1> <file2> ...` interprets multiple
+/// positional file arguments as glob patterns.
+pub fn validate_selected_path(path: &str) -> Result<(), String> {
+    validate_repo_path(path)?;
+    if path.contains(['*', '?', '[', ']']) {
+        return Err(format!(
+            "selected file path {path:?} contains glob metacharacters not supported for multi-file hf download"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an immutable pinned Hugging Face Git commit SHA (40 ASCII hex characters).
 pub fn validate_pinned_revision(rev: &str) -> Result<(), String> {
-    let ok = !rev.is_empty()
-        && !rev.starts_with('-')
-        && !rev.contains("..")
-        && rev
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
-    if ok {
+    if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(())
     } else {
-        Err(format!("invalid pinned revision {rev:?}"))
+        Err(format!(
+            "invalid pinned commit SHA {rev:?} (expected 40-character hex commit hash)"
+        ))
     }
 }
 
 /// True when `path` is a `.gguf` file (case-insensitive).
 pub fn is_gguf_path(path: &str) -> bool {
-    path.len() > 5 && path[path.len() - 5..].eq_ignore_ascii_case(".gguf")
+    let bytes = path.as_bytes();
+    bytes.len() > 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".gguf")
 }
 
 /// True when the basename identifies a multimodal projector (`mmproj`).
@@ -241,7 +252,7 @@ pub fn catalog_from_listing(files: &[GgufFile]) -> Result<GgufCatalog, String> {
                 *counts.entry(*idx).or_default() += 1;
             }
         }
-        let missing: Vec<u32> = (1..=total).filter(|i| !counts.contains_key(i)).collect();
+        let missing_count = (total as usize).saturating_sub(counts.len());
         let dupes: Vec<u32> = counts
             .iter()
             .filter_map(|(i, c)| (*c > 1).then_some(*i))
@@ -258,14 +269,22 @@ pub fn catalog_from_listing(files: &[GgufFile]) -> Result<GgufCatalog, String> {
                 .collect::<Vec<_>>()
                 .join(", ");
             Some(format!("duplicate shard {list} of {total}"))
-        } else if !missing.is_empty() {
-            let list = missing
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let noun = if missing.len() == 1 { "shard" } else { "shards" };
-            Some(format!("missing {noun} {list} of {total}"))
+        } else if missing_count > 0 {
+            const SAMPLE_LIMIT: usize = 8;
+            let sample: Vec<String> = (1..=total)
+                .filter(|i| !counts.contains_key(i))
+                .take(SAMPLE_LIMIT)
+                .map(|i| i.to_string())
+                .collect();
+            let list = sample.join(", ");
+            if missing_count <= SAMPLE_LIMIT {
+                let noun = if missing_count == 1 { "shard" } else { "shards" };
+                Some(format!("missing {noun} {list} of {total}"))
+            } else {
+                Some(format!(
+                    "missing {missing_count} shards of {total} (e.g. {list}, ...)"
+                ))
+            }
         } else {
             None
         };
@@ -301,7 +320,7 @@ pub fn resolve_selected_files(
     let mut selected = BTreeSet::new();
 
     for req in requested {
-        validate_repo_path(req)?;
+        validate_selected_path(req)?;
         if !valid_paths.contains(req.as_str()) {
             return Err(format!(
                 "file {req:?} is not in the pinned repository listing"
@@ -320,6 +339,7 @@ pub fn resolve_selected_files(
                 return Err(format!("cannot select {req:?}: {reason}"));
             }
             for f in &variant.files {
+                validate_selected_path(&f.path)?;
                 selected.insert(f.path.clone());
             }
         } else {
@@ -434,5 +454,35 @@ mod tests {
             resolve_selected_files(&listing, &["experimental_custom_name.gguf".into()]).unwrap(),
             vec!["experimental_custom_name.gguf"]
         );
+    }
+
+    #[test]
+    fn handles_non_ascii_paths_without_panicking_and_rejects_non_sha_or_glob_selection() {
+        // Non-ASCII filenames whose len - 5 lands inside a multibyte char must not panic.
+        assert!(!is_gguf_path("模型文件.txt"));
+        assert!(!is_gguf_path("ééé"));
+        assert!(is_gguf_path("模型.gguf"));
+        assert!(is_gguf_path("模型.GGUF"));
+
+        // Pinned revision requires a 40-char hex commit SHA.
+        assert!(validate_pinned_revision("0123456789abcdef0123456789abcdef01234567").is_ok());
+        assert!(validate_pinned_revision("main").is_err());
+        assert!(validate_pinned_revision("abc123").is_err());
+        assert!(validate_pinned_revision("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_err());
+
+        // Huge declared shard total does not spin or allocate millions of entries.
+        let huge = vec![file("Huge/model-00001-of-1000000.gguf", 100)];
+        let cat = catalog_from_listing(&huge).unwrap();
+        let reason = cat.variants[0].incomplete.as_deref().unwrap();
+        assert!(reason.contains("999999 shards of 1000000"), "{reason}");
+
+        // Glob metacharacters are allowed in repo listings (unrelated files) but rejected when selected.
+        let with_glob = vec![
+            file("normal.gguf", 100),
+            file("weird[1].gguf", 200),
+        ];
+        assert!(catalog_from_listing(&with_glob).is_ok());
+        assert!(resolve_selected_files(&with_glob, &["normal.gguf".into()]).is_ok());
+        assert!(resolve_selected_files(&with_glob, &["weird[1].gguf".into()]).is_err());
     }
 }

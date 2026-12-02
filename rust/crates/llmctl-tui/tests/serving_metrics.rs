@@ -166,6 +166,7 @@ async fn serving_metrics_fetch_only_when_open_show_scope_zero_missing_and_drop_l
         .unwrap()
         .insert(("llama-a".into(), "qwen-27b".into()), Duration::from_millis(180));
     r.step(code(KeyCode::Enter)).unwrap();
+    let gen_a = r.app.serving_metrics.as_ref().unwrap().key.generation;
     // One request in flight per selection: tick() while in-flight emits NO duplicate metrics request.
     let tick_reqs = r.app.tick(Instant::now() + Duration::from_secs(10));
     assert!(
@@ -183,13 +184,58 @@ async fn serving_metrics_fetch_only_when_open_show_scope_zero_missing_and_drop_l
         )
     })
     .await;
-    // Wait for delayed qwen-27b sample to arrive and verify it is discarded.
-    tokio::time::sleep(Duration::from_millis(240)).await;
+    // Deterministically deliver A's late reply after B is ready and verify it is discarded.
+    r.app.on_msg(
+        llmctl_tui::app::Msg::WorkloadMetrics {
+            generation: gen_a,
+            host: "workstation".into(),
+            service: "llama-a".into(),
+            model: "qwen-27b".into(),
+            result: Ok(WorkloadMetricsResponse {
+                workload: "llama-a".into(),
+                model: "qwen-27b".into(),
+                available: true,
+                scope: Some(MetricsScope::Model),
+                active_slots: Some(99),
+                avg_gen_tok_s: Some(999.0),
+                reason: None,
+                sampled_at: t0(),
+            }),
+        },
+        Instant::now(),
+    );
     r.step(None).unwrap();
     let modal_b = screen_text(&r);
     assert!(modal_b.contains("qwen-27b-vision"), "{modal_b}");
     assert!(modal_b.contains("Active slots  2"), "{modal_b}");
     assert!(modal_b.contains("Average generation  — (unavailable)"), "{modal_b}");
+
+    // Transport timeout containing "0.404" preserves its timeout message instead of "unavailable on this agent".
+    let gen_b = r.app.serving_metrics.as_ref().unwrap().key.generation;
+    r.app.on_msg(
+        llmctl_tui::app::Msg::WorkloadMetrics {
+            generation: gen_b,
+            host: "workstation".into(),
+            service: "llama-b".into(),
+            model: "qwen-27b-vision".into(),
+            result: Err(llmctl_tui::api::ApiErr::transport("no answer within 0.404 s")),
+        },
+        Instant::now(),
+    );
+    let timeout_frame = render(&r.app, 80, 25);
+    assert!(timeout_frame.contains("no answer within 0.404 s"), "{timeout_frame}");
+    assert!(!timeout_frame.contains("unavailable on this agent"), "{timeout_frame}");
+
+    // Unknown observation status reports "workload state unknown", not "workload stopped".
+    let mut unknown_status = status.clone();
+    unknown_status.workloads[1].observation_unknown = true;
+    r.app.on_msg(
+        llmctl_tui::app::Msg::Hosts(vec![snapshot("workstation", unknown_status, true)]),
+        Instant::now(),
+    );
+    let unknown_frame = render(&r.app, 80, 25);
+    assert!(unknown_frame.contains("workload state unknown"), "{unknown_frame}");
+    assert!(!unknown_frame.contains("workload stopped"), "{unknown_frame}");
 
     // 3. Stopped workload clears the old sample immediately.
     let mut stopped_status = status.clone();

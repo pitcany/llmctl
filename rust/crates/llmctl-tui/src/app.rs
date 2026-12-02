@@ -777,6 +777,11 @@ impl App {
 
     // ---- time ---------------------------------------------------------------
 
+    /// True while a host status refresh is in flight.
+    pub fn hosts_refresh_in_flight(&self) -> bool {
+        self.hosts_pace.in_flight()
+    }
+
     /// Periodic work for the shown screen. Called by the loop on every
     /// pass; returns at most one request per kind, never while the same
     /// kind is still in flight.
@@ -1286,12 +1291,22 @@ impl App {
             return Vec::new();
         }
         let (host, alias) = (host.to_string(), alias.to_string());
-        self.selected_model = self.all_run_rows().iter().find_map(|r| match r {
-            RunRow::Preset { host: h, preset, .. } if *h == host && preset.alias == alias => {
-                Some(preset.served_name.clone())
-            }
-            _ => None,
-        });
+        self.selected_model = self
+            .all_run_rows()
+            .iter()
+            .find_map(|r| match r {
+                RunRow::Preset { host: h, preset, .. } if *h == host && preset.alias == alias => {
+                    Some(preset.served_name.clone())
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                self.engine_inventory
+                    .as_ref()
+                    .and_then(|inv| inv.hosts.get(&host))
+                    .and_then(|h| h.presets.iter().find(|p| p.alias == alias))
+                    .map(|p| p.served_name.clone())
+            });
         self.preview_generation += 1;
         self.preview_details = false;
         self.preview_scroll = 0;
@@ -1691,7 +1706,7 @@ impl App {
                                 Ok(_) => hosts::LanePreviewState::Unavailable(
                                     "preview unavailable on this agent".into(),
                                 ),
-                                Err(e) if e.message.contains("404") => {
+                                Err(e) if e.is_route_not_found() => {
                                     hosts::LanePreviewState::Unavailable(
                                         "preview unavailable on this agent".into(),
                                     )
@@ -1719,7 +1734,7 @@ impl App {
                             m.in_flight = false;
                             m.state = match result {
                                 Ok(resp) => serving::ServingMetricsState::Sample(resp),
-                                Err(e) if e.message.contains("404") => {
+                                Err(e) if e.is_route_not_found() => {
                                     serving::ServingMetricsState::Unavailable(
                                         "unavailable on this agent".into(),
                                     )
@@ -1743,14 +1758,60 @@ impl App {
             }
             Msg::Hosts(snaps) => {
                 for s in snaps {
+                    let previous = self
+                        .hosts
+                        .iter()
+                        .find(|h| h.name == s.name)
+                        .and_then(HostSnapshot::shown);
                     if s.is_stale() || !matches!(self.screen, Screen::Run | Screen::Serving) {
                         self.service_models.remove(&s.name);
                     } else if let Some(known) = self.service_models.get_mut(&s.name) {
-                        let previous = self.hosts.iter().find(|h| h.name == s.name).and_then(HostSnapshot::shown);
                         known.retain(|service, _| s.shown().into_iter().flat_map(|h| &h.workloads).any(|w| {
                             w.name == *service && !w.observation_unknown && w.process.eq_ignore_ascii_case("running")
                                 && previous.is_some_and(|old| old.workloads.iter().any(|p| p.name == *service && p.pid == w.pid && hosts::engine_kind(p) == hosts::engine_kind(w)))
                         }));
+                    }
+                    if let Some(host_inv) = self
+                        .engine_inventory
+                        .as_mut()
+                        .and_then(|inv| inv.hosts.get_mut(&s.name))
+                    {
+                        if !s.is_stale() {
+                            host_inv.services.retain(|service, list| {
+                                let Some(w) = s
+                                    .shown()
+                                    .into_iter()
+                                    .flat_map(|h| &h.workloads)
+                                    .find(|w| w.name == *service)
+                                else {
+                                    return false;
+                                };
+                                let cur_kind = hosts::engine_kind(w);
+                                let same_instance = previous.is_some_and(|old| {
+                                    old.workloads.iter().any(|p| {
+                                        p.name == *service
+                                            && p.pid == w.pid
+                                            && hosts::engine_kind(p) == cur_kind
+                                    })
+                                });
+                                let running = !w.observation_unknown
+                                    && w.process.eq_ignore_ascii_case("running");
+                                if cur_kind == "llama_swap" {
+                                    if !running || !same_instance {
+                                        list.loaded = None;
+                                    }
+                                    // Retain lane definitions as long as workload kind did not change.
+                                    previous.is_none_or(|old| {
+                                        old.workloads
+                                            .iter()
+                                            .find(|p| p.name == *service)
+                                            .is_none_or(|p| hosts::engine_kind(p) == cur_kind)
+                                    })
+                                } else {
+                                    running && same_instance
+                                }
+                            });
+                        }
                     }
                     match self.hosts.iter_mut().find(|h| h.name == s.name) {
                         Some(h) => h.replace_with(s),

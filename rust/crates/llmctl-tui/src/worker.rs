@@ -678,7 +678,16 @@ async fn host_engine_inventory(
         });
     }
     let mut inventory = HostEngineInventory::default();
-    match bounded(limit, api.browse_catalog()).await {
+    let catalog_fut = bounded(limit, api.browse_catalog());
+    let presets_fut = async {
+        if kind == "vllm" {
+            Some(bounded(limit, api.presets()).await)
+        } else {
+            None
+        }
+    };
+    let (catalog_res, presets_res) = tokio::join!(catalog_fut, presets_fut);
+    match catalog_res {
         Ok(catalog) => {
             inventory.catalog = catalog
                 .models
@@ -691,10 +700,8 @@ async fn host_engine_inventory(
         }
         Err(_) => inventory.catalog_unavailable = true,
     }
-    if kind == "vllm" {
-        if let Ok(presets) = bounded(limit, api.presets()).await {
-            inventory.presets = presets.presets;
-        }
+    if let Some(Ok(presets)) = presets_res {
+        inventory.presets = presets.presets;
     }
     while let Some(result) = tasks.join_next().await {
         if let Ok(Some((service, models))) = result {

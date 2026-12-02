@@ -645,23 +645,32 @@ impl ControlClient {
             .await
             .map_err(|e| ClientError::Disconnected(format!("body read failed: {e}")))?
             .to_bytes();
-        let value: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|e| ClientError::BadResponse(e.to_string()))?;
         if !status.is_success() {
-            let api: Option<ApiError> = serde_json::from_value(value.clone()).ok();
-            return Err(match api {
-                Some(ApiError { error }) => ClientError::Api {
+            if let Ok(ApiError { error }) = serde_json::from_slice::<ApiError>(&bytes) {
+                return Err(ClientError::Api {
                     status: status.as_u16(),
                     code: error.code,
                     message: error.message,
                     details: error.details,
-                },
-                None => ClientError::BadResponse(format!(
-                    "status {status} with non-error body: {value}"
-                )),
+                });
+            }
+            let body = String::from_utf8_lossy(&bytes).trim().to_string();
+            let message = if body.is_empty() {
+                status
+                    .canonical_reason()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("HTTP {}", status.as_u16()))
+            } else {
+                format!("status {status} with non-error body: {body}")
+            };
+            return Err(ClientError::Api {
+                status: status.as_u16(),
+                code: format!("http_{}", status.as_u16()),
+                message,
+                details: None,
             });
         }
-        Ok(value)
+        serde_json::from_slice(&bytes).map_err(|e| ClientError::BadResponse(e.to_string()))
     }
 
     pub(crate) async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
