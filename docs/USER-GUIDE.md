@@ -10,7 +10,7 @@ The native `llmctl-next` compatibility executable uses the same implementation.
 | Concern | Rust commands | Boundary |
 | --- | --- | --- |
 | Hosts and workloads | `status`, `health`, `host`, `engine`, `intent` | Fresh observations and recorded intent remain distinct. |
-| Operator interface | `tui`, `logs`, `ops`, `op`, `audit` | TUI mutations go through the same host-agent API as CLI mutations. |
+| Operator interface | `tui`, `logs`, `ops`, `op`, `audit` | Starts on **Engines** to browse models by engine across hosts; TUI mutations go through the same host-agent API as CLI mutations. |
 | Workload lifecycle | `run`, `stop`, `restart` | Agent admission, readiness, journal and recovery; no Python fallback. |
 | Vendor models | `load`, `unload` | Engine-specific API actions through the agent; unsupported operations refuse. |
 | Model records and weights | `model`, `catalog`, `stores` | Record deletion and weight removal are separate operations. |
@@ -53,6 +53,12 @@ gateway alias file; that file alone does not create a live route.
 `model list` shows catalog records. `engine WORKLOAD` asks an engine what it can
 serve and what is loaded. `status` includes observed readiness and intent. A model
 name in a listing is not proof of successful generation.
+
+In `llmctl tui`, **Engines** (`d`) opens first and groups configured engines across
+enrolled hosts. Press `Enter` on an engine to list its exact model variants with
+host and state (`Serving`, `Loaded`, `Available to load`, `Configured`, `Needs setup`,
+or `Unknown`), `/` to filter within that engine, `i` to inspect a serving or loaded
+model, `p` to preview loading a configured workload, and `h` to switch to **Serving**.
 
 Mutations normally return an operation ID. `--wait` waits for its terminal result;
 `op ID --watch` observes an existing operation. If recovery needs attention,

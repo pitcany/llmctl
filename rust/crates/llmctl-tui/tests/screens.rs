@@ -186,7 +186,7 @@ fn stopped_workload_shows_its_configured_model_at_80_columns() {
     flash.model = "qwen3.8-flash-next-strata".into();
     let llmctl_tui::fleet::HostObservation::Fresh(status) = &mut app.hosts[0].observation else { panic!("expected fresh workstation") };
     status.workloads.push(flash);
-    app.open_engine = Some(("workstation".into(), "unspecified".into()));
+    app.open_engine = Some("unspecified".into());
     app.hosts_sel = status.workloads.len() - 1;
     for screen in [Screen::Hosts, Screen::Run] {
         app.screen = screen;
@@ -215,13 +215,14 @@ fn stop_from_a_serving_preset_targets_its_engine_and_respects_write_guards() {
     assert!(app.modal.is_none());
 
     app.screen = Screen::Hosts;
-    app.open_engine = Some(("workstation".into(), "unspecified".into()));
+    app.open_engine = Some("unspecified".into());
     app.read_only = true;
     assert!(app.on_key(stop, now).is_empty());
     assert!(app.message.as_deref().unwrap().contains("read-only"));
     app.read_only = false;
-    app.open_engine = Some(("mbp2".into(), "llama_swap".into()));
-    app.hosts_sel = 0;
+    app.open_engine = Some("llama_swap".into());
+    // Row 0 is m5 (fresh), row 1 is mbp2 (STALE).
+    app.hosts_sel = 1;
     assert!(app.on_key(stop, now).is_empty());
     assert!(app.message.as_deref().unwrap().contains("STALE"));
 }

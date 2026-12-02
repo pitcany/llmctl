@@ -111,10 +111,34 @@ impl App {
     pub(crate) fn inspected_state(&self, host: &str, service: &str, model: &str) -> Option<String> {
         let workload = self.workload_on(host, service)?;
         if self.host_stale(host) { return None; }
-        self.workload_targets(&WorkloadRow { host, workload, stale: false })
+        if let Some(state) = self
+            .workload_targets(&WorkloadRow { host, workload, stale: false })
             .into_iter()
             .find(|(target, _)| target.inspect && target.model == model)
             .map(|(target, _)| target.state)
+        {
+            return Some(state);
+        }
+        if model_server(engine_kind(workload)) {
+            if let Some(list) = self
+                .engine_inventory
+                .as_ref()
+                .and_then(|inv| inv.hosts.get(host))
+                .and_then(|h| h.services.get(service))
+            {
+                if list.available.iter().any(|id| id == model) {
+                    return Some(match &list.loaded {
+                        Some(loaded) if loaded.iter().any(|id| id == model) => "Loaded".into(),
+                        Some(_) if list.supports_load || engine_kind(workload) == "llama_swap" => {
+                            "Available to load".into()
+                        }
+                        Some(_) => "Available · not loaded".into(),
+                        None => "Unknown · load state unknown".into(),
+                    });
+                }
+            }
+        }
+        None
     }
 
     fn workload_targets(&self, row: &WorkloadRow<'_>) -> Vec<(Target, String)> {

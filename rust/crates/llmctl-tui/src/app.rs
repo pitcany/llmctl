@@ -62,8 +62,8 @@ pub enum Screen {
 
 impl Screen {
     pub const ALL: [Screen; 8] = [
-        Screen::Serving,
         Screen::Hosts,
+        Screen::Serving,
         Screen::Run,
         Screen::Ops,
         Screen::Logs,
@@ -88,7 +88,7 @@ impl Screen {
     pub fn title(self) -> &'static str {
         match self {
             Screen::Serving => "Serving",
-            Screen::Hosts => "Hosts",
+            Screen::Hosts => "Engines",
             Screen::Run => "Run",
             Screen::Ops => "Operations",
             Screen::Logs => "Logs",
@@ -125,7 +125,12 @@ impl LogTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
     Unload { attempt: u64, host: String, workload: String, model: String, dry_run: bool },
-    EngineModels { generation: u64, host: String, kind: String, services: Vec<String> },
+    EngineModels {
+        generation: u64,
+        kind: String,
+        /// Reachable hosts reporting `kind`, each with `(service_name, service_kind)` for model servers.
+        hosts: Vec<(String, Vec<(String, String)>)>,
+    },
     /// The bounded multi-host status call; `skip` = unreachable hosts not
     /// due for another try (their snapshot stays as it is).
     RefreshHosts { skip: Vec<String>, discover: bool },
@@ -224,7 +229,7 @@ pub enum LogPage {
 pub enum Msg {
     UnloadPlanned { attempt: u64, result: Result<llmctl_client::llamacpp::RouterLoadResponse, ApiErr> },
     UnloadSkipped { attempt: u64, reason: String },
-    EngineModels { generation: u64, inventory: hosts::EngineInventory },
+    EngineModels { generation: u64, kind: String, inventory: hosts::EngineInventory },
     /// Snapshots as they land: one host's answer (or timeout) at a time, so
     /// a sleeping host never holds back the others.
     Hosts(Vec<HostSnapshot>),
@@ -450,7 +455,8 @@ pub struct App {
     pub serving_sel: usize,
     pub serving_scroll: std::cell::Cell<u16>,
     pub service_models: BTreeMap<String, BTreeMap<String, hosts::ModelList>>,
-    pub open_engine: Option<(String, String)>,
+    pub open_engine: Option<String>,
+    pub engine_query: String,
     engine_generation: u64,
     engine_initial_selection: bool,
     engine_requested: Option<Instant>,
@@ -504,7 +510,7 @@ pub struct App {
 impl App {
     pub fn new(host_order: Vec<String>, read_only: bool) -> Self {
         Self {
-            screen: Screen::Serving,
+            screen: Screen::Hosts,
             now: Utc::now(),
             local_time: true,
             read_only,
@@ -516,6 +522,7 @@ impl App {
             serving_scroll: Default::default(),
             service_models: BTreeMap::new(),
             open_engine: None,
+            engine_query: String::new(),
             engine_generation: 0,
             engine_initial_selection: false,
             engine_requested: None,
@@ -935,10 +942,22 @@ impl App {
             out.push(self.presets_request(now));
         }
         match self.screen {
+            Screen::Serving => {
+                if !self.hosts_pace.in_flight() && self.service_models.is_empty() {
+                    out.push(self.hosts_request(now, false));
+                }
+            }
             Screen::Ops if !self.ops_pace.in_flight() => out.push(self.ops_request(now)),
             Screen::Audit if !self.audit_pace.in_flight() => out.push(self.audit_request(now)),
             Screen::Gpu if !self.gpu_pace.in_flight() => out.push(self.gpu_request(now)),
-            Screen::Run if !self.presets_pace.in_flight() => out.push(self.presets_request(now)),
+            Screen::Run => {
+                if !self.hosts_pace.in_flight() && self.service_models.is_empty() {
+                    out.push(self.hosts_request(now, false));
+                }
+                if !self.presets_pace.in_flight() {
+                    out.push(self.presets_request(now));
+                }
+            }
             Screen::Catalog if !self.catalog_pace.in_flight() => out.push(self.catalog_request(now)),
             _ => {}
         }
@@ -1563,7 +1582,8 @@ impl App {
         let old_serving = serving(self);
         let old = (hosts(self), runs(self), cats(self), models(self));
         let sels = (self.hosts_sel, self.run_sel, self.catalog_sel, self.model_sel);
-        let initial_models = self.engine_initial_selection && matches!(&msg, Msg::EngineModels { generation, .. } if *generation == self.engine_generation);
+        let initial_models = self.engine_initial_selection
+            && matches!(&msg, Msg::EngineModels { generation, kind, .. } if *generation == self.engine_generation && self.open_engine.as_deref() == Some(kind.as_str()));
         let requests = self.apply_msg(msg, now);
         let new_serving = serving(self);
         let selected_was_notice = old_serving.get(self.serving_sel).is_some_and(|k| k.2.is_none());
@@ -1600,8 +1620,10 @@ impl App {
 
     fn apply_msg(&mut self, msg: Msg, now: Instant) -> Vec<Request> {
         match msg {
-            Msg::EngineModels { generation, inventory } => {
-                if self.open_engine.is_some() && generation == self.engine_generation {
+            Msg::EngineModels { generation, kind, inventory } => {
+                if self.open_engine.as_deref() == Some(kind.as_str())
+                    && generation == self.engine_generation
+                {
                     self.engine_inventory = Some(inventory);
                 }
                 Vec::new()

@@ -1,23 +1,35 @@
-//! Selectable engine groups and the services within them.
+//! Engine-first model browser: top-level engine families across enrolled hosts,
+//! drilling into exact model variants with Model, Host, State and evidence.
 use super::*;
 
 #[derive(Debug, Clone, Default)]
-pub struct EngineInventory {
+pub struct HostEngineInventory {
     pub services: BTreeMap<String, ModelList>,
-    pub catalog: Vec<String>,
+    pub catalog: Vec<llmctl_client::catalog::CatalogModel>,
+    pub strata: Vec<llmctl_client::catalog::StrataVariant>,
+    pub presets: Vec<llmctl_client::catalog::PresetSummary>,
     pub catalog_unavailable: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EngineInventory {
+    pub hosts: BTreeMap<String, HostEngineInventory>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ModelList {
     pub available: Vec<String>,
     pub loaded: Option<Vec<String>>,
+    pub supports_load: bool,
+    pub supports_unload: bool,
+    /// For llama-swap lanes: optional underlying engine kind reported by the lane record.
+    pub lane_engines: BTreeMap<String, String>,
 }
 
 fn known_kind(kind: &str) -> Option<&str> {
     (!matches!(
         kind,
-        "" | "legacy" | "launchd" | "systemd" | "fake" | "fake_engine"
+        "" | "legacy" | "launchd" | "systemd" | "fake" | "fake_engine" | "unknown"
     ))
     .then_some(kind)
 }
@@ -47,7 +59,7 @@ pub fn engine_kind(workload: &WorkloadView) -> &str {
         })
 }
 
-/// Hosts groups services by engine family. Operations still use the service's own kind.
+/// Engines groups services by engine family. Operations still use the service's own kind.
 pub fn engine_family(kind: &str) -> &str {
     match kind {
         "llama_cpp_router" => "llama_cpp",
@@ -62,45 +74,77 @@ pub fn model_server(kind: &str) -> bool {
     )
 }
 
-#[derive(Debug)]
-pub enum HostRow<'a> {
-    Engine {
-        host: &'a str,
-        kind: &'a str,
-        services: usize,
-        running: usize,
+#[derive(Debug, Clone)]
+pub struct EngineHostSummary<'a> {
+    pub host: &'a str,
+    pub stale: bool,
+    pub services: usize,
+    pub running: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelEvidence {
+    Service,
+    Preset {
+        alias: String,
+        linked: bool,
+        missing: Option<String>,
     },
-    Service(WorkloadRow<'a>),
-    Model {
-        host: &'a str,
-        id: &'a str,
-        state: &'static str,
-        owner: Option<WorkloadRow<'a>>,
+    Strata {
+        weights: String,
+        pack: Option<String>,
+        configs: Vec<String>,
+        workloads: Vec<String>,
+    },
+    Catalog {
+        source: Option<String>,
+        path: Option<String>,
+        store: Option<String>,
     },
 }
 
-impl<'a> HostRow<'a> {
-    pub fn host(&self) -> &'a str {
-        match self {
-            Self::Engine { host, .. } | Self::Model { host, .. } => host,
-            Self::Service(row) => row.host,
-        }
-    }
+#[derive(Debug, Clone)]
+pub struct EngineModelRow<'a> {
+    pub host: &'a str,
+    pub id: String,
+    pub variant: Option<String>,
+    pub state: &'static str,
+    pub state_detail: Option<String>,
+    pub owner: Option<WorkloadRow<'a>>,
+    pub preset: Option<String>,
+    pub evidence: ModelEvidence,
+    pub lane_engine: Option<String>,
+    pub supports_load: bool,
+    pub supports_unload: bool,
+}
 
-    pub fn key(&self) -> (String, bool, String, Option<String>) {
+#[derive(Debug)]
+pub enum HostRow<'a> {
+    Engine {
+        kind: &'a str,
+        hosts: Vec<EngineHostSummary<'a>>,
+        services: usize,
+        running: usize,
+        stale_running: usize,
+    },
+    Service(WorkloadRow<'a>),
+    Model(EngineModelRow<'a>),
+}
+
+impl<'a> HostRow<'a> {
+    pub fn key(&self) -> (String, u8, String, Option<String>, Option<String>) {
         match self {
-            Self::Engine { host, kind, .. } => (host.to_string(), true, kind.to_string(), None),
-            Self::Service(row) => (row.host.to_owned(), false, row.workload.name.clone(), None),
-            Self::Model {
-                host, id, owner, ..
-            } => (
-                host.to_string(),
-                false,
-                owner
+            Self::Engine { kind, .. } => (String::new(), 0, (*kind).to_string(), None, None),
+            Self::Service(row) => (row.host.to_owned(), 1, row.workload.name.clone(), None, None),
+            Self::Model(m) => (
+                m.host.to_string(),
+                2,
+                m.owner
                     .as_ref()
                     .map(|w| w.workload.name.clone())
                     .unwrap_or_default(),
-                Some(id.to_string()),
+                Some(m.id.clone()),
+                m.variant.clone().or_else(|| m.preset.clone()),
             ),
         }
     }
@@ -120,151 +164,612 @@ pub fn engine_label(kind: &str) -> &str {
     }
 }
 
+fn short_name(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+}
+
+fn strata_variant_tag(weights: &str, pack: Option<&str>) -> String {
+    let base = short_name(weights);
+    match pack {
+        Some(p) if !p.is_empty() => format!("{base} · pack {}", short_name(p)),
+        _ => base.to_string(),
+    }
+}
+
 impl App {
     pub(crate) fn is_llama_router(&self, host: &str, service: &str) -> bool {
-        self.workload_on(host, service).is_some_and(|w| engine_kind(w) == "llama_cpp_router")
+        self.workload_on(host, service)
+            .is_some_and(|w| engine_kind(w) == "llama_cpp_router")
     }
 
     pub fn host_rows(&self) -> Vec<HostRow<'_>> {
-        if let Some((host, kind)) = &self.open_engine {
-            return self.engine_model_rows(host, kind);
+        if let Some(kind) = &self.open_engine {
+            return self.engine_model_rows(kind);
         }
-        let mut rows = Vec::new();
-        let mut groups = BTreeMap::new();
+        let mut rows: Vec<HostRow<'_>> = Vec::new();
+        let mut groups: BTreeMap<&str, usize> = BTreeMap::new();
         for row in self.workload_rows() {
-            let host = row.host;
             let kind = engine_family(engine_kind(row.workload));
-            let index = *groups.entry((host, kind)).or_insert_with(|| {
+            let index = *groups.entry(kind).or_insert_with(|| {
                 rows.push(HostRow::Engine {
-                    host,
                     kind,
+                    hosts: Vec::new(),
                     services: 0,
                     running: 0,
+                    stale_running: 0,
                 });
                 rows.len() - 1
             });
             if let HostRow::Engine {
-                services, running, ..
+                hosts,
+                services,
+                running,
+                stale_running,
+                ..
             } = &mut rows[index]
             {
+                let is_running = row.workload.process.eq_ignore_ascii_case("running");
                 *services += 1;
-                *running += usize::from(row.workload.process.eq_ignore_ascii_case("running"));
+                if row.stale {
+                    *stale_running += usize::from(is_running);
+                } else {
+                    *running += usize::from(is_running);
+                }
+                if let Some(existing) = hosts.iter_mut().find(|h| h.host == row.host) {
+                    existing.services += 1;
+                    existing.running += usize::from(is_running);
+                } else {
+                    hosts.push(EngineHostSummary {
+                        host: row.host,
+                        stale: row.stale,
+                        services: 1,
+                        running: usize::from(is_running),
+                    });
+                }
             }
         }
         rows
     }
 
-    fn engine_model_rows<'a>(&'a self, host: &'a str, kind: &str) -> Vec<HostRow<'a>> {
-        let mut rows = Vec::new();
-        let mut unavailable = Vec::new();
-        let mut listed = std::collections::BTreeSet::new();
-        for row in self
-            .workload_rows()
-            .into_iter()
-            .filter(|r| r.host == host && engine_family(engine_kind(r.workload)) == kind)
-        {
+    /// Hosts that report at least one workload in engine family `kind`, in fleet order.
+    pub fn engine_hosts(&self, kind: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        for row in self.workload_rows() {
+            if engine_family(engine_kind(row.workload)) == kind
+                && !out.iter().any(|h| *h == row.host)
+            {
+                out.push(row.host);
+            }
+        }
+        out
+    }
+
+    /// Verified targets on OTHER engine families for the exact `variant_id`.
+    /// Never guesses by extension or model-family name.
+    pub fn other_engine_targets(
+        &self,
+        current_kind: &str,
+        variant_id: &str,
+    ) -> Vec<(String, String, String)> {
+        let mut found = std::collections::BTreeSet::new();
+        for row in self.workload_rows() {
             let w = row.workload;
-            let service_kind = engine_kind(w);
-            if !model_server(service_kind) {
-                listed.insert(w.model.as_str());
-                listed.extend(w.served_model.as_deref());
-                rows.push(HostRow::Service(row));
+            let svc_kind = engine_kind(w);
+            let fam = engine_family(svc_kind);
+            if fam == current_kind {
                 continue;
             }
-            let models = self
-                .engine_inventory
-                .as_ref()
-                .and_then(|inv| inv.services.get(&w.name));
-            // The router has its own selectable row. Its models only expose
-            // model-scoped actions, even when the router serves a single ID.
-            if service_kind == "llama_cpp_router" {
-                rows.push(HostRow::Service(row.clone()));
-            }
-            let Some(models) = models.filter(|m| !m.available.is_empty()) else {
-                if service_kind != "llama_cpp_router" {
-                    unavailable.push(HostRow::Service(row));
+            if model_server(svc_kind) {
+                if let Some(list) = self
+                    .service_models
+                    .get(row.host)
+                    .and_then(|s| s.get(&w.name))
+                {
+                    if list.available.iter().any(|id| id == variant_id)
+                        || list
+                            .loaded
+                            .as_ref()
+                            .is_some_and(|l| l.iter().any(|id| id == variant_id))
+                    {
+                        found.insert((
+                            engine_label(fam).to_string(),
+                            row.host.to_string(),
+                            w.name.clone(),
+                        ));
+                    }
                 }
+            } else {
+                let exact_served = crate::search::verified_model(w) == Some(variant_id);
+                let exact_configured =
+                    !w.model.is_empty() && w.model != "-" && w.model == variant_id;
+                if exact_served || exact_configured {
+                    found.insert((
+                        engine_label(fam).to_string(),
+                        row.host.to_string(),
+                        w.name.clone(),
+                    ));
+                }
+            }
+        }
+        for host_presets in &self.presets {
+            let Ok(list) = &host_presets.result else {
                 continue;
             };
-            for id in &models.available {
-                listed.insert(id.as_str());
-                let state = if row.stale {
-                    "Last reported · host offline"
-                } else if w.process.eq_ignore_ascii_case("stopped") {
-                    "Service stopped"
-                } else if !w.process.eq_ignore_ascii_case("running") {
-                    "Service state unknown"
-                } else {
-                    match &models.loaded {
-                        None => "Available · load state unknown",
-                        Some(loaded) if loaded.contains(id) => "Loaded",
-                        Some(_) => "Available · not loaded",
-                    }
+            for p in &list.presets {
+                let Some(link) = &p.link else { continue };
+                let Some(w) = self.workload_on(&host_presets.host, &link.workload) else {
+                    continue;
                 };
-                rows.push(HostRow::Model {
-                    host,
-                    id,
-                    state,
-                    owner: Some(row.clone()),
-                });
+                let fam = engine_family(engine_kind(w));
+                if fam == current_kind {
+                    continue;
+                }
+                if p.served_name == variant_id || p.model_id == variant_id {
+                    found.insert((
+                        engine_label(fam).to_string(),
+                        host_presets.host.clone(),
+                        link.workload.clone(),
+                    ));
+                }
             }
         }
-        if let Some(inventory) = &self.engine_inventory {
-            rows.extend(
-                inventory
-                    .catalog
-                    .iter()
-                    .filter(|id| !listed.contains(id.as_str()))
-                    .map(|id| HostRow::Model {
+        if current_kind != "strata" {
+            for host_cat in &self.catalog {
+                let Ok(cat) = &host_cat.result else { continue };
+                for v in &cat.strata {
+                    if !v.workloads.is_empty()
+                        && v.served_name.as_deref() == Some(variant_id)
+                    {
+                        found.insert((
+                            engine_label("strata").to_string(),
+                            host_cat.host.clone(),
+                            v.workloads[0].clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        found.into_iter().collect()
+    }
+
+    fn engine_model_rows<'a>(&'a self, kind: &str) -> Vec<HostRow<'a>> {
+        let mut rows = Vec::new();
+        let mut unavailable = Vec::new();
+        let hosts = self.engine_hosts(kind);
+        for host in hosts {
+            let host_stale = self.host_stale(host);
+            let host_inv = self
+                .engine_inventory
+                .as_ref()
+                .and_then(|inv| inv.hosts.get(host));
+            let strata_variants: &[llmctl_client::catalog::StrataVariant] = if kind == "strata" {
+                host_inv
+                    .map(|i| i.strata.as_slice())
+                    .or_else(|| {
+                        self.catalog
+                            .iter()
+                            .find(|h| h.host == host)
+                            .and_then(|h| h.result.as_ref().ok())
+                            .map(|c| c.strata.as_slice())
+                    })
+                    .unwrap_or(&[])
+            } else {
+                &[]
+            };
+            let host_presets: &[llmctl_client::catalog::PresetSummary] = host_inv
+                .map(|i| i.presets.as_slice())
+                .or_else(|| {
+                    self.presets
+                        .iter()
+                        .find(|h| h.host == host)
+                        .and_then(|h| h.result.as_ref().ok())
+                        .map(|p| p.presets.as_slice())
+                })
+                .unwrap_or(&[]);
+            let host_catalog: &[llmctl_client::catalog::CatalogModel] = host_inv
+                .map(|i| i.catalog.as_slice())
+                .or_else(|| {
+                    self.catalog
+                        .iter()
+                        .find(|h| h.host == host)
+                        .and_then(|h| h.result.as_ref().ok())
+                        .map(|c| c.models.as_slice())
+                })
+                .unwrap_or(&[]);
+
+            let mut listed_ids = std::collections::BTreeSet::new();
+            let mut claimed_strata_workloads = std::collections::BTreeSet::new();
+            let mut active_workload_models = std::collections::BTreeSet::new();
+
+            if kind == "strata" {
+                for v in strata_variants {
+                    for w in &v.workloads {
+                        claimed_strata_workloads.insert(w.as_str());
+                    }
+                }
+            }
+
+            let host_workloads: Vec<WorkloadRow<'a>> = self
+                .workload_rows()
+                .into_iter()
+                .filter(|r| r.host == host && engine_family(engine_kind(r.workload)) == kind)
+                .collect();
+
+            for row in &host_workloads {
+                let w = row.workload;
+                let service_kind = engine_kind(w);
+                if !model_server(service_kind) {
+                    if kind == "strata" && claimed_strata_workloads.contains(w.name.as_str()) {
+                        continue;
+                    }
+                    let verified = crate::search::verified_model(w);
+                    let id = verified
+                        .or(w.served_model.as_deref())
+                        .unwrap_or(w.model.as_str())
+                        .to_string();
+                    listed_ids.insert(id.clone());
+                    if !w.model.is_empty() && w.model != "-" {
+                        listed_ids.insert(w.model.clone());
+                    }
+                    let (state, state_detail) = if row.stale {
+                        ("Unknown", Some("host offline".into()))
+                    } else if w.observation_unknown {
+                        ("Unknown", Some("observation unavailable".into()))
+                    } else if verified.is_some() {
+                        active_workload_models.insert((w.name.clone(), id.clone()));
+                        ("Serving", Some("verified ready".into()))
+                    } else if w.process.eq_ignore_ascii_case("stopped") {
+                        ("Configured", Some("service stopped".into()))
+                    } else if w.process.eq_ignore_ascii_case("running") {
+                        ("Configured", Some(format!("{} · unverified", w.readiness)))
+                    } else {
+                        ("Unknown", Some("service state unknown".into()))
+                    };
+                    rows.push(HostRow::Model(EngineModelRow {
                         host,
                         id,
-                        state: "Configured in catalog · availability unverified",
-                        owner: None,
-                    }),
-            );
+                        variant: None,
+                        state,
+                        state_detail,
+                        owner: Some(row.clone()),
+                        preset: None,
+                        evidence: ModelEvidence::Service,
+                        lane_engine: None,
+                        supports_load: false,
+                        supports_unload: false,
+                    }));
+                    continue;
+                }
+
+                // Multi-model router keeps its own selectable row for router-scoped controls.
+                if service_kind == "llama_cpp_router" {
+                    rows.push(HostRow::Service(row.clone()));
+                }
+                let models = host_inv
+                    .and_then(|inv| inv.services.get(&w.name))
+                    .or_else(|| self.service_models.get(host).and_then(|s| s.get(&w.name)));
+                let Some(models) = models.filter(|m| !m.available.is_empty()) else {
+                    if service_kind != "llama_cpp_router" {
+                        unavailable.push(HostRow::Service(row.clone()));
+                    }
+                    continue;
+                };
+                for id in &models.available {
+                    listed_ids.insert(id.clone());
+                    let (state, state_detail) = if row.stale {
+                        ("Unknown", Some("host offline".into()))
+                    } else if w.observation_unknown {
+                        ("Unknown", Some("observation unavailable".into()))
+                    } else if w.process.eq_ignore_ascii_case("stopped") {
+                        ("Configured", Some("service stopped".into()))
+                    } else if !w.process.eq_ignore_ascii_case("running") {
+                        ("Unknown", Some("service state unknown".into()))
+                    } else {
+                        match &models.loaded {
+                            None => ("Unknown", Some("load state unknown".into())),
+                            Some(loaded) if loaded.contains(id) => ("Loaded", None),
+                            Some(_) if models.supports_load || service_kind == "llama_swap" => {
+                                ("Available to load", None)
+                            }
+                            Some(_) => ("Available", Some("not loaded".into())),
+                        }
+                    };
+                    let lane_engine = if service_kind == "llama_swap" {
+                        models
+                            .lane_engines
+                            .get(id)
+                            .and_then(|k| known_kind(k))
+                            .map(|k| canonical_kind(k).to_string())
+                    } else {
+                        None
+                    };
+                    rows.push(HostRow::Model(EngineModelRow {
+                        host,
+                        id: id.clone(),
+                        variant: None,
+                        state,
+                        state_detail,
+                        owner: Some(row.clone()),
+                        preset: None,
+                        evidence: ModelEvidence::Service,
+                        lane_engine,
+                        supports_load: models.supports_load || service_kind == "llama_swap",
+                        supports_unload: models.supports_unload,
+                    }));
+                }
+            }
+
+            // Strata weight variants: preserve distinct (weights, pack) even when they share served_name.
+            if kind == "strata" {
+                for v in strata_variants {
+                    let id = v
+                        .served_name
+                        .clone()
+                        .unwrap_or_else(|| short_name(&v.weights).to_string());
+                    listed_ids.insert(id.clone());
+                    let serving_owner = (!host_stale).then(|| {
+                        v.workloads.iter().find_map(|wn| {
+                            host_workloads.iter().find(|r| {
+                                r.workload.name == *wn
+                                    && crate::search::verified_model(r.workload)
+                                        .is_some_and(|m| Some(m) == v.served_name.as_deref())
+                            })
+                        })
+                    }).flatten();
+                    let configured_owner = serving_owner.or_else(|| {
+                        v.workloads.iter().find_map(|wn| {
+                            host_workloads.iter().find(|r| r.workload.name == *wn)
+                        })
+                    });
+                    let (state, state_detail) = if host_stale {
+                        ("Unknown", Some("host offline".into()))
+                    } else if serving_owner.is_some() {
+                        ("Serving", Some("verified ready".into()))
+                    } else if configured_owner.is_some() {
+                        ("Configured", Some("service stopped".into()))
+                    } else if !v.configs.is_empty() {
+                        ("Needs setup", Some("config found · no launch service".into()))
+                    } else {
+                        ("Needs setup", Some("no launch config or service".into()))
+                    };
+                    rows.push(HostRow::Model(EngineModelRow {
+                        host,
+                        id,
+                        variant: Some(strata_variant_tag(&v.weights, v.pack.as_deref())),
+                        state,
+                        state_detail,
+                        owner: configured_owner.cloned(),
+                        preset: None,
+                        evidence: ModelEvidence::Strata {
+                            weights: v.weights.clone(),
+                            pack: v.pack.clone(),
+                            configs: v.configs.clone(),
+                            workloads: v.workloads.clone(),
+                        },
+                        lane_engine: None,
+                        supports_load: false,
+                        supports_unload: false,
+                    }));
+                }
+            }
+
+            // Launch presets for this engine on this host.
+            for p in host_presets {
+                let linked_row = p.link.as_ref().and_then(|link| {
+                    self.workload_rows()
+                        .into_iter()
+                        .find(|r| r.host == host && r.workload.name == link.workload)
+                });
+                let preset_family = linked_row
+                    .as_ref()
+                    .map(|r| engine_family(engine_kind(r.workload)))
+                    .unwrap_or("vllm");
+                if preset_family != kind {
+                    continue;
+                }
+                if linked_row.as_ref().is_some_and(|r| {
+                    p.link.as_ref().is_some_and(|l| l.active)
+                        && active_workload_models
+                            .contains(&(r.workload.name.clone(), p.served_name.clone()))
+                }) {
+                    continue;
+                }
+                listed_ids.insert(p.served_name.clone());
+                let (state, state_detail, linked, missing) = if host_stale {
+                    ("Unknown", Some("host offline".into()), linked_row.is_some(), None)
+                } else if linked_row.is_some() {
+                    (
+                        "Configured",
+                        Some(format!("preset {}", p.alias)),
+                        true,
+                        None,
+                    )
+                } else {
+                    let why = p
+                        .link_error
+                        .clone()
+                        .unwrap_or_else(|| "no linked launch service".into());
+                    ("Needs setup", Some(why.clone()), false, Some(why))
+                };
+                rows.push(HostRow::Model(EngineModelRow {
+                    host,
+                    id: p.served_name.clone(),
+                    variant: Some(format!("preset {}", p.alias)),
+                    state,
+                    state_detail,
+                    owner: linked_row,
+                    preset: linked.then(|| p.alias.clone()),
+                    evidence: ModelEvidence::Preset {
+                        alias: p.alias.clone(),
+                        linked,
+                        missing,
+                    },
+                    lane_engine: None,
+                    supports_load: false,
+                    supports_unload: false,
+                }));
+            }
+
+            // Catalog-only records for this engine on this host: preserve distinct paths/sources.
+            let mut catalog_id_counts: BTreeMap<String, usize> = BTreeMap::new();
+            for m in host_catalog
+                .iter()
+                .filter(|m| m.enabled && engine_family(canonical_kind(&m.engine)) == kind)
+            {
+                *catalog_id_counts.entry(m.registry_key().1).or_default() += 1;
+            }
+            let mut seen_catalog = std::collections::BTreeSet::new();
+            for m in host_catalog {
+                if !m.enabled || engine_family(canonical_kind(&m.engine)) != kind {
+                    continue;
+                }
+                let id = m.registry_key().1;
+                let variant = m
+                    .path
+                    .as_deref()
+                    .map(|p| short_name(p).to_string())
+                    .or_else(|| m.source.clone().filter(|s| s != &id));
+                let has_distinct_siblings = catalog_id_counts.get(&id).copied().unwrap_or(0) > 1;
+                if listed_ids.contains(&id) && !has_distinct_siblings {
+                    continue;
+                }
+                let dedup_key = (id.clone(), m.path.clone(), m.source.clone());
+                if !seen_catalog.insert(dedup_key) {
+                    continue;
+                }
+                rows.push(HostRow::Model(EngineModelRow {
+                    host,
+                    id,
+                    variant,
+                    state: "Needs setup",
+                    state_detail: Some("catalog record only".into()),
+                    owner: None,
+                    preset: None,
+                    evidence: ModelEvidence::Catalog {
+                        source: m.source.clone(),
+                        path: m.path.clone(),
+                        store: m.store.clone(),
+                    },
+                    lane_engine: None,
+                    supports_load: false,
+                    supports_unload: false,
+                }));
+            }
         }
+
         // Keep service controls reachable even when an offline or empty service cannot list models.
         rows.extend(unavailable);
+
+        let query = self.engine_query.trim().to_lowercase();
+        if !query.is_empty() {
+            rows.retain(|row| match row {
+                HostRow::Engine { .. } => true,
+                HostRow::Service(w) => [
+                    w.host,
+                    w.workload.name.as_str(),
+                    w.workload.model.as_str(),
+                    w.workload.served_model.as_deref().unwrap_or(""),
+                ]
+                .iter()
+                .any(|s| s.to_lowercase().contains(&query)),
+                HostRow::Model(m) => {
+                    let mut hay = vec![
+                        m.host,
+                        m.id.as_str(),
+                        m.state,
+                        m.variant.as_deref().unwrap_or(""),
+                        m.state_detail.as_deref().unwrap_or(""),
+                        m.owner.as_ref().map(|w| w.workload.name.as_str()).unwrap_or(""),
+                        m.preset.as_deref().unwrap_or(""),
+                        m.lane_engine.as_deref().unwrap_or(""),
+                    ];
+                    match &m.evidence {
+                        ModelEvidence::Strata { weights, pack, configs, workloads } => {
+                            hay.push(weights.as_str());
+                            if let Some(p) = pack {
+                                hay.push(p.as_str());
+                            }
+                            for c in configs {
+                                hay.push(c.as_str());
+                            }
+                            for w in workloads {
+                                hay.push(w.as_str());
+                            }
+                        }
+                        ModelEvidence::Catalog { source, path, store } => {
+                            if let Some(s) = source {
+                                hay.push(s.as_str());
+                            }
+                            if let Some(p) = path {
+                                hay.push(p.as_str());
+                            }
+                            if let Some(st) = store {
+                                hay.push(st.as_str());
+                            }
+                        }
+                        ModelEvidence::Preset { alias, .. } => hay.push(alias.as_str()),
+                        ModelEvidence::Service => {}
+                    }
+                    hay.into_iter().any(|s| s.to_lowercase().contains(&query))
+                }
+            });
+        }
         rows
     }
 
     pub(super) fn request_engine_models(&mut self, now: Instant) -> Vec<Request> {
-        let Some((host, kind)) = &self.open_engine else {
+        let Some(kind) = self.open_engine.clone() else {
             return Vec::new();
         };
         self.engine_requested = Some(now);
         self.engine_generation += 1;
-        if self.host_stale(host) {
+        let mut hosts = Vec::new();
+        for host in self.engine_hosts(&kind) {
+            if self.host_stale(host) {
+                continue;
+            }
+            let services = self
+                .workload_rows()
+                .into_iter()
+                .filter(|w| {
+                    let service_kind = engine_kind(w.workload);
+                    w.host == host
+                        && engine_family(service_kind) == kind
+                        && model_server(service_kind)
+                        && (kind == "llama_swap"
+                            || w.workload.process.eq_ignore_ascii_case("running"))
+                })
+                .map(|w| (w.workload.name.clone(), engine_kind(w.workload).to_string()))
+                .collect();
+            hosts.push((host.to_string(), services));
+        }
+        if hosts.is_empty() {
             return Vec::new();
         }
-        let services = self
-            .workload_rows()
-            .into_iter()
-            .filter(|w| {
-                let service_kind = engine_kind(w.workload);
-                w.host == host
-                    && engine_family(service_kind) == kind
-                    && model_server(service_kind)
-                    && (kind == "llama_swap" || w.workload.process.eq_ignore_ascii_case("running"))
-            })
-            .map(|w| w.workload.name.clone())
-            .collect();
         vec![Request::EngineModels {
             generation: self.engine_generation,
-            host: host.clone(),
-            kind: kind.clone(),
-            services,
+            kind,
+            hosts,
         }]
     }
 
     pub(super) fn host_key(&mut self, key: KeyCode, now: Instant) -> Vec<Request> {
         self.engine_initial_selection = false;
         if key == KeyCode::Esc {
-            if let Some((host, kind)) = self.open_engine.take() {
+            if !self.engine_query.is_empty() {
+                self.engine_query.clear();
+                self.hosts_sel = 0;
+                self.message = None;
+                return Vec::new();
+            }
+            if let Some(kind) = self.open_engine.take() {
                 self.engine_inventory = None;
-                self.hosts_sel = self.host_rows().iter().position(|row|
-                    matches!(row, HostRow::Engine { host: h, kind: k, .. } if *h == host && *k == kind)
-                ).unwrap_or(usize::MAX);
+                self.engine_query.clear();
+                self.hosts_sel = self
+                    .host_rows()
+                    .iter()
+                    .position(|row| matches!(row, HostRow::Engine { kind: k, .. } if *k == kind))
+                    .unwrap_or(usize::MAX);
             }
             self.message = None;
             return Vec::new();
@@ -278,48 +783,108 @@ impl App {
             matches!(key, KeyCode::Down | KeyCode::Char('j')),
         );
         let row = rows.get(selection);
-        let command = match (key, row) {
-            (KeyCode::Enter, Some(HostRow::Engine { host, kind, .. })) => {
-                self.open_engine = Some((host.to_string(), kind.to_string()));
-                self.hosts_sel = 0;
-                self.engine_inventory = None;
-                self.engine_initial_selection = true;
-                return self.request_engine_models(now);
+        enum Action {
+            OpenEngine(String),
+            Logs(String, String),
+            Inspect(String, String, String),
+            Stop(String, String, bool),
+            Run(String, String, bool),
+            PresetRun(String, String, bool),
+            Unload(String, String, String),
+        }
+        let action = match (key, row) {
+            (KeyCode::Enter, Some(HostRow::Engine { kind, .. })) => {
+                Some(Action::OpenEngine((*kind).to_string()))
             }
-            (KeyCode::Char('u'), Some(HostRow::Model { owner: Some(row), id, state: "Loaded", .. }))
-                if engine_kind(row.workload) == "llama_cpp_router" && !row.stale && !self.read_only =>
+            (KeyCode::Char('i'), Some(HostRow::Model(m)))
+                if matches!(m.state, "Serving" | "Loaded") =>
             {
-                let (host, service, model) = (row.host.to_owned(), row.workload.name.clone(), id.to_string());
-                return self.preview_unload(host, service, model);
+                m.owner
+                    .as_ref()
+                    .filter(|o| !o.stale)
+                    .map(|o| Action::Inspect(m.host.to_string(), o.workload.name.clone(), m.id.clone()))
             }
-            (KeyCode::Char('s' | 'S'), Some(HostRow::Model { owner: Some(row), .. }))
-                if engine_kind(row.workload) == "llama_cpp_router" => None,
-            (
-                KeyCode::Enter | KeyCode::Char('s' | 'S'),
-                Some(
-                    HostRow::Service(row)
-                    | HostRow::Model {
-                        owner: Some(row), ..
-                    },
-                ),
-            ) => Some((row.host.to_owned(), row.workload.name.clone(), row.stale)),
+            (KeyCode::Char('p'), Some(HostRow::Model(m)))
+                if m.state == "Configured" && !self.read_only =>
+            {
+                if let Some(alias) = &m.preset {
+                    let stale = m.owner.as_ref().is_some_and(|o| o.stale);
+                    Some(Action::PresetRun(m.host.to_string(), alias.clone(), stale))
+                } else {
+                    m.owner
+                        .as_ref()
+                        .filter(|o| !model_server(engine_kind(o.workload)))
+                        .map(|o| Action::Run(o.host.to_owned(), o.workload.name.clone(), o.stale))
+                }
+            }
+            (KeyCode::Char('u'), Some(HostRow::Model(m)))
+                if m.state == "Loaded" && !self.read_only =>
+            {
+                m.owner
+                    .as_ref()
+                    .filter(|o| engine_kind(o.workload) == "llama_cpp_router" && !o.stale)
+                    .map(|o| Action::Unload(o.host.to_owned(), o.workload.name.clone(), m.id.clone()))
+            }
+            (KeyCode::Char('s' | 'S'), Some(HostRow::Model(m)))
+                if m.owner
+                    .as_ref()
+                    .is_some_and(|o| engine_kind(o.workload) == "llama_cpp_router") =>
+            {
+                None
+            }
+            (KeyCode::Char('s' | 'S'), Some(HostRow::Service(row))) => {
+                Some(Action::Stop(row.host.to_owned(), row.workload.name.clone(), row.stale))
+            }
+            (KeyCode::Char('s' | 'S'), Some(HostRow::Model(m))) => m
+                .owner
+                .as_ref()
+                .map(|o| Action::Stop(o.host.to_owned(), o.workload.name.clone(), o.stale)),
+            (KeyCode::Enter, Some(HostRow::Service(row))) => {
+                Some(Action::Logs(row.host.to_owned(), row.workload.name.clone()))
+            }
+            (KeyCode::Enter, Some(HostRow::Model(m))) => m
+                .owner
+                .as_ref()
+                .map(|o| Action::Logs(o.host.to_owned(), o.workload.name.clone())),
             _ => None,
         };
         self.hosts_sel = selection;
-        let Some((host, workload, stale)) = command else {
-            return Vec::new();
-        };
-        if key == KeyCode::Enter {
-            self.open_logs(
+        match action {
+            Some(Action::OpenEngine(kind)) => {
+                self.open_engine = Some(kind);
+                self.hosts_sel = 0;
+                self.engine_inventory = None;
+                self.engine_query.clear();
+                self.engine_initial_selection = true;
+                self.request_engine_models(now)
+            }
+            Some(Action::Logs(host, workload)) => self.open_logs(
                 LogTarget {
                     host,
                     workload,
                     lane: None,
                 },
                 now,
-            )
-        } else {
-            self.start_preview(OpKind::Stop, host, workload, stale)
+            ),
+            Some(Action::Inspect(host, service, model)) => {
+                self.modal = Some(Modal::ModelInfo {
+                    host,
+                    service,
+                    model,
+                });
+                Vec::new()
+            }
+            Some(Action::Stop(host, workload, stale)) => {
+                self.start_preview(OpKind::Stop, host, workload, stale)
+            }
+            Some(Action::Run(host, workload, stale)) => {
+                self.start_preview(OpKind::Run, host, workload, stale)
+            }
+            Some(Action::PresetRun(host, alias, stale)) => {
+                self.start_preset_preview(&host, &alias, stale)
+            }
+            Some(Action::Unload(host, service, model)) => self.preview_unload(host, service, model),
+            None => Vec::new(),
         }
     }
 }

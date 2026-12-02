@@ -1,4 +1,4 @@
- llmctl  h Serving  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
+ llmctl  d Engines  h Serving  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
 ┌ Operations (3) · mbp2 STALE, skipped ────────────────────────────────────────────────────────────────────────────────────────────┐
 │workstation  11-18 17:55:00 9f1e0d7c restart    ollama-gpu1          executing        phases 1/2                                  │
 │workstation  11-18 17:55:00 0b5f2c9e run        vllm-engine          needs_attention  phases 1/2  [ack pending]                   │

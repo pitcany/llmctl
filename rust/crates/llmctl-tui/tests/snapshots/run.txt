@@ -1,4 +1,4 @@
- llmctl  h Serving  d Hosts  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
+ llmctl  d Engines  h Serving  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
 ┌ Service controls by host · b models · p launch configurations · l logs ──────────────────────────────────────────────────────────┐
 │ Launch configurations · presets on workstation                                                                                   │
 │  qwen27b                qwen-qwen27b           tp 2  ctx 262144 serving                                                          │

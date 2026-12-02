@@ -37,17 +37,20 @@ fn all_host_arrival_orders_preserve_the_first_target_and_removal_disarms_it() {
         ["c", "b", "a"],
     ] {
         let mut app = App::new(["a", "b", "c"].map(String::from).to_vec(), false);
-        press(&mut app, KeyCode::Char('d'));
-        for host in order {
+        assert_eq!(app.screen, Screen::Hosts);
+        reply(&mut app, order[0], &[("flash", "Flash/Next")]);
+        press(&mut app, KeyCode::Enter);
+        for host in &order[1..] {
             reply(&mut app, host, &[("flash", "Flash/Next")]);
-            let row = &app.workload_rows()[app.hosts_sel];
-            assert_eq!((row.host, row.workload.name.as_str()), (order[0], "flash"));
+            let llmctl_tui::app::hosts::HostRow::Model(m) = &app.host_rows()[app.hosts_sel] else {
+                panic!("expected model row");
+            };
+            assert_eq!((m.host, m.owner.as_ref().unwrap().workload.name.as_str()), (order[0], "flash"));
         }
         reply(&mut app, order[0], &[]);
         assert!(press(&mut app, KeyCode::Char('s')).is_empty());
         assert!(app.modal.is_none());
         press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Enter);
         assert!(
             matches!(press(&mut app,KeyCode::Char('s')).as_slice(),[Request::Plan{host,kind:OpKind::Stop,..}] if host!=order[0])
         );
@@ -171,16 +174,18 @@ fn hosts_engine_drilldown_preserves_service_identity_and_escape_returns_to_the_g
     ds.engine_kind = flash.engine_kind.clone();
     status.workloads = vec![flash, ds];
     app.on_msg(Msg::Hosts(vec![snapshot("workstation", status.clone(), true)]), Instant::now());
+    assert_eq!(app.screen, Screen::Hosts);
+    press(&mut app, KeyCode::Char('h'));
     assert!(render(&app, 80, 25).contains("qwen3.8-flash-next-strata · verified ready"));
     press(&mut app, KeyCode::Char('d'));
     let overview = render(&app, 80, 25);
-    assert!(overview.contains("Strata") && overview.contains("2 services · 1 running"));
+    assert!(overview.contains("Strata") && overview.contains("workstation") && overview.contains("2 services · 1 running"), "{overview}");
     assert!(press(&mut app, KeyCode::Char('s')).is_empty());
     assert!(app.modal.is_none());
     assert!(matches!(press(&mut app, KeyCode::Enter).as_slice(), [Request::EngineModels { .. }]));
     for (w, h) in [(80, 25), (132, 42)] {
         let frame = render(&app, w, h);
-        for label in ["Verified model  qwen3.8-flash-next-strata", "deepseek-v4.1-flash", "Stopped · NotReady · service dsv41"] {
+        for label in ["Verified model  qwen3.8-flash-next-strata", "deepseek-v4.1-flash", "Configured (service stopped) · service dsv41"] {
             assert!(frame.contains(label), "{frame}");
         }
     }
@@ -191,7 +196,7 @@ fn hosts_engine_drilldown_preserves_service_identity_and_escape_returns_to_the_g
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Esc);
     assert!(app.open_engine.is_none());
-    assert!(render(&app, 80, 25).contains("Hosts · workstation / Strata"));
+    assert!(render(&app, 80, 25).contains("Engines · Strata"));
 }
 
 #[test]
@@ -227,7 +232,7 @@ fn slash_starts_a_new_search_and_empty_catalog_has_no_record_action() {
 
 #[test]
 fn engine_inventory_is_scoped_and_catalog_only_models_cannot_stop_a_service() {
-    use llmctl_tui::app::hosts::{EngineInventory, ModelList};
+    use llmctl_tui::app::hosts::{EngineInventory, HostEngineInventory, ModelList};
     let mut app = App::new(vec!["workstation".into()], false);
     let mut status = workstation_status();
     let mut server = workload("ollama", "Running", "Ready", "running", Some("ollama"));
@@ -236,24 +241,41 @@ fn engine_inventory_is_scoped_and_catalog_only_models_cannot_stop_a_service() {
     app.on_msg(Msg::Hosts(vec![snapshot("workstation", status, true)]), Instant::now());
     press(&mut app, KeyCode::Char('d'));
     let open = press(&mut app, KeyCode::Enter);
-    let [Request::EngineModels { generation, services, .. }] = open.as_slice() else { panic!("expected inventory") };
-    assert_eq!(services, &["ollama"]);
+    let [Request::EngineModels { generation, kind, hosts }] = open.as_slice() else { panic!("expected inventory") };
+    assert_eq!(kind, "ollama");
+    assert_eq!(hosts, &[("workstation".to_string(), vec![("ollama".to_string(), "ollama".to_string())])]);
     let inventory = EngineInventory {
-        services: [("ollama".into(), ModelList { available: vec!["a".into(), "b".into()], loaded: None })].into(),
-        catalog: vec!["a".into(), "c".into()],
-        catalog_unavailable: false,
+        hosts: [(
+            "workstation".into(),
+            HostEngineInventory {
+                services: [(
+                    "ollama".into(),
+                    ModelList { available: vec!["a".into(), "b".into()], loaded: None, ..Default::default() },
+                )]
+                .into(),
+                catalog: vec![
+                    llmctl_client::catalog::CatalogModel { source: None, ..common::catalog_record("a", "ollama", None) },
+                    llmctl_client::catalog::CatalogModel { source: None, ..common::catalog_record("c", "ollama", None) },
+                ],
+                strata: vec![],
+                presets: vec![],
+                catalog_unavailable: false,
+            },
+        )]
+        .into(),
     };
-    app.on_msg(Msg::EngineModels { generation: *generation, inventory }, Instant::now());
+    app.on_msg(Msg::EngineModels { generation: *generation, kind: kind.clone(), inventory }, Instant::now());
     assert_eq!(app.host_rows().len(), 3);
-    assert!(render(&app, 80, 25).contains("Available · load state unknown"));
+    assert!(render(&app, 80, 25).contains("Unknown (load state unknown)"));
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
     assert!(press(&mut app, KeyCode::Char('s')).is_empty());
     assert!(app.modal.is_none());
-    assert!(render(&app, 80, 25).contains("Model  c"));
+    let detail = render(&app, 80, 25);
+    assert!(detail.contains("Model    c") && detail.contains("Evidence catalog record only"), "{detail}");
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Enter);
-    app.on_msg(Msg::EngineModels { generation: *generation, inventory: EngineInventory::default() }, Instant::now());
+    app.on_msg(Msg::EngineModels { generation: *generation, kind: kind.clone(), inventory: EngineInventory::default() }, Instant::now());
     assert!(app.engine_inventory.is_none());
 }
 
@@ -261,6 +283,7 @@ fn engine_inventory_is_scoped_and_catalog_only_models_cannot_stop_a_service() {
 fn a_late_manager_report_is_searchable_and_its_loss_cannot_arm_another_service() {
     use llmctl_tui::app::hosts::ModelList;
     let mut app = App::new(vec!["m5".into(), "workstation".into()], false);
+    press(&mut app, KeyCode::Char('h'));
     let model = "mimo9b-m5";
     let mut status = workstation_status();
     let mut manager = workload("llama-swap", "Running", "Ready", "running", None);
@@ -276,6 +299,7 @@ fn a_late_manager_report_is_searchable_and_its_loss_cannot_arm_another_service()
         models: [("llama-swap".into(), ModelList {
             available: loaded.iter().map(|id| id.to_string()).collect(),
             loaded: Some(loaded.iter().map(|id| id.to_string()).collect()),
+            ..Default::default()
         })].into(),
     };
     app.on_msg(reply_models(&[model, "qwen35b-m5"]), Instant::now());
@@ -298,6 +322,7 @@ fn a_late_manager_report_is_searchable_and_its_loss_cannot_arm_another_service()
 #[test]
 fn serving_inspection_tracks_the_exact_service_across_refreshes() {
     let mut app = App::new(vec!["workstation".into()], false);
+    app.screen = Screen::Serving;
     // Both services report the same verified ID. An old Run filter must not
     // affect inspection from Serving.
     app.query = "unrelated".into();

@@ -260,12 +260,13 @@ async fn a_sleeping_host_shows_stale_from_the_cache_within_the_timeout() {
     let m5 = r.app.hosts.iter().find(|h| h.name == "m5").unwrap();
     assert!(m5.is_stale());
     assert!(m5.shown().is_some(), "cached observations must be shown");
-    assert!(screen_text(&r).contains("Host offline · current models unknown"));
-    r.step(key('d')).unwrap();
     let text = screen_text(&r);
     assert!(text.contains("STALE"), "{text}");
     assert!(text.contains("last seen running"), "{text}");
     assert!(!text.lines().any(|l| l.contains("llama-swap") && l.contains("stopped")), "a sleeping host is never 'stopped'");
+    r.step(key('h')).unwrap();
+    assert!(screen_text(&r).contains("Host offline · current models unknown"));
+    r.step(key('d')).unwrap();
 
     // Other screens skip it rather than wait on it.
     r.step(key('o')).unwrap();
@@ -354,18 +355,18 @@ async fn gpu_screen_gathers_lanes_and_engine_models_and_hosts_show_them_as_rows(
     assert!(mac.ops.lock().unwrap().is_empty());
     r.step(key('d')).unwrap();
     assert!(!screen_text(&r).contains("gpt-oss-120b"), "overview contains only engines");
-    for (host, engine, available, loaded) in [
-        ("workstation", "llama_cpp", "another-model", "gpt-oss-120b"),
-        ("m5", "llama_swap", "gemma-27b", "qwen3-30b"),
+    for (engine, available, avail_state, loaded) in [
+        ("llama_cpp", "another-model", "Available", "gpt-oss-120b"),
+        ("llama_swap", "gemma-27b", "Available to load", "qwen3-30b"),
     ] {
         r.app.hosts_sel = r.app.host_rows().iter().position(|row| matches!(row,
-            llmctl_tui::app::hosts::HostRow::Engine { host: h, kind, .. } if *h == host && *kind == engine)).unwrap();
+            llmctl_tui::app::hosts::HostRow::Engine { kind, .. } if *kind == engine)).unwrap();
         r.step(code(KeyCode::Enter)).unwrap();
         settle(&mut r, T, "available and loaded models", |r| {
             let rows = r.app.host_rows();
             let has = |id: &str, state: &str| rows.iter().any(|row| matches!(row,
-                llmctl_tui::app::hosts::HostRow::Model { id: m, state: s, .. } if *m == id && *s == state));
-            has(available, "Available · not loaded") && has(loaded, "Loaded")
+                llmctl_tui::app::hosts::HostRow::Model(m) if m.id == id && m.state == state));
+            has(available, avail_state) && has(loaded, "Loaded")
         }).await;
         let frame = screen_text(&r);
         assert!(frame.contains(available) && frame.contains(loaded), "{frame}");
@@ -688,7 +689,7 @@ async fn llama_cpp_service_and_model_controls_have_distinct_scopes_at_80x25() {
     settle(&mut r, T, "host inventory", |r| !r.app.hosts.is_empty()).await;
     r.step(key('d')).unwrap();
     assert_eq!(r.app.host_rows().len(), 1);
-    assert!(screen_text(&r).contains("llama.cpp   2 services · 2 running"));
+    assert!(screen_text(&r).contains("llama.cpp") && screen_text(&r).contains("2 services · 2 running"));
     r.step(code(KeyCode::Enter)).unwrap();
     settle(&mut r, T, "two router models", |r| r.app.host_rows().len() == 4).await;
     let frame = screen_text(&r);
@@ -725,7 +726,7 @@ async fn llama_cpp_service_and_model_controls_have_distinct_scopes_at_80x25() {
     assert_eq!(fake.ops.lock().unwrap().len(), 1);
     assert_eq!(fake.engines.lock().unwrap()[0].loaded.as_deref().unwrap(), &["b"]);
     r.step(code(KeyCode::Esc)).unwrap();
-    settle(&mut r, T, "refreshed model state", |r| screen_text(r).contains("Available · not loaded")).await;
+    settle(&mut r, T, "refreshed model state", |r| screen_text(r).contains("Available to load")).await;
     r.step(key('u')).unwrap();
     assert!(r.app.modal.is_none());
 }

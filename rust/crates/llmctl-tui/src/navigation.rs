@@ -6,6 +6,8 @@ impl App {
         if self.editing {
             let (query, selection) = if self.screen == Screen::Catalog {
                 (&mut self.catalog_query, &mut self.catalog_sel)
+            } else if self.screen == Screen::Hosts {
+                (&mut self.engine_query, &mut self.hosts_sel)
             } else {
                 (&mut self.query, &mut self.model_sel)
             };
@@ -24,6 +26,13 @@ impl App {
             return Some(Vec::new());
         }
         match key {
+            KeyCode::Char('/') if self.screen == Screen::Hosts && self.open_engine.is_some() => {
+                self.engine_query.clear();
+                self.hosts_sel = 0;
+                self.message = None;
+                self.editing = true;
+                Some(Vec::new())
+            }
             KeyCode::Char('/') if matches!(self.screen, Screen::Serving | Screen::Run | Screen::Catalog) => {
                 let from_serving = self.screen == Screen::Serving;
                 if from_serving { self.screen = Screen::Run; }
