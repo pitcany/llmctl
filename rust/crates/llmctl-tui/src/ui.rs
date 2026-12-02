@@ -1527,6 +1527,33 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
             }
         }
     }
+    for h in &app.catalog {
+        let host = h.host.as_str();
+        let mut header = false;
+        for row in &rows {
+            if let CatalogRow::Available { host: source_host, id, via, engine, evidence, .. } = row {
+                if *source_host != host { continue; }
+                if !header {
+                    items.push(ListItem::new(Line::styled(format!(" {host} · services and presets"), BOLD)));
+                    header = true;
+                }
+                selectable.push(items.len());
+                items.push(ListItem::new(Line::raw(format!("    {id}  ·  {engine}  ·  {evidence} ({via})"))));
+            }
+        }
+        if let Some(d) = app.discovery.get(host) {
+            for warning in &d.warnings {
+                items.push(ListItem::new(Line::styled(format!(" {host} · {warning}"), STALE)));
+            }
+        }
+        if let Some(p) = app.presets.iter().find(|p| p.host == host) {
+            match &p.result {
+                Err(e) => items.push(ListItem::new(Line::styled(format!(" {host} · presets unavailable: {e}"), STALE))),
+                Ok(list) if !list.invalid.is_empty() => items.push(ListItem::new(Line::styled(format!(" {host} · {} invalid preset files", list.invalid.len()), STALE))),
+                _ => {}
+            }
+        }
+    }
     for (host, scan) in &app.scans {
         let (title, lines): (String, Vec<Line<'static>>) = match scan {
             Ok(s) => {
@@ -1539,7 +1566,7 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
                     out.push(Line::styled(
                         format!(
                             "  + {:<34} {:<9} {}{}",
-                            truncate(&fdat.source, 34),
+                            truncate(if fdat.source.starts_with('/') { fdat.source.rsplit('/').next().unwrap_or(&fdat.source) } else { &fdat.source }, 34),
                             fdat.engine,
                             fdat.store,
                             if app.read_only { "" } else { " · R records" }
@@ -1560,13 +1587,8 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
         items.push(ListItem::new(Line::styled(format!(" {title}"), BOLD)));
         items.extend(lines.into_iter().map(ListItem::new));
     }
-    let section = if app.catalog.iter().any(|h| h.result.as_ref().is_ok_and(|c| !c.strata.is_empty())) {
-        "local models"
-    } else {
-        "stored models"
-    };
     let title = format!(
-        " Catalog · {section} ({}){} · / Search [{}] ",
+        " Catalog · fleet entries ({}){} · / Search [{}] ",
         rows.len(),
         stale_note(app),
         app.catalog_query
@@ -1618,6 +1640,15 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
             }
             out
         }
+        Some(CatalogRow::Available { host, id, engine, via, evidence, detail }) => {
+            let mut lines = vec![
+                Line::styled(format!("{host} · {id}"), BOLD),
+                Line::raw(format!("Engine  {engine}")),
+                Line::raw(format!("{evidence}  {via}")),
+            ];
+            if !detail.is_empty() { lines.push(Line::raw(detail.to_string())); }
+            lines
+        }
         Some(CatalogRow::Strata { host, variant, state }) => {
             let mut detail = vec![
                 Line::styled(format!("{host} · Strata · {state}"), BOLD),
@@ -1639,7 +1670,7 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
         }
         Some(CatalogRow::Found { host, found, .. }) => vec![
             Line::styled(format!("{host} · scanned weight"), BOLD),
-            Line::raw(format!("{} · engine {}", found.source, found.engine)),
+            Line::raw(format!("{} · scan suggests {}", found.source, found.engine)),
             Line::raw(format!("store {} · {}", found.store, found.path)),
             Line::styled(
                 if app.read_only || app.host_stale(host) {

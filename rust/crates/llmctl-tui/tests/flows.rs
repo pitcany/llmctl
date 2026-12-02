@@ -554,11 +554,9 @@ async fn a_late_sync_answer_never_replaces_an_open_modal() {
     assert!(!fake.calls().iter().any(|c| c.starts_with("admit")));
 }
 
-/// Review of the TUI leftovers: with an empty catalog there is no row to
-/// take a host from; `s` scans every host that answers, so `R` can be
-/// reached.
+/// Opening Catalog discovers weights even when there are no saved records.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_empty_catalog_can_still_be_scanned() {
+async fn an_empty_registry_automatically_discovers_unrecorded_weights() {
     let fake = ws();
     fake.scan_found.lock().unwrap().push(llmctl_client::catalog::ScanFound {
         store: "hf-cache".into(),
@@ -571,11 +569,49 @@ async fn an_empty_catalog_can_still_be_scanned() {
     settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
     r.step(key('m')).unwrap();
     settle(&mut r, T, "catalog", |r| !r.app.catalog.is_empty()).await;
-    assert!(r.app.catalog_rows().is_empty());
-    r.step(key('s')).unwrap();
+    assert!(fake.calls().iter().any(|c| c == "scan add=false"));
     settle(&mut r, T, "scan", |r| !r.app.scans.is_empty()).await;
     assert!(screen_text(&r).contains("Maya-M"), "{}", screen_text(&r));
     assert!(!r.app.catalog_rows().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_discovers_stopped_routers_and_live_models_by_engine() {
+    let fake = ws();
+    let swap = workload("llama-swap", "Stopped", "NotReady", "stopped", None);
+    let mut router = workload("local-router", "Stopped", "NotReady", "stopped", None);
+    router.engine_kind = Some("llama_cpp_router".into());
+    let mut live = workload("custom", "Running", "Ready", "running", Some("configured"));
+    live.engine_kind = Some("custom_backend".into());
+    fake.status.lock().unwrap().workloads = vec![swap, router, live];
+    *fake.lanes.lock().unwrap() = Some(LaneFixture {
+        workload: "llama-swap".into(), lanes: vec!["glm53-m5".into()], running: vec![], peaks: Default::default(), budget: None,
+    });
+    fake.lane_engines.lock().unwrap().insert("glm53-m5".into(), "ds4".into());
+    *fake.router_inventory.lock().unwrap() = Some(serde_json::from_value(serde_json::json!({
+        "workload": "local-router", "preset_path": "/router.ini", "revision": 1, "drift": false,
+        "router_answers": false, "models_max": 1, "validation": [],
+        "models": [{"record": {"workload":"local-router", "id":"offline-model", "engine_kind":"llama_cpp_router",
+            "load_on_startup":false}, "facts":{}}]
+    })).unwrap());
+    fake.engines.lock().unwrap().push(llmctl_client::wire::EngineReport {
+        workload: "custom".into(), engine_kind: "custom_backend".into(), protocol: "openai".into(),
+        state: "ready".into(), servable: vec!["extra-model".into()], loaded: Some(vec!["extra-model".into()]),
+        supports_load: false, supports_unload: false,
+    });
+
+    let mut r = runner(vec![target(fake.clone(), true)], true, T);
+    settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
+    r.step(key('m')).unwrap();
+    settle(&mut r, T, "catalog", |r| !r.app.catalog.is_empty()).await;
+    for (engine, expected) in [("ds4", "glm53-m5"), ("llama_cpp_router", "offline-model"), ("extra-model", "extra-model")] {
+        r.step(key('/')).unwrap();
+        for c in engine.chars() { r.step(key(c)).unwrap(); }
+        r.step(code(KeyCode::Enter)).unwrap();
+        assert_eq!(r.app.catalog_rows().len(), 1, "{engine}");
+        assert!(screen_text(&r).contains(expected));
+    }
+    assert!(!fake.calls().iter().any(|c| c == "engine llama-swap" || c == "engine local-router" || c.starts_with("admit")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -610,7 +646,7 @@ async fn the_catalog_screen_lists_scans_and_writes_behind_confirmations() {
         record: None,
     });
     r.step(key('s')).unwrap();
-    settle(&mut r, T, "scan", |r| !r.app.scans.is_empty()).await;
+    settle(&mut r, T, "rescan", |r| r.app.message.as_deref().is_some_and(|m| m.contains("1 not cataloged"))).await;
     let text = screen_text(&r);
     assert!(text.contains("Maya-M"), "{text}");
     assert!(text.contains("R records"), "{text}");

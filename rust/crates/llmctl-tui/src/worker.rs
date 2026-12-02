@@ -3,6 +3,7 @@
 //! whose expiry counts as "outcome unknown" and goes through the CLI's
 //! lost-ACK check, never as "failed".
 
+pub mod catalog;
 mod download;
 mod unload;
 
@@ -275,14 +276,7 @@ impl Worker {
                     .await;
                 self.send(Msg::Presets(res));
             }
-            Request::RefreshCatalog { hosts } => {
-                let res = self
-                    .per_host(hosts, |api, limit| async move {
-                        bounded(limit, api.browse_catalog()).await
-                    })
-                    .await;
-                self.send(Msg::Catalog(res));
-            }
+            Request::RefreshCatalog { hosts } => self.refresh_catalog(hosts).await,
             Request::PresetPlan { generation, host, alias } => {
                 let result = match self.api(&host) {
                     None => Err(ApiErr::transport(format!("unknown host {host}"))),

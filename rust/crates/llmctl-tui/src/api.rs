@@ -134,6 +134,7 @@ pub trait AgentApi: Send + Sync {
     fn engine_report(&self, workload: String) -> BoxFut<'_, EngineReport>;
     /// Read-only llama.cpp `/metrics` snapshot for an inspected model in Serving.
     fn workload_metrics(&self, workload: String, model: String) -> BoxFut<'_, WorkloadMetricsResponse>;
+    fn router_models(&self, workload: String) -> BoxFut<'_, llmctl_client::llamacpp::RouterModelsResponse>;
     fn router_model(&self, req: RouterLoadRequest) -> BoxFut<'_, RouterLoadResponse>;
     fn plan(&self, req: PlanRequest) -> BoxFut<'_, PlanResponse>;
     fn admit(&self, req: AdmitRequest) -> BoxFut<'_, AdmitResponse>;
@@ -259,6 +260,9 @@ impl AgentApi for ClientApi {
     fn plan(&self, req: PlanRequest) -> BoxFut<'_, PlanResponse> {
         call!(self.0.plan(req))
     }
+    fn router_models(&self, workload: String) -> BoxFut<'_, llmctl_client::llamacpp::RouterModelsResponse> {
+        Box::pin(async move { self.0.llamacpp_models(&workload).await.map_err(ApiErr::from) })
+    }
     fn router_model(&self, req: RouterLoadRequest) -> BoxFut<'_, RouterLoadResponse> {
         call!(self.0.llamacpp_load(&req))
     }
@@ -334,6 +338,7 @@ impl AgentApi for Unreachable {
         lanes_swap_preview(workload: String, lane: String) -> LaneSwapResponse;
         engine_report(workload: String) -> EngineReport;
         workload_metrics(workload: String, model: String) -> WorkloadMetricsResponse;
+        router_models(workload: String) -> llmctl_client::llamacpp::RouterModelsResponse;
         router_model(req: RouterLoadRequest) -> RouterLoadResponse;
         plan(req: PlanRequest) -> PlanResponse;
         admit(req: AdmitRequest) -> AdmitResponse;

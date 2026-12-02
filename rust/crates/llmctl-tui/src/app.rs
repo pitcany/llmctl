@@ -189,8 +189,8 @@ pub enum Request {
     },
     /// The Run screen's preset list (read-only).
     RefreshPresets { hosts: Vec<String> },
-    /// The Catalog screen's records (read-only).
-    RefreshCatalog { hosts: Vec<String> },
+    /// Read each host’s registry and model sources. The flag requests a store scan.
+    RefreshCatalog { hosts: Vec<(String, Vec<WorkloadView>, bool)> },
     /// Resolve a preset and plan its run (writes nothing; a drifted
     /// profile answers `preset_drift`).
     PresetPlan { generation: u64, host: String, alias: String },
@@ -289,7 +289,7 @@ pub enum Msg {
     /// The Run screen's preset lists.
     Presets(Vec<HostResult<PresetListResponse>>),
     /// The Catalog screen's record lists.
-    Catalog(Vec<HostResult<CatalogListResponse>>),
+    Catalog(Vec<crate::worker::catalog::HostCatalog>),
     /// One preset resolved: the workload to run, the profile to switch to
     /// (`None` = the active env already renders it) and the plan preview.
     PresetPlanned {
@@ -463,13 +463,14 @@ pub enum RunRow<'a> {
 pub enum CatalogRow<'a> {
     Model { host: &'a str, model: &'a CatalogModel, stale: bool },
     Found { host: &'a str, found: &'a ScanFound, stale: bool },
+    Available { host: &'a str, id: &'a str, engine: &'a str, via: &'a str, evidence: &'static str, detail: &'a str },
     Strata { host: &'a str, variant: &'a StrataVariant, state: &'static str },
 }
 
 impl CatalogRow<'_> {
     pub fn host(&self) -> &str {
         match self {
-            CatalogRow::Model { host, .. } | CatalogRow::Found { host, .. } | CatalogRow::Strata { host, .. } => host,
+            CatalogRow::Model { host, .. } | CatalogRow::Found { host, .. } | CatalogRow::Available { host, .. } | CatalogRow::Strata { host, .. } => host,
         }
     }
 }
@@ -531,8 +532,9 @@ pub struct App {
     pub presets: Vec<HostResult<PresetListResponse>>,
     /// The Catalog screen's records, per host.
     pub catalog: Vec<HostResult<CatalogListResponse>>,
+    pub discovery: BTreeMap<String, crate::worker::catalog::Discovery>,
     pub catalog_sel: usize,
-    /// Latest store scan per host (read-only; rows the `a` key records).
+    /// Latest read-only store scan per host.
     pub scans: Vec<(String, Result<ScanResponse, String>)>,
     preview_generation: u64,
     /// Hosts never asked yet: the first refresh asks every host.
@@ -598,6 +600,7 @@ impl App {
             message: None,
             presets: Vec::new(),
             catalog: Vec::new(),
+            discovery: BTreeMap::new(),
             catalog_sel: 0,
             scans: Vec::new(),
             preview_generation: 0,
@@ -640,8 +643,7 @@ impl App {
         rows
     }
 
-    /// One selectable row of the Catalog screen: a record, or a weight the
-    /// latest scan found uncataloged (the `a` key records it).
+    /// Fleet catalog entries in display order, filtered by the active search.
     pub fn catalog_rows(&self) -> Vec<CatalogRow<'_>> {
         let mut rows = Vec::new();
         for h in &self.catalog {
@@ -663,6 +665,18 @@ impl App {
                 }
             }
         }
+        for h in &self.catalog {
+            if let Some(discovery) = self.discovery.get(&h.host) {
+                for m in &discovery.models {
+                    rows.push(CatalogRow::Available { host: &h.host, id: &m.id, engine: &m.engine, via: &m.service, evidence: m.evidence, detail: &m.detail });
+                }
+            }
+            if let Some(presets) = self.presets.iter().find(|p| p.host == h.host).and_then(|p| p.result.as_ref().ok()) {
+                for p in &presets.presets {
+                    rows.push(CatalogRow::Available { host: &h.host, id: &p.served_name, engine: "vllm", via: &p.alias, evidence: "Preset", detail: &p.model_id });
+                }
+            }
+        }
         for (host, scan) in &self.scans {
             if let Ok(s) = scan {
                 for f in s.found.iter().filter(|f| f.record.is_none()) {
@@ -676,13 +690,13 @@ impl App {
                 .into_iter().chain(variant.pack.as_deref()).chain(variant.served_name.as_deref())
                 .chain(variant.configs.iter().chain(&variant.workloads).map(String::as_str))
                 .any(|v| v.to_lowercase().contains(&query)),
-            CatalogRow::Model { model, .. } => [&model.name, model.source.as_ref().unwrap_or(&model.name)]
-                .iter()
+            CatalogRow::Available { host, id, engine, via, evidence, detail } =>
+                [host, id, engine, via, evidence, detail].iter().any(|v| v.to_lowercase().contains(&query)),
+            CatalogRow::Model { host, model, .. } => [*host, &model.name, &model.id, &model.engine]
+                .into_iter().chain(model.source.as_deref()).chain(model.path.as_deref()).chain(model.store.as_deref())
                 .any(|v| v.to_lowercase().contains(&query)),
-            CatalogRow::Found { found, .. } => found
-                .source
-                .to_lowercase()
-                .contains(&query),
+            CatalogRow::Found { host, found, .. } => [*host, &found.source, &found.engine, &found.store, &found.path]
+                .iter().any(|v| v.to_lowercase().contains(&query)),
         });
         rows
     }
@@ -827,7 +841,7 @@ impl App {
                     out.push(self.presets_request(now));
                 }
                 if self.catalog_pace.due(now, CATALOG_EVERY) {
-                    out.push(self.catalog_request(now));
+                    out.push(self.catalog_request(now, false));
                 }
             }
             Screen::Logs => {
@@ -895,9 +909,13 @@ impl App {
         Request::RefreshPresets { hosts: self.reachable_hosts() }
     }
 
-    fn catalog_request(&mut self, now: Instant) -> Request {
+    fn catalog_request(&mut self, now: Instant, rescan: bool) -> Request {
         self.catalog_pace.start(now);
-        Request::RefreshCatalog { hosts: self.reachable_hosts() }
+        let hosts = self.hosts.iter().filter(|h| !h.is_stale()).filter_map(|h| {
+            let scan = rescan || !self.scans.iter().any(|(host, result)| host == &h.name && result.is_ok());
+            Some((h.name.clone(), h.shown()?.workloads.clone(), scan))
+        }).collect();
+        Request::RefreshCatalog { hosts }
     }
 
     fn logs_poll(&mut self, now: Instant) -> Option<Request> {
@@ -936,7 +954,7 @@ impl App {
             Screen::Audit if !self.audit_pace.in_flight() => out.push(self.audit_request(now)),
             Screen::Gpu if !self.gpu_pace.in_flight() => out.push(self.gpu_request(now)),
             Screen::Run if !self.presets_pace.in_flight() => out.push(self.presets_request(now)),
-            Screen::Catalog if !self.catalog_pace.in_flight() => out.push(self.catalog_request(now)),
+            Screen::Catalog if !self.catalog_pace.in_flight() => out.push(self.catalog_request(now, true)),
             Screen::Logs => {
                 if let Some(t) = self.logs.target.clone() {
                     if !self.logs.in_flight {
@@ -1015,7 +1033,7 @@ impl App {
                     out.push(self.presets_request(now));
                 }
             }
-            Screen::Catalog if !self.catalog_pace.in_flight() => out.push(self.catalog_request(now)),
+            Screen::Catalog if !self.catalog_pace.in_flight() => out.push(self.catalog_request(now, true)),
             _ => {}
         }
         out
@@ -1168,13 +1186,13 @@ impl App {
                 enum Picked {
                     Model { host: String },
                     Found { host: String, found: ScanFound, stale: bool },
-                    Strata { host: String },
+                    ReadOnly { host: String },
                     None,
                 }
                 let rows = self.catalog_rows();
                 let picked = match rows.get(self.catalog_sel) {
                     Some(CatalogRow::Model { host, .. }) => Picked::Model { host: host.to_string() },
-                    Some(CatalogRow::Strata { host, .. }) => Picked::Strata { host: host.to_string() },
+                    Some(CatalogRow::Available { host, .. } | CatalogRow::Strata { host, .. }) => Picked::ReadOnly { host: host.to_string() },
                     Some(CatalogRow::Found { host, found, stale }) => Picked::Found {
                         host: host.to_string(),
                         found: (*found).clone(),
@@ -1190,7 +1208,7 @@ impl App {
                     // A scan with `add` false is a read: allowed even
                     // read-only (`R`, which records, stays off).
                     (KeyCode::Char('s'), Picked::Model { host, .. })
-                    | (KeyCode::Char('s'), Picked::Strata { host })
+                    | (KeyCode::Char('s'), Picked::ReadOnly { host })
                     | (KeyCode::Char('s'), Picked::Found { host, .. }) => {
                         self.message = Some(format!("{host}: scanning the stores…"));
                         vec![Request::ModelScan { host }]
@@ -1771,6 +1789,10 @@ impl App {
             }
             Msg::Hosts(snaps) => {
                 for s in snaps {
+                    if self.screen == Screen::Catalog && self.host_stale(&s.name) != s.is_stale() {
+                        self.catalog_pace.invalidate();
+                        self.presets_pace.invalidate();
+                    }
                     let previous = self
                         .hosts
                         .iter()
@@ -2051,12 +2073,17 @@ impl App {
             }
             Msg::Catalog(per_host) => {
                 self.catalog_pace.finish();
-                // Drop scan rows of hosts whose catalog answer failed; a
-                // write against them would race a stale view.
-                self.catalog = per_host;
-                let live: Vec<String> =
-                    self.catalog.iter().filter(|h| h.result.is_ok()).map(|h| h.host.clone()).collect();
-                self.scans.retain(|(h, _)| live.contains(h));
+                self.catalog.clear();
+                self.discovery.clear();
+                self.scans.retain(|(name, _)| per_host.iter().any(|h| &h.host == name));
+                for h in per_host {
+                    if let Some(scan) = h.scan {
+                        self.scans.retain(|(name, _)| name != &h.host);
+                        self.scans.push((h.host.clone(), scan));
+                    }
+                    self.discovery.insert(h.host.clone(), h.discovery);
+                    self.catalog.push(HostResult { host: h.host, result: h.records });
+                }
                 let n = self.catalog_rows().len();
                 clamp(&mut self.catalog_sel, n);
                 Vec::new()
@@ -2134,6 +2161,7 @@ impl App {
                 match result {
                     Ok(text) => {
                         self.message = Some(format!("{host}: {text}"));
+                        if what == "add" { self.scans.retain(|(name, _)| name != &host); }
                         self.catalog_pace.invalidate();
                     }
                     Err(e) => {

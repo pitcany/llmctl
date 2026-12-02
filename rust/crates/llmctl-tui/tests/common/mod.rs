@@ -188,6 +188,8 @@ pub struct Fake {
     pub logs: Mutex<Vec<LogEntry>>,
     pub lanes: Mutex<Option<LaneFixture>>,
     pub engines: Mutex<Vec<EngineReport>>,
+    pub lane_engines: Mutex<BTreeMap<String, String>>,
+    pub router_inventory: Mutex<Option<llmctl_client::llamacpp::RouterModelsResponse>>,
     pub revision: AtomicU64,
     /// The next admit is refused as stale (and the revision moves).
     pub keep_executing: AtomicBool,
@@ -241,6 +243,8 @@ impl Fake {
             audit: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
             lanes: Mutex::new(None),
+            lane_engines: Mutex::default(),
+            router_inventory: Mutex::default(),
             engines: Mutex::new(Vec::new()),
             keep_executing: AtomicBool::new(false),
             poll_offline: AtomicBool::new(false),
@@ -436,7 +440,7 @@ impl AgentApi for Fake {
                         .iter()
                         .map(|id| LaneSummary {
                             id: id.clone(),
-                            engine_kind: "llama_cpp".into(),
+                            engine_kind: self.lane_engines.lock().unwrap().get(id).cloned().unwrap_or_else(|| "llama_cpp".into()),
                             name: None,
                             model_name: None,
                             ttl: None,
@@ -567,6 +571,10 @@ impl AgentApi for Fake {
                 sampled_at: t0(),
             })
         })
+    }
+    fn router_models(&self, workload: String) -> BoxFut<'_, llmctl_client::llamacpp::RouterModelsResponse> {
+        fake!(self, format!("router models {workload}"), self.router_inventory.lock().unwrap().clone()
+            .ok_or_else(|| ApiErr::transport("no router fixture")))
     }
     fn router_model(&self, req: RouterLoadRequest) -> BoxFut<'_, RouterLoadResponse> {
         fake!(self, format!("unload {} {} dry_run={}", req.workload, req.model, req.dry_run), {

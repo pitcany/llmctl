@@ -250,6 +250,8 @@ pub(crate) fn catalog_key(row: &CatalogRow<'_>) -> (String, u8, Vec<String>) {
     match row {
         CatalogRow::Model { host, model, .. } => (host.to_string(), 0, vec![model.id.clone()]),
         CatalogRow::Found { host, found, .. } => (host.to_string(), 1, vec![found.path.clone()]),
+        CatalogRow::Available { host, id, engine, via, evidence, .. } =>
+            (host.to_string(), 3, vec![id.to_string(), engine.to_string(), via.to_string(), if *evidence == "Preset" { "preset" } else { "service" }.into()]),
         CatalogRow::Strata { host, variant, .. } => (
             host.to_string(), 2, vec![variant.weights.clone(), variant.pack.clone().unwrap_or_default(),
                 variant.served_name.clone().unwrap_or_default()],

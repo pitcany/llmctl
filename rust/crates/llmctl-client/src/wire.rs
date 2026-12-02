@@ -24,7 +24,7 @@ pub struct HealthResponse {
     pub started_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkloadView {
     pub name: String,
     pub engine: String,
