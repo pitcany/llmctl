@@ -59,6 +59,9 @@ enrolled hosts. Press `Enter` on an engine to list its exact model variants with
 host and state (`Serving`, `Loaded`, `Available to load`, `Configured`, `Needs setup`,
 or `Unknown`), `/` to filter within that engine, `i` to inspect a serving or loaded
 model, `p` to preview loading a configured workload, and `h` to switch to **Serving**.
+Highlighting a Mac `llama-swap` lane in **Engines** shows an inline read-only swap
+preview (target, running lanes, lanes that would unload or stay, and matrix set/cost)
+matching `llmctl --host MAC lanes swap WORKLOAD LANE --dry-run`.
 
 Mutations normally return an operation ID. `--wait` waits for its terminal result;
 `op ID --watch` observes an existing operation. If recovery needs attention,

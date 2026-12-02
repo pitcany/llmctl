@@ -23,7 +23,11 @@ impl App {
                 }
                 _ => {}
             }
-            return Some(Vec::new());
+            return Some(if self.screen == Screen::Hosts {
+                self.sync_lane_preview(false)
+            } else {
+                Vec::new()
+            });
         }
         match key {
             KeyCode::Char('/') if self.screen == Screen::Hosts && self.open_engine.is_some() => {

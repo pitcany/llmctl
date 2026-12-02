@@ -15,8 +15,8 @@ use llmctl_client::llamacpp::{RouterLoadRequest, RouterLoadResponse};
 use llmctl_client::wire::{
     AdmitRequest, AdmitResponse, AuditResponse, EngineReport, HealthResponse, LaneLogsRequest,
     LaneLogsResponse, LaneMemoryRequest, LaneMemoryResponse, LaneStatusResponse,
-    LaneSwapRequest, LogsRequest, LogsResponse, OperationListResponse, OperationView,
-    PlanRequest, PlanResponse, StatusResponse, VramResponse, PROTOCOL_VERSION,
+    LaneSwapRequest, LaneSwapResponse, LogsRequest, LogsResponse, OperationListResponse,
+    OperationView, PlanRequest, PlanResponse, StatusResponse, VramResponse, PROTOCOL_VERSION,
 };
 use llmctl_client::{ClientError, ControlClient};
 
@@ -100,6 +100,9 @@ pub trait AgentApi: Send + Sync {
     /// lane the records know (`lane`): it admits nothing and answers with
     /// `running`.
     fn lanes_running(&self, workload: String, lane: String) -> BoxFut<'_, Vec<String>>;
+    /// Preview loading `lane` on a llama-swap workload (`dry_run=true`,
+    /// `unload=false`, `force=false`). Read-only; admits nothing.
+    fn lanes_swap_preview(&self, workload: String, lane: String) -> BoxFut<'_, LaneSwapResponse>;
     fn engine_report(&self, workload: String) -> BoxFut<'_, EngineReport>;
     fn router_model(&self, req: RouterLoadRequest) -> BoxFut<'_, RouterLoadResponse>;
     fn plan(&self, req: PlanRequest) -> BoxFut<'_, PlanResponse>;
@@ -194,6 +197,20 @@ impl AgentApi for ClientApi {
             self.0.lanes_swap(&req).await.map(|r| r.running).map_err(ApiErr::from)
         })
     }
+    fn lanes_swap_preview(&self, workload: String, lane: String) -> BoxFut<'_, LaneSwapResponse> {
+        Box::pin(async move {
+            let req = LaneSwapRequest {
+                protocol: PROTOCOL_VERSION,
+                workload,
+                lane,
+                dry_run: true,
+                force: false,
+                idempotency_key: None,
+                unload: false,
+            };
+            self.0.lanes_swap(&req).await.map_err(ApiErr::from)
+        })
+    }
     fn engine_report(&self, workload: String) -> BoxFut<'_, EngineReport> {
         Box::pin(async move { self.0.engine_report(&workload).await.map_err(ApiErr::from) })
     }
@@ -269,6 +286,7 @@ impl AgentApi for Unreachable {
         lanes_status(workload: String) -> LaneStatusResponse;
         lanes_memory(workload: String) -> LaneMemoryResponse;
         lanes_running(workload: String, lane: String) -> Vec<String>;
+        lanes_swap_preview(workload: String, lane: String) -> LaneSwapResponse;
         engine_report(workload: String) -> EngineReport;
         router_model(req: RouterLoadRequest) -> RouterLoadResponse;
         plan(req: PlanRequest) -> PlanResponse;

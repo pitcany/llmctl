@@ -711,13 +711,26 @@ pub async fn swap(
         // selects newer routing/capacity policy. Check before prediction,
         // request-drain waits or admission, even for dry-run/forced loads.
         read_unchanged_config(&store).await?;
+        if store.records.lane(&req.lane).is_none() {
+            return Err(refuse(format!("no lane {:?} in the records", req.lane)));
+        }
+        llmctl_core::swap::require_supported_prediction(&store.records).map_err(refuse)?;
+    } else if store.records.lane(&req.lane).is_none() {
+        return Err(refuse(format!("{} has no lane {}", req.workload, req.lane)));
     }
-    let running = running_on(def.port).await;
+    let (running, running_checked) = if req.dry_run {
+        let Some(running) = running_on_checked(def.port).await else {
+            return Err(refuse(format!(
+                "{} does not answer GET /running on port {}: running lanes are unknown",
+                req.workload, def.port
+            )));
+        };
+        (running, Some(true))
+    } else {
+        (running_on(def.port).await, None)
+    };
     let mut resp = if req.unload {
         // A stop: the lane itself leaves, nothing else. No matrix to ask.
-        if store.records.lane(&req.lane).is_none() {
-            return Err(refuse(format!("{} has no lane {}", req.workload, req.lane)));
-        }
         let is_running = running.iter().any(|l| l == &req.lane);
         llmctl_client::wire::LaneSwapResponse {
             workload: req.workload.clone(),
@@ -730,6 +743,7 @@ pub async fn swap(
             operation: None,
             replayed: false,
             unload: true,
+            running_checked,
         }
     } else {
         let p = llmctl_core::swap::predict_swap(&store.records, &req.lane, &running).map_err(refuse)?;
@@ -744,6 +758,7 @@ pub async fn swap(
             operation: None,
             replayed: false,
             unload: false,
+            running_checked,
         }
     };
     // Nothing to stop: say so and admit nothing.
@@ -1479,5 +1494,178 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("rejected the config"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn dry_run_swap_and_unload_require_checked_running_and_match_m5_fixture() {
+        use axum::{routing::get, Router};
+        use std::sync::{Arc, Mutex};
+
+        let fixture = include_str!("../../llmctl-core/tests/fixtures/llama-swap/m5-sanitized.yaml");
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("m5-config.yaml");
+        std::fs::write(&config_path, fixture).unwrap();
+
+        // Mock llama-swap GET /running server with controllable status & payload.
+        let mock_resp: Arc<Mutex<(axum::http::StatusCode, String)>> = Arc::new(Mutex::new((
+            axum::http::StatusCode::OK,
+            r#"{"running":[]}"#.to_string(),
+        )));
+        let mock_clone = mock_resp.clone();
+        let app = Router::new().route(
+            "/running",
+            get(move || {
+                let (code, body) = mock_clone.lock().unwrap().clone();
+                async move { (code, body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let inv_json = serde_json::json!({
+            "inventory": {
+                "host": "m5",
+                "platform": "macos",
+                "gpus": [{"host": "m5", "index": 0}],
+                "workloads": [{
+                    "name": "llama-swap",
+                    "engine": "fake",
+                    "engine_kind": "llama_swap",
+                    "model": "llama-swap",
+                    "gpus": [{"host": "m5", "index": 0}],
+                    "port": port,
+                    "unit": {"scope": "user", "name": "llama-swap.service"},
+                    "authority": {"kind": "systemd_unit", "scope": "user", "unit": "llama-swap.service"},
+                    "ownership": {"kind": "external"}
+                }],
+                "stores": [],
+                "revision": 1
+            }
+        });
+        std::fs::write(dir.path().join("inventory.json"), inv_json.to_string()).unwrap();
+
+        let state = AppState::open(crate::app::DevPaths::new(dir.path(), None), None)
+            .await
+            .unwrap();
+        let records = swap::import(fixture).unwrap();
+        let store = LaneStore {
+            workload: "llama-swap".into(),
+            config_path: config_path.to_string_lossy().into_owned(),
+            log_path: None,
+            records: records.clone(),
+            file_digest: bytes_digest(fixture.as_bytes()),
+            revision: 1,
+            updated_at: Utc::now(),
+            versions: Default::default(),
+            budget_gib: None,
+            peaks_gib: Default::default(),
+            engine_recipes: Default::default(),
+        };
+        write_atomic(
+            &store_path(&state, "llama-swap"),
+            &serde_json::to_vec(&store).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let req = |lane: &str, unload: bool| llmctl_client::wire::LaneSwapRequest {
+            protocol: llmctl_client::wire::PROTOCOL_VERSION,
+            workload: "llama-swap".into(),
+            lane: lane.into(),
+            dry_run: true,
+            force: false,
+            idempotency_key: None,
+            unload,
+        };
+
+        // 1. Empty /running is a valid checked observation.
+        let (empty, op) = swap(&state, &req("qwen27b-m5", false)).await.unwrap();
+        assert!(op.is_none());
+        assert_eq!(empty.running_checked, Some(true));
+        assert!(empty.running.is_empty());
+        assert!(empty.evicts.is_empty());
+        assert!(!empty.already_loaded);
+
+        // 2. Non-empty running set exercising (q27 | q27v) and +m1 matches predict_swap.
+        let running = vec![
+            "mimo9b-m5".to_string(),
+            "qwen35b-m5".to_string(),
+            "qwen4b-m5".to_string(),
+            "qwen35b-m1".to_string(),
+        ];
+        *mock_resp.lock().unwrap() = (
+            axum::http::StatusCode::OK,
+            serde_json::json!({
+                "running": running.iter().map(|m| serde_json::json!({"model": m})).collect::<Vec<_>>()
+            })
+            .to_string(),
+        );
+        for target in ["qwen27b-m5", "qwen27b-vision-m5"] {
+            let expected = swap::predict_swap(&records, target, &running).unwrap();
+            let (resp, op) = swap(&state, &req(target, false)).await.unwrap();
+            assert!(op.is_none());
+            assert_eq!(resp.running_checked, Some(true));
+            assert_eq!(resp.running, running);
+            assert_eq!(resp.evicts, expected.evicts);
+            assert_eq!(resp.set, expected.set);
+            assert_eq!(resp.cost, expected.cost);
+            assert_eq!(resp.already_loaded, expected.already_loaded);
+            assert_eq!(resp.set, "single");
+            assert_eq!(resp.evicts, vec!["qwen35b-m5"]);
+        }
+
+        // 3. Already-loaded target.
+        let (already, _) = swap(&state, &req("mimo9b-m5", false)).await.unwrap();
+        assert!(already.already_loaded);
+        assert!(already.evicts.is_empty());
+        assert_eq!(already.running_checked, Some(true));
+
+        // 4. Dry-run unload reader also marks running_checked.
+        let (unload_ok, op) = swap(&state, &req("mimo9b-m5", true)).await.unwrap();
+        assert!(op.is_none());
+        assert!(unload_ok.unload);
+        assert_eq!(unload_ok.running_checked, Some(true));
+        assert_eq!(unload_ok.running, running);
+        assert_eq!(unload_ok.evicts, vec!["mimo9b-m5"]);
+
+        // 5. Failed /running read is refused for BOTH swap preview and dry-run unload.
+        *mock_resp.lock().unwrap() = (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom".into());
+        for unload in [false, true] {
+            let Err(err) = swap(&state, &req("qwen27b-m5", unload)).await else {
+                panic!("expected refusal on HTTP 500 for unload={unload}");
+            };
+            assert!(err.to_string().contains("GET /running"), "{err}");
+        }
+
+        // 6. Unreachable router (server stopped) also refuses both dry-run callers.
+        server.abort();
+        let _ = server.await;
+        for unload in [false, true] {
+            let Err(err) = swap(&state, &req("qwen27b-m5", unload)).await else {
+                panic!("expected refusal on unreachable router for unload={unload}");
+            };
+            assert!(err.to_string().contains("GET /running"), "{err}");
+        }
+
+        // 7. Unsupported policy refusal is preserved.
+        let mut bad_store = store.clone();
+        bad_store.records.globals.push(("routing".into(), serde_yaml::Value::Null));
+        write_atomic(
+            &store_path(&state, "llama-swap"),
+            &serde_json::to_vec(&bad_store).unwrap(),
+        )
+        .await
+        .unwrap();
+        let Err(err) = swap(&state, &req("qwen27b-m5", false)).await else {
+            panic!("expected unsupported-policy refusal");
+        };
+        assert!(err.to_string().contains("cannot predict a lane swap"), "{err}");
+
+        // Journal is empty and config bytes are untouched.
+        assert!(state.ops.db().list_ops(50).await.unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), fixture);
     }
 }

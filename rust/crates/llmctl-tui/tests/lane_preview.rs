@@ -1,0 +1,266 @@
+//! Acceptance tests for Mac llama-swap lane swap preview in Engines.
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::*;
+use llmctl_tui::api::ApiErr;
+use llmctl_tui::app::hosts::HostRow;
+use llmctl_tui::app::Screen;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+
+const T: Duration = Duration::from_secs(5);
+const M5_FIXTURE: &str = include_str!("../../llmctl-core/tests/fixtures/llama-swap/m5-sanitized.yaml");
+
+fn code(c: KeyCode) -> Option<KeyEvent> {
+    Some(KeyEvent::new(c, KeyModifiers::NONE))
+}
+
+async fn settle(
+    r: &mut llmctl_tui::Runner<TestBackend>,
+    limit: Duration,
+    what: &str,
+    mut pred: impl FnMut(&llmctl_tui::Runner<TestBackend>) -> bool,
+) {
+    let deadline = Instant::now() + limit;
+    while !pred(r) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}\n{}",
+            screen_text(r)
+        );
+        r.step(None).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    r.step(None).unwrap();
+}
+
+fn screen_text(r: &llmctl_tui::Runner<TestBackend>) -> String {
+    let buf = r.terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn make_m5_fake(running: Vec<String>) -> Arc<Fake> {
+    let cfg = llmctl_core::swap::import(M5_FIXTURE).unwrap();
+    let lane_ids: Vec<String> = cfg.lanes.iter().map(|l| l.id.clone()).collect();
+    let fake = Arc::new(Fake::new("m5", mac_status("m5")));
+    *fake.lanes.lock().unwrap() = Some(LaneFixture {
+        workload: "llama-swap".into(),
+        lanes: lane_ids,
+        budget: Some(96),
+        peaks: BTreeMap::new(),
+        running,
+    });
+    *fake.lane_preview_config.lock().unwrap() = Some(cfg);
+    fake
+}
+
+fn select_engine(r: &mut llmctl_tui::Runner<TestBackend>, engine: &str) {
+    let idx = r
+        .app
+        .host_rows()
+        .iter()
+        .position(|row| matches!(row, HostRow::Engine { kind, .. } if *kind == engine))
+        .unwrap_or_else(|| panic!("engine {engine} not found"));
+    r.app.hosts_sel = idx;
+    r.step(code(KeyCode::Enter)).unwrap();
+}
+
+fn select_lane(r: &mut llmctl_tui::Runner<TestBackend>, lane: &str) {
+    let target_idx = r
+        .app
+        .host_rows()
+        .iter()
+        .position(|row| matches!(row, HostRow::Model(m) if m.id == lane))
+        .unwrap_or_else(|| panic!("lane {lane} not found"));
+    while r.app.hosts_sel < target_idx {
+        r.step(code(KeyCode::Down)).unwrap();
+    }
+    while r.app.hosts_sel > target_idx {
+        r.step(code(KeyCode::Up)).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m5_fixture_lane_preview_matches_predictor_at_80x25_and_workstation_sends_zero_lane_calls() {
+    let cfg = llmctl_core::swap::import(M5_FIXTURE).unwrap();
+    let running = vec![
+        "mimo9b-m5".to_string(),
+        "qwen35b-m5".to_string(),
+        "qwen4b-m5".to_string(),
+        "qwen35b-m1".to_string(),
+    ];
+    let mac = make_m5_fake(running.clone());
+    let ws_fake = Arc::new(Fake::new("workstation", workstation_status()));
+
+    // Test at 80x25 in read-only mode to verify both 80x25 layout and read-only availability.
+    let mut r = llmctl_tui::Runner::new(
+        vec![target(ws_fake.clone(), true), target(mac.clone(), false)],
+        &llmctl_tui::Options { read_only: true, timeout: T },
+        Terminal::new(TestBackend::new(80, 25)).unwrap(),
+    );
+    assert_eq!(r.app.screen, Screen::Hosts);
+    settle(&mut r, T, "hosts observed", |r| r.app.hosts.len() == 2).await;
+
+    // 1. Open workstation's engine first: offers NO lane preview and sends ZERO lane calls.
+    select_engine(&mut r, "unspecified");
+    settle(&mut r, T, "workstation inventory", |r| r.app.engine_inventory.is_some()).await;
+    let ws_frame = screen_text(&r);
+    assert!(!ws_frame.contains("Preview if loaded"), "{ws_frame}");
+    assert!(!ws_fake.calls().iter().any(|c| c.contains("lanes")), "{:?}", ws_fake.calls());
+    r.step(code(KeyCode::Esc)).unwrap();
+
+    // 2. Open llama-swap on m5 and compare (q27 | q27v) and +m1 against predict_swap.
+    select_engine(&mut r, "llama_swap");
+    settle(&mut r, T, "llama-swap lanes", |r| r.app.engine_inventory.is_some()).await;
+
+    for target_lane in ["qwen27b-m5", "qwen27b-vision-m5"] {
+        let expected = llmctl_core::swap::predict_swap(&cfg, target_lane, &running).unwrap();
+        select_lane(&mut r, target_lane);
+        settle(&mut r, T, target_lane, |r| {
+            matches!(
+                &r.app.lane_preview,
+                Some(p) if p.key.lane == target_lane
+                    && matches!(p.state, llmctl_tui::app::hosts::LanePreviewState::Ready(_))
+            )
+        })
+        .await;
+        let frame = screen_text(&r);
+        assert!(frame.contains("m5 / llama-swap"), "{frame}");
+        assert!(frame.contains("Preview if loaded"), "{frame}");
+        assert!(frame.contains(&format!("Target          {target_lane}")), "{frame}");
+        assert!(frame.contains(&format!("Would unload    {}", expected.evicts.join(", "))), "{frame}");
+        assert!(frame.contains("Would stay"), "{frame}");
+        for stayed in ["mimo9b-m5", "qwen4b-m5", "qwen35b-m1"] {
+            assert!(frame.contains(stayed), "missing stayed lane {stayed} in:\n{frame}");
+        }
+        assert!(
+            frame.contains(&format!("Selected set    {} · Eviction cost {}", expected.set, expected.cost)),
+            "{frame}"
+        );
+    }
+
+    // 3. Already-loaded target is handled explicitly.
+    select_lane(&mut r, "mimo9b-m5");
+    settle(&mut r, T, "already loaded", |r| {
+        matches!(
+            &r.app.lane_preview,
+            Some(p) if p.key.lane == "mimo9b-m5"
+                && matches!(p.state, llmctl_tui::app::hosts::LanePreviewState::Ready(ref resp) if resp.already_loaded)
+        )
+    })
+    .await;
+    let already_frame = screen_text(&r);
+    assert!(already_frame.contains("Already loaded  mimo9b-m5"), "{already_frame}");
+
+    // 4. Esc back to Engines clears Mac detail immediately; moving to workstation sends zero lane calls.
+    r.step(code(KeyCode::Esc)).unwrap();
+    assert!(r.app.lane_preview.is_none());
+    select_engine(&mut r, "unspecified");
+    assert!(r.app.lane_preview.is_none());
+    assert!(!screen_text(&r).contains("Preview if loaded"));
+    assert!(!ws_fake.calls().iter().any(|c| c.contains("lanes")));
+
+    // Zero operations submitted on either host.
+    assert!(mac.ops.lock().unwrap().is_empty());
+    assert!(ws_fake.ops.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lane_preview_covers_empty_old_agent_refusals_and_rapid_superseded_moves() {
+    // Empty running set.
+    let mac = make_m5_fake(vec![]);
+    let mut r = llmctl_tui::Runner::new(
+        vec![target(mac.clone(), false)],
+        &llmctl_tui::Options { read_only: false, timeout: T },
+        Terminal::new(TestBackend::new(100, 30)).unwrap(),
+    );
+    settle(&mut r, T, "m5 observed", |r| !r.app.hosts.is_empty()).await;
+    select_engine(&mut r, "llama_swap");
+    settle(&mut r, T, "lanes loaded", |r| r.app.engine_inventory.is_some()).await;
+    select_lane(&mut r, "qwen27b-m5");
+    settle(&mut r, T, "empty preview", |r| {
+        matches!(
+            &r.app.lane_preview,
+            Some(p) if p.key.lane == "qwen27b-m5"
+                && matches!(p.state, llmctl_tui::app::hosts::LanePreviewState::Ready(_))
+        )
+    })
+    .await;
+    let empty_frame = screen_text(&r);
+    assert!(empty_frame.contains("Running         none"), "{empty_frame}");
+    assert!(empty_frame.contains("Would unload    none"), "{empty_frame}");
+    assert!(empty_frame.contains("Would stay      none"), "{empty_frame}");
+
+    // Old agent response (without running_checked) -> "preview unavailable on this agent".
+    *mac.lane_preview_checked.lock().unwrap() = None;
+    select_lane(&mut r, "qwen27b-vision-m5");
+    settle(&mut r, T, "old agent unavailable", |r| {
+        matches!(
+            &r.app.lane_preview,
+            Some(p) if p.key.lane == "qwen27b-vision-m5"
+                && matches!(p.state, llmctl_tui::app::hosts::LanePreviewState::Unavailable(_))
+        )
+    })
+    .await;
+    assert!(screen_text(&r).contains("preview unavailable on this agent"));
+
+    // Unknown runtime state, config drift, and unsupported policy refusals.
+    *mac.lane_preview_checked.lock().unwrap() = Some(true);
+    for (lane, err_msg) in [
+        ("flash-m5", "llama-swap does not answer GET /running on port 11001: running lanes are unknown"),
+        ("qwen35b-m5", "/etc/llama-swap.yaml changed since the lane records were imported"),
+        ("glm53-m5", "cannot predict a lane swap with `routing:`: native configuration is preserved"),
+    ] {
+        *mac.lane_preview_error.lock().unwrap() = Some(ApiErr::api("lanes_refused", err_msg));
+        select_lane(&mut r, lane);
+        settle(&mut r, T, err_msg, |r| {
+            matches!(
+                &r.app.lane_preview,
+                Some(p) if p.key.lane == lane
+                    && matches!(p.state, llmctl_tui::app::hosts::LanePreviewState::Unavailable(_))
+            )
+        })
+        .await;
+        let frame = screen_text(&r);
+        assert!(frame.contains(err_msg) || frame.contains("Preview unavailable"), "{frame}");
+    }
+
+    // Rapid row switch: slow lane A -> fast lane B -> late reply for A must be discarded!
+    *mac.lane_preview_error.lock().unwrap() = None;
+    mac.lane_preview_delays
+        .lock()
+        .unwrap()
+        .insert("qwen27b-m5".into(), Duration::from_millis(180));
+    select_lane(&mut r, "qwen27b-m5");
+    // Immediately move to fast lane without waiting for qwen27b-m5.
+    select_lane(&mut r, "qwen27b-vision-m5");
+    settle(&mut r, T, "fast lane ready", |r| {
+        matches!(
+            &r.app.lane_preview,
+            Some(p) if p.key.lane == "qwen27b-vision-m5"
+                && matches!(p.state, llmctl_tui::app::hosts::LanePreviewState::Ready(_))
+        )
+    })
+    .await;
+    // Let the slow superseded response arrive and drain it.
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    r.step(None).unwrap();
+    let p = r.app.lane_preview.as_ref().unwrap();
+    assert_eq!(p.key.lane, "qwen27b-vision-m5", "late superseded reply must not overwrite selection");
+    assert!(screen_text(&r).contains("Target          qwen27b-vision-m5"));
+
+    // Still zero admitted operations.
+    assert!(mac.ops.lock().unwrap().is_empty());
+}

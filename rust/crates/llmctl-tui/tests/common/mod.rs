@@ -16,9 +16,9 @@ use llmctl_client::llamacpp::{RouterLoadRequest, RouterLoadResponse};
 use llmctl_client::wire::{
     AdmitRequest, AdmitResponse, AuditFinding, AuditResponse, EngineReport, GpuOccupantView,
     GpuView, HealthResponse, LaneLogsRequest, LaneLogsResponse, LaneMemoryResponse,
-    LaneStatusResponse, LaneSummary, LogEntry, LogSource, LogsRequest, LogsResponse, OpStatus,
-    OperationListResponse, OperationView, PhaseStatus, PhaseView, PlanRequest, PlanResponse,
-    StatusResponse, VramRecordView, VramResponse, WorkloadView,
+    LaneStatusResponse, LaneSummary, LaneSwapResponse, LogEntry, LogSource, LogsRequest,
+    LogsResponse, OpStatus, OperationListResponse, OperationView, PhaseStatus, PhaseView,
+    PlanRequest, PlanResponse, StatusResponse, VramRecordView, VramResponse, WorkloadView,
 };
 use llmctl_core::{GpuId, HostId, OpKind, OperationId, Plan, PlanStep, UnitName, WorkloadName};
 use llmctl_tui::api::{AgentApi, ApiErr, BoxFut};
@@ -204,6 +204,14 @@ pub struct Fake {
     pub catalog: Mutex<Vec<CatalogModel>>,
     /// Weights the scan finds (record None = not cataloged).
     pub scan_found: Mutex<Vec<ScanFound>>,
+    /// Optional real SwapConfig used by `lanes_swap_preview` (calls `predict_swap`).
+    pub lane_preview_config: Mutex<Option<llmctl_core::swap::SwapConfig>>,
+    /// Force `lanes_swap_preview` to return this error.
+    pub lane_preview_error: Mutex<Option<ApiErr>>,
+    /// Value for `LaneSwapResponse::running_checked` (`None` simulates an older agent).
+    pub lane_preview_checked: Mutex<Option<bool>>,
+    /// Per-lane delay for `lanes_swap_preview` (for out-of-order response tests).
+    pub lane_preview_delays: Mutex<BTreeMap<String, Duration>>,
 }
 
 #[derive(Clone)]
@@ -238,6 +246,10 @@ impl Fake {
             preset_profile: Mutex::new(Some(String::new())),
             catalog: Mutex::new(Vec::new()),
             scan_found: Mutex::new(Vec::new()),
+            lane_preview_config: Mutex::new(None),
+            lane_preview_error: Mutex::new(None),
+            lane_preview_checked: Mutex::new(Some(true)),
+            lane_preview_delays: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -414,6 +426,58 @@ impl AgentApi for Fake {
     fn lanes_running(&self, workload: String, lane: String) -> BoxFut<'_, Vec<String>> {
         fake!(self, format!("lanes-running {workload} {lane}"), {
             Ok(self.lanes.lock().unwrap().clone().map(|l| l.running).unwrap_or_default())
+        })
+    }
+    fn lanes_swap_preview(&self, workload: String, lane: String) -> BoxFut<'_, LaneSwapResponse> {
+        Box::pin(async move {
+            self.pause().await;
+            let extra_delay = self.lane_preview_delays.lock().unwrap().get(&lane).copied();
+            if let Some(d) = extra_delay {
+                tokio::time::sleep(d).await;
+            }
+            self.log(format!("lanes-swap-preview {workload} {lane}"));
+            if let Some(err) = self.lane_preview_error.lock().unwrap().clone() {
+                return Err(err);
+            }
+            let running = self.lanes.lock().unwrap().clone().map(|l| l.running).unwrap_or_default();
+            let running_checked = *self.lane_preview_checked.lock().unwrap();
+            if let Some(cfg) = self.lane_preview_config.lock().unwrap().clone() {
+                let p = llmctl_core::swap::predict_swap(&cfg, &lane, &running)
+                    .map_err(|e| ApiErr::api("lanes_refused", e))?;
+                return Ok(LaneSwapResponse {
+                    workload,
+                    lane,
+                    running,
+                    evicts: p.evicts,
+                    set: p.set,
+                    cost: p.cost,
+                    already_loaded: p.already_loaded,
+                    operation: None,
+                    replayed: false,
+                    unload: false,
+                    running_checked,
+                });
+            }
+            let already_loaded = running.iter().any(|r| r == &lane);
+            let evicts = if already_loaded {
+                Vec::new()
+            } else {
+                running.iter().filter(|r| *r != &lane).cloned().collect()
+            };
+            let cost = evicts.len() as i64;
+            Ok(LaneSwapResponse {
+                workload,
+                lane,
+                running,
+                evicts,
+                set: String::new(),
+                cost,
+                already_loaded,
+                operation: None,
+                replayed: false,
+                unload: false,
+                running_checked,
+            })
         })
     }
     fn engine_report(&self, workload: String) -> BoxFut<'_, EngineReport> {

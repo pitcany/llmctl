@@ -854,6 +854,10 @@ pub struct LaneSwapResponse {
     /// The request was a stop (`unload`), not a load.
     #[serde(default)]
     pub unload: bool,
+    /// `Some(true)` when `running` came from a verified `GET /running` read
+    /// (an empty list is a valid observation). Absent on older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_checked: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

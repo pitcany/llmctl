@@ -12,8 +12,8 @@ use llmctl_client::catalog::{
     CatalogListResponse, CatalogModel, PresetListResponse, PresetSummary, ScanFound, ScanResponse, StrataVariant,
 };
 use llmctl_client::wire::{
-    AuditFinding, EngineReport, LogEntry, LogSource, OpStatus, OperationView, PlanResponse,
-    ProfileRequest, VramResponse, WorkloadView,
+    AuditFinding, EngineReport, LaneSwapResponse, LogEntry, LogSource, OpStatus, OperationView,
+    PlanResponse, ProfileRequest, VramResponse, WorkloadView,
 };
 use llmctl_core::OpKind;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -131,6 +131,12 @@ pub enum Request {
         /// Reachable hosts reporting `kind`, each with `(service_name, service_kind)` for model servers.
         hosts: Vec<(String, Vec<(String, String)>)>,
     },
+    LaneSwapPreview {
+        generation: u64,
+        host: String,
+        workload: String,
+        lane: String,
+    },
     /// The bounded multi-host status call; `skip` = unreachable hosts not
     /// due for another try (their snapshot stays as it is).
     RefreshHosts { skip: Vec<String>, discover: bool },
@@ -230,6 +236,13 @@ pub enum Msg {
     UnloadPlanned { attempt: u64, result: Result<llmctl_client::llamacpp::RouterLoadResponse, ApiErr> },
     UnloadSkipped { attempt: u64, reason: String },
     EngineModels { generation: u64, kind: String, inventory: hosts::EngineInventory },
+    LaneSwapPreview {
+        generation: u64,
+        host: String,
+        workload: String,
+        lane: String,
+        result: Result<LaneSwapResponse, ApiErr>,
+    },
     /// Snapshots as they land: one host's answer (or timeout) at a time, so
     /// a sleeping host never holds back the others.
     Hosts(Vec<HostSnapshot>),
@@ -461,6 +474,8 @@ pub struct App {
     engine_initial_selection: bool,
     engine_requested: Option<Instant>,
     pub engine_inventory: Option<hosts::EngineInventory>,
+    pub lane_preview: Option<hosts::LanePreview>,
+    lane_preview_generation: u64,
     pub run_sel: usize,
     pub browse: Browse,
     pub query: String,
@@ -527,6 +542,8 @@ impl App {
             engine_initial_selection: false,
             engine_requested: None,
             engine_inventory: None,
+            lane_preview: None,
+            lane_preview_generation: 0,
             run_sel: 0,
             browse: Browse::Models,
             query: String::new(),
@@ -878,7 +895,10 @@ impl App {
             out.push(self.presets_request(now));
         }
         match self.screen {
-            Screen::Hosts => out.extend(self.request_engine_models(now)),
+            Screen::Hosts => {
+                out.extend(self.request_engine_models(now));
+                out.extend(self.sync_lane_preview(true));
+            }
             Screen::Ops if !self.ops_pace.in_flight() => out.push(self.ops_request(now)),
             Screen::Audit if !self.audit_pace.in_flight() => out.push(self.audit_request(now)),
             Screen::Gpu if !self.gpu_pace.in_flight() => out.push(self.gpu_request(now)),
@@ -935,6 +955,9 @@ impl App {
 
     fn on_enter(&mut self, now: Instant) -> Vec<Request> {
         let mut out = Vec::new();
+        if self.screen != Screen::Hosts {
+            self.clear_lane_preview();
+        }
         if self.hosts.is_empty() {
             return out;
         }
@@ -942,6 +965,7 @@ impl App {
             out.push(self.presets_request(now));
         }
         match self.screen {
+            Screen::Hosts => out.extend(self.sync_lane_preview(false)),
             Screen::Serving => {
                 if !self.hosts_pace.in_flight() && self.service_models.is_empty() {
                     out.push(self.hosts_request(now, false));
@@ -1584,7 +1608,7 @@ impl App {
         let sels = (self.hosts_sel, self.run_sel, self.catalog_sel, self.model_sel);
         let initial_models = self.engine_initial_selection
             && matches!(&msg, Msg::EngineModels { generation, kind, .. } if *generation == self.engine_generation && self.open_engine.as_deref() == Some(kind.as_str()));
-        let requests = self.apply_msg(msg, now);
+        let mut requests = self.apply_msg(msg, now);
         let new_serving = serving(self);
         let selected_was_notice = old_serving.get(self.serving_sel).is_some_and(|k| k.2.is_none());
         let first_model = new_serving.iter().position(|k| k.2.is_some());
@@ -1601,6 +1625,7 @@ impl App {
             self.hosts_sel = 0;
             self.engine_initial_selection = false;
         }
+        requests.extend(self.sync_lane_preview(false));
         self.run_sel = restore(&old.1, sels.1, &runs(self));
         self.catalog_sel = restore(&old.2, sels.2, &cats(self));
         self.model_sel = restore(&old.3, sels.3, &models(self));
@@ -1625,6 +1650,33 @@ impl App {
                     && generation == self.engine_generation
                 {
                     self.engine_inventory = Some(inventory);
+                }
+                Vec::new()
+            }
+            Msg::LaneSwapPreview { generation, host, workload, lane, result } => {
+                if self.screen == Screen::Hosts {
+                    if let Some(preview) = &mut self.lane_preview {
+                        if preview.key.generation == generation
+                            && preview.key.host == host
+                            && preview.key.workload == workload
+                            && preview.key.lane == lane
+                        {
+                            preview.state = match result {
+                                Ok(resp) if resp.running_checked == Some(true) => {
+                                    hosts::LanePreviewState::Ready(resp)
+                                }
+                                Ok(_) => hosts::LanePreviewState::Unavailable(
+                                    "preview unavailable on this agent".into(),
+                                ),
+                                Err(e) if e.message.contains("404") => {
+                                    hosts::LanePreviewState::Unavailable(
+                                        "preview unavailable on this agent".into(),
+                                    )
+                                }
+                                Err(e) => hosts::LanePreviewState::Unavailable(e.message),
+                            };
+                        }
+                    }
                 }
                 Vec::new()
             }

@@ -26,6 +26,27 @@ pub struct ModelList {
     pub lane_engines: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanePreviewKey {
+    pub host: String,
+    pub workload: String,
+    pub lane: String,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum LanePreviewState {
+    Loading,
+    Ready(llmctl_client::wire::LaneSwapResponse),
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct LanePreview {
+    pub key: LanePreviewKey,
+    pub state: LanePreviewState,
+}
+
 fn known_kind(kind: &str) -> Option<&str> {
     (!matches!(
         kind,
@@ -753,6 +774,81 @@ impl App {
         }]
     }
 
+    pub(super) fn clear_lane_preview(&mut self) {
+        if self.lane_preview.take().is_some() {
+            self.lane_preview_generation += 1;
+        }
+    }
+
+    pub(super) fn sync_lane_preview(&mut self, force: bool) -> Vec<Request> {
+        if self.screen != Screen::Hosts || self.open_engine.is_none() {
+            self.clear_lane_preview();
+            return Vec::new();
+        }
+        let target = self.host_rows().get(self.hosts_sel).and_then(|row| match row {
+            HostRow::Model(m) => m.owner.as_ref().and_then(|owner| {
+                (engine_kind(owner.workload) == "llama_swap").then(|| {
+                    (
+                        m.host.to_string(),
+                        owner.workload.name.clone(),
+                        m.id.clone(),
+                        owner.stale,
+                    )
+                })
+            }),
+            _ => None,
+        });
+        let Some((host, workload, lane, stale)) = target else {
+            self.clear_lane_preview();
+            return Vec::new();
+        };
+        let same_target = self.lane_preview.as_ref().is_some_and(|p| {
+            p.key.host == host && p.key.workload == workload && p.key.lane == lane
+        });
+        if stale {
+            if !same_target
+                || !matches!(
+                    self.lane_preview.as_ref().map(|p| &p.state),
+                    Some(LanePreviewState::Unavailable(_))
+                )
+            {
+                self.lane_preview_generation += 1;
+                self.lane_preview = Some(LanePreview {
+                    key: LanePreviewKey {
+                        host,
+                        workload,
+                        lane,
+                        generation: self.lane_preview_generation,
+                    },
+                    state: LanePreviewState::Unavailable(
+                        "host offline · swap preview unavailable".into(),
+                    ),
+                });
+            }
+            return Vec::new();
+        }
+        if !force && same_target {
+            return Vec::new();
+        }
+        self.lane_preview_generation += 1;
+        let generation = self.lane_preview_generation;
+        self.lane_preview = Some(LanePreview {
+            key: LanePreviewKey {
+                host: host.clone(),
+                workload: workload.clone(),
+                lane: lane.clone(),
+                generation,
+            },
+            state: LanePreviewState::Loading,
+        });
+        vec![Request::LaneSwapPreview {
+            generation,
+            host,
+            workload,
+            lane,
+        }]
+    }
+
     pub(super) fn host_key(&mut self, key: KeyCode, now: Instant) -> Vec<Request> {
         self.engine_initial_selection = false;
         if key == KeyCode::Esc {
@@ -760,8 +856,9 @@ impl App {
                 self.engine_query.clear();
                 self.hosts_sel = 0;
                 self.message = None;
-                return Vec::new();
+                return self.sync_lane_preview(false);
             }
+            self.clear_lane_preview();
             if let Some(kind) = self.open_engine.take() {
                 self.engine_inventory = None;
                 self.engine_query.clear();
@@ -851,6 +948,7 @@ impl App {
         self.hosts_sel = selection;
         match action {
             Some(Action::OpenEngine(kind)) => {
+                self.clear_lane_preview();
                 self.open_engine = Some(kind);
                 self.hosts_sel = 0;
                 self.engine_inventory = None;
@@ -884,7 +982,7 @@ impl App {
                 self.start_preset_preview(&host, &alias, stale)
             }
             Some(Action::Unload(host, service, model)) => self.preview_unload(host, service, model),
-            None => Vec::new(),
+            None => self.sync_lane_preview(false),
         }
     }
 }

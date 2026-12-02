@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 
 use crate::app::serving::ServingRow;
-use crate::app::hosts::{HostRow, ModelEvidence, engine_kind, engine_label, model_server};
+use crate::app::hosts::{HostRow, LanePreviewState, ModelEvidence, engine_kind, engine_label, model_server};
 use crate::app::{op_active, short, App, CatalogRow, Modal, PreviewPlan, Progress, RunRow, Screen, WatchStatus};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -165,9 +165,16 @@ fn action_hints(app: &App) -> &'static str {
             Some(HostRow::Service(_)) => "s Stop service · Enter logs · / filter · Esc engines",
             Some(HostRow::Model(m)) => {
                 let is_router = m.owner.as_ref().is_some_and(|r| engine_kind(r.workload) == "llama_cpp_router");
+                let is_swap = m.owner.as_ref().is_some_and(|r| engine_kind(r.workload) == "llama_swap");
                 let can_preview_load = m.state == "Configured" && !app.read_only
                     && (m.preset.is_some() || m.owner.as_ref().is_some_and(|r| !model_server(engine_kind(r.workload))));
-                if is_router {
+                if is_swap {
+                    if app.read_only {
+                        "↑↓ preview lane swap · Enter logs · / filter · Esc engines"
+                    } else {
+                        "↑↓ preview lane swap · s stop service · Enter logs · / filter · Esc engines"
+                    }
+                } else if is_router {
                     if m.state == "Loaded" && !app.read_only {
                         "u Unload model · i Inspect · Enter logs · / filter · Esc engines"
                     } else if m.state == "Loaded" {
@@ -533,90 +540,190 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
     let mut list_area = area;
     if let Some(HostRow::Model(m)) = selected {
         let open_kind = app.open_engine.as_deref().unwrap_or("");
-        let service_part = m
+        let is_swap = m
             .owner
             .as_ref()
-            .map(|w| format!(" / {}", w.workload.name))
-            .unwrap_or_default();
-        let engine_part = match &m.owner {
-            Some(w) if engine_kind(w.workload) == "llama_swap" => match &m.lane_engine {
-                Some(eng) => format!("manager llama-swap · engine {}", engine_label(eng)),
-                None => "manager llama-swap".to_string(),
-            },
-            Some(w) => engine_label(engine_kind(w.workload)).to_string(),
-            None => engine_label(open_kind).to_string(),
-        };
-        let state_part = match &m.state_detail {
-            Some(d) => format!("{} ({d})", m.state),
-            None => m.state.to_string(),
-        };
-        let model_label = match m.state {
-            "Serving" => "Verified model  ",
-            "Configured" => "Configured model  ",
-            _ => "Model    ",
-        };
-        let mut detail_lines = vec![
-            Line::raw(format!("{}{service_part} · {engine_part} · {state_part}", m.host)),
-            Line::raw(format!("{model_label}{}", m.id)),
-        ];
-        match &m.evidence {
-            ModelEvidence::Strata { weights, pack, configs, workloads } => {
-                let mut v = format!("Variant  {weights}");
-                if let Some(p) = pack {
-                    v.push_str(&format!(" · pack {p}"));
+            .is_some_and(|w| engine_kind(w.workload) == "llama_swap");
+        if let (true, Some(owner)) = (is_swap, &m.owner) {
+            let engine_note = m
+                .lane_engine
+                .as_deref()
+                .map(|eng| format!(" · engine {}", engine_label(eng)))
+                .unwrap_or_default();
+            let mut detail_lines = vec![Line::styled(
+                format!(
+                    "{} / {} · manager llama-swap{} · Preview if loaded",
+                    m.host, owner.workload.name, engine_note
+                ),
+                BOLD,
+            )];
+            let preview = app.lane_preview.as_ref().filter(|p| {
+                p.key.host == m.host
+                    && p.key.workload == owner.workload.name
+                    && p.key.lane == m.id
+            });
+            match preview.map(|p| &p.state) {
+                None | Some(LanePreviewState::Loading) => {
+                    detail_lines.push(Line::raw(format!("Target          {}", m.id)));
+                    detail_lines.push(Line::styled("Checking running lanes…", DIM));
                 }
-                detail_lines.push(Line::raw(v));
-                if workloads.is_empty() {
-                    let missing = if configs.is_empty() {
-                        "no launch config or service"
+                Some(LanePreviewState::Unavailable(reason)) => {
+                    detail_lines.push(Line::raw(format!("Target          {}", m.id)));
+                    let msg = if reason.contains("preview unavailable") {
+                        reason.clone()
                     } else {
-                        "no launch service for this config"
+                        format!("Preview unavailable: {reason}")
                     };
-                    detail_lines.push(Line::styled(format!("Missing  {missing}"), STALE));
+                    detail_lines.push(Line::styled(msg, STALE));
+                }
+                Some(LanePreviewState::Ready(resp)) => {
+                    let list = |items: &[&str]| {
+                        if items.is_empty() {
+                            "none".to_string()
+                        } else {
+                            items.join(", ")
+                        }
+                    };
+                    let running_refs: Vec<&str> = resp.running.iter().map(String::as_str).collect();
+                    let stays: Vec<&str> = resp
+                        .running
+                        .iter()
+                        .filter(|r| !resp.evicts.iter().any(|e| e == *r))
+                        .map(String::as_str)
+                        .collect();
+                    let evicts_refs: Vec<&str> = resp.evicts.iter().map(String::as_str).collect();
+                    if resp.already_loaded {
+                        detail_lines.push(Line::styled(
+                            format!("Already loaded  {} · nothing to load or evict", resp.lane),
+                            GOOD,
+                        ));
+                        detail_lines.push(Line::raw(format!("Running         {}", list(&running_refs))));
+                        detail_lines.push(Line::raw(format!("Would stay      {}", list(&stays))));
+                    } else {
+                        detail_lines.push(Line::raw(format!("Target          {}", resp.lane)));
+                        detail_lines.push(Line::raw(format!("Running         {}", list(&running_refs))));
+                        let unload_style = if evicts_refs.is_empty() {
+                            Style::new()
+                        } else {
+                            STALE
+                        };
+                        detail_lines.push(Line::styled(
+                            format!("Would unload    {}", list(&evicts_refs)),
+                            unload_style,
+                        ));
+                        detail_lines.push(Line::raw(format!("Would stay      {}", list(&stays))));
+                    }
+                    if !resp.set.is_empty() {
+                        detail_lines.push(Line::styled(
+                            format!("Selected set    {} · Eviction cost {}", resp.set, resp.cost),
+                            DIM,
+                        ));
+                    }
                 }
             }
-            ModelEvidence::Preset { alias, linked, missing } => {
-                detail_lines.push(Line::raw(format!("Preset   {alias}")));
-                if !linked {
-                    detail_lines.push(Line::styled(
-                        format!(
-                            "Missing  {}",
-                            missing.as_deref().unwrap_or("no linked launch service")
-                        ),
-                        STALE,
-                    ));
-                }
+            let also_on = app.other_engine_targets(open_kind, &m.id);
+            if !also_on.is_empty() {
+                let formatted: Vec<String> = also_on
+                    .iter()
+                    .map(|(eng, host, _svc)| format!("{eng} ({host})"))
+                    .collect();
+                detail_lines.push(Line::styled(format!("Also on         {}", formatted.join(", ")), DIM));
             }
-            ModelEvidence::Catalog { source, path, store } => {
-                let mut ev = "Evidence catalog record only".to_string();
-                if let Some(p) = path {
-                    ev.push_str(&format!(" · path {p}"));
-                } else if let Some(s) = source {
-                    ev.push_str(&format!(" · source {s}"));
+            let detail = Paragraph::new(detail_lines)
+                .wrap(Wrap { trim: false })
+                .block(Block::default().borders(Borders::TOP));
+            let height = detail
+                .line_count(area.width)
+                .min(usize::from(area.height / 2).max(6)) as u16;
+            let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).split(area);
+            list_area = parts[0];
+            f.render_widget(detail, parts[1]);
+        } else {
+            let service_part = m
+                .owner
+                .as_ref()
+                .map(|w| format!(" / {}", w.workload.name))
+                .unwrap_or_default();
+            let engine_part = match &m.owner {
+                Some(w) if engine_kind(w.workload) == "llama_swap" => match &m.lane_engine {
+                    Some(eng) => format!("manager llama-swap · engine {}", engine_label(eng)),
+                    None => "manager llama-swap".to_string(),
+                },
+                Some(w) => engine_label(engine_kind(w.workload)).to_string(),
+                None => engine_label(open_kind).to_string(),
+            };
+            let state_part = match &m.state_detail {
+                Some(d) => format!("{} ({d})", m.state),
+                None => m.state.to_string(),
+            };
+            let model_label = match m.state {
+                "Serving" => "Verified model  ",
+                "Configured" => "Configured model  ",
+                _ => "Model    ",
+            };
+            let mut detail_lines = vec![
+                Line::raw(format!("{}{service_part} · {engine_part} · {state_part}", m.host)),
+                Line::raw(format!("{model_label}{}", m.id)),
+            ];
+            match &m.evidence {
+                ModelEvidence::Strata { weights, pack, configs, workloads } => {
+                    let mut v = format!("Variant  {weights}");
+                    if let Some(p) = pack {
+                        v.push_str(&format!(" · pack {p}"));
+                    }
+                    detail_lines.push(Line::raw(v));
+                    if workloads.is_empty() {
+                        let missing = if configs.is_empty() {
+                            "no launch config or service"
+                        } else {
+                            "no launch service for this config"
+                        };
+                        detail_lines.push(Line::styled(format!("Missing  {missing}"), STALE));
+                    }
                 }
-                if let Some(st) = store {
-                    ev.push_str(&format!(" · store {st}"));
+                ModelEvidence::Preset { alias, linked, missing } => {
+                    detail_lines.push(Line::raw(format!("Preset   {alias}")));
+                    if !linked {
+                        detail_lines.push(Line::styled(
+                            format!(
+                                "Missing  {}",
+                                missing.as_deref().unwrap_or("no linked launch service")
+                            ),
+                            STALE,
+                        ));
+                    }
                 }
-                detail_lines.push(Line::styled(ev, DIM));
-                detail_lines.push(Line::styled("Missing  no launch service or workload configured", STALE));
+                ModelEvidence::Catalog { source, path, store } => {
+                    let mut ev = "Evidence catalog record only".to_string();
+                    if let Some(p) = path {
+                        ev.push_str(&format!(" · path {p}"));
+                    } else if let Some(s) = source {
+                        ev.push_str(&format!(" · source {s}"));
+                    }
+                    if let Some(st) = store {
+                        ev.push_str(&format!(" · store {st}"));
+                    }
+                    detail_lines.push(Line::styled(ev, DIM));
+                    detail_lines.push(Line::styled("Missing  no launch service or workload configured", STALE));
+                }
+                ModelEvidence::Service => {}
             }
-            ModelEvidence::Service => {}
+            let also_on = app.other_engine_targets(open_kind, &m.id);
+            if !also_on.is_empty() {
+                let formatted: Vec<String> = also_on
+                    .iter()
+                    .map(|(eng, host, _svc)| format!("{eng} ({host})"))
+                    .collect();
+                detail_lines.push(Line::styled(format!("Also on  {}", formatted.join(", ")), DIM));
+            }
+            let detail = Paragraph::new(detail_lines)
+                .wrap(Wrap { trim: false })
+                .block(Block::default().borders(Borders::TOP));
+            let height = detail.line_count(area.width).min(usize::from(area.height / 2).max(4)) as u16;
+            let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).split(area);
+            list_area = parts[0];
+            f.render_widget(detail, parts[1]);
         }
-        let also_on = app.other_engine_targets(open_kind, &m.id);
-        if !also_on.is_empty() {
-            let formatted: Vec<String> = also_on
-                .iter()
-                .map(|(eng, host, _svc)| format!("{eng} ({host})"))
-                .collect();
-            detail_lines.push(Line::styled(format!("Also on  {}", formatted.join(", ")), DIM));
-        }
-        let detail = Paragraph::new(detail_lines)
-            .wrap(Wrap { trim: false })
-            .block(Block::default().borders(Borders::TOP));
-        let height = detail.line_count(area.width).min(usize::from(area.height / 2).max(4)) as u16;
-        let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).split(area);
-        list_area = parts[0];
-        f.render_widget(detail, parts[1]);
     } else if let Some(HostRow::Service(row)) = selected {
         let w = row.workload;
         let identity = format!("{} / {} · {} · {}", row.host, w.name, w.process, w.readiness);
