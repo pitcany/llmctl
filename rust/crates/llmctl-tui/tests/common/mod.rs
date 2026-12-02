@@ -14,6 +14,7 @@ use llmctl_client::catalog::{
 };
 use llmctl_client::llamacpp::{RouterLoadRequest, RouterLoadResponse};
 use llmctl_client::wire::{
+    AcquireSelectedRequest, AcquireSelectedResponse, HfGgufListResponse, StoresResponse, StoreView,
     AdmitRequest, AdmitResponse, AuditFinding, AuditResponse, EngineReport, GpuOccupantView,
     GpuView, HealthResponse, LaneLogsRequest, LaneLogsResponse, LaneMemoryResponse,
     LaneStatusResponse, LaneSummary, LaneSwapResponse, LogEntry, LogSource, LogsRequest,
@@ -289,6 +290,41 @@ macro_rules! fake {
 }
 
 impl AgentApi for Fake {
+    fn stores(&self) -> BoxFut<'_, StoresResponse> {
+        fake!(self, "stores".into(), Ok(StoresResponse {
+            host: self.host.clone(),
+            stores: ["ollama", "directory", "hf_cache"].map(|kind| StoreView {
+                name: kind.into(), kind: kind.into(), path: format!("/{kind}"),
+                reserve_gib: 2, workload: None, exists: true, free_bytes: Some(1024),
+            }).into(),
+        }))
+    }
+
+    fn gguf_listing(&self, source: String) -> BoxFut<'_, HfGgufListResponse> {
+        fake!(self, format!("listing {source}"), Ok(HfGgufListResponse {
+            repo: "org/demo".into(), revision: "a".repeat(40),
+            files: vec![llmctl_core::gguf::GgufFile { path: "weights-Q4.gguf".into(), size_bytes: 128 }],
+        }))
+    }
+
+    fn acquire_selected(&self, req: AcquireSelectedRequest) -> BoxFut<'_, AcquireSelectedResponse> {
+        fake!(self, format!("acquire-selected {}", serde_json::to_string(&req).unwrap()), {
+            let workload = req.for_workload.unwrap();
+            let operation = req.idempotency_key.map(|key| {
+                let mut download = op("test-download", OpKind::Acquire, &workload, OpStatus::Executing, &[]);
+                download.idempotency_key = key;
+                self.ops.lock().unwrap().push(download.clone());
+                download
+            });
+            Ok(AcquireSelectedResponse {
+                repo: "org/demo".into(), revision: req.revision, files: req.files,
+                path: format!("/{}", req.store), destination: format!("/{}/demo", req.store),
+                workload, store: req.store, total_bytes: Some(128), need_bytes: Some(64),
+                free_bytes: 1024, reserve_gib: 0, command: vec![], operation, replayed: false,
+            })
+        })
+    }
+
     fn health(&self) -> BoxFut<'_, HealthResponse> {
         fake!(self, "health".into(), Ok(HealthResponse {
             protocol: 1,

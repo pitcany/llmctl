@@ -52,6 +52,7 @@ pub struct Runner<B: Backend> {
 
 fn kind_of_req(r: &Request) -> &'static str {
     match r {
+        Request::Download { .. } => "download",
         Request::EngineModels { .. } => "engine models",
         Request::LaneSwapPreview { .. } => "lane preview",
         Request::WorkloadMetrics { .. } => "metrics",
@@ -78,6 +79,7 @@ fn kind_of_req(r: &Request) -> &'static str {
 
 fn kind_of_msg(m: &Msg) -> &'static str {
     match m {
+        Msg::Download { .. } => "download",
         Msg::Hosts(_) => "host",
         Msg::ServiceModels { .. } => "model discovery",
         Msg::EngineModels { .. } => "engine models",

@@ -326,3 +326,112 @@ fn llama_swap_displays_manager_without_guessing_unknown_backend() {
     let known_frame = render(&app, 80, 25);
     assert!(known_frame.contains("manager llama-swap · engine llama.cpp"), "{known_frame}");
 }
+
+#[tokio::test]
+async fn download_from_engines_reviews_then_submits_one_pinned_manifest_on_the_chosen_host() {
+    use llmctl_client::wire::AcquireSelectedRequest;
+    let make_host = |name: &str| {
+        let mut status = mac_status(name);
+        status.workloads[0].name = "model-service".into();
+        status.workloads[0].engine_kind = Some("llama_cpp".into());
+        Arc::new(Fake::new(name, status))
+    };
+    let local = make_host("workstation");
+    let remote = make_host("m5");
+    let mut r = llmctl_tui::Runner::new(
+        vec![target(local.clone(), true), target(remote.clone(), false)],
+        &llmctl_tui::Options { read_only: false, timeout: T },
+        Terminal::new(TestBackend::new(80, 25)).unwrap(),
+    );
+    settle(&mut r, T, "both hosts", |r| r.app.reachable_hosts().len() == 2).await;
+    r.step(code(KeyCode::Home)).unwrap();
+    assert!(screen_text(&r).contains("D Download model"));
+    r.step(key('D')).unwrap();
+    if !screen_text(&r).contains("Host    m5") { r.step(code(KeyCode::Down)).unwrap(); }
+    assert!(screen_text(&r).contains("Host    m5"));
+    r.step(code(KeyCode::Enter)).unwrap();
+    settle(&mut r, T, "compatible stores", |r| screen_text(r).contains("Type org/repo")).await;
+    assert!(screen_text(&r).contains("Store   directory"));
+    r.step(code(KeyCode::Down)).unwrap();
+    for c in "org/demo".chars() { r.step(key(c)).unwrap(); }
+    r.step(code(KeyCode::Enter)).unwrap();
+    settle(&mut r, T, "variants", |r| screen_text(r).contains("Select GGUF variant")).await;
+    r.step(code(KeyCode::Enter)).unwrap();
+    settle(&mut r, T, "transfer size", |r| screen_text(r).contains("Download 1 file (64 B)")).await;
+    let review = screen_text(&r);
+    for label in ["Host m5", "hf_cache", "weights-Q4.gguf", "/hf_cache/demo"] {
+        assert!(review.contains(label), "{review}");
+    }
+    assert!(remote.ops.lock().unwrap().is_empty());
+    r.step(code(KeyCode::Esc)).unwrap();
+    assert!(screen_text(&r).contains("Select GGUF variant"));
+    r.step(code(KeyCode::Enter)).unwrap();
+    settle(&mut r, T, "second preview", |r| screen_text(r).contains("Download 1 file (64 B)")).await;
+    r.step(key('y')).unwrap();
+    settle(&mut r, T, "finished download", |r| screen_text(r).contains("Downloaded to m5")).await;
+    let calls: Vec<AcquireSelectedRequest> = remote.calls().iter()
+        .filter_map(|c| c.strip_prefix("acquire-selected "))
+        .map(|json| serde_json::from_str(json).unwrap()).collect();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[0].dry_run && calls[1].dry_run && !calls[2].dry_run);
+    assert!(calls[0].idempotency_key.is_none() && calls[2].idempotency_key.is_some());
+    assert_eq!(calls[2].files, ["weights-Q4.gguf"]);
+    assert_eq!(calls[2].revision, "a".repeat(40));
+    assert_eq!(calls[2].source, format!("hf:org/demo@{}", calls[2].revision));
+    assert_eq!(calls[2].store, "hf_cache");
+    assert_eq!(calls[2].for_workload.as_deref(), Some("model-service"));
+    assert_eq!(calls[1], AcquireSelectedRequest { dry_run: true, idempotency_key: None, ..calls[2].clone() });
+    assert!(!local.calls().iter().any(|c| c == "stores" || c.starts_with("acquire-selected") || c.starts_with("listing ")));
+}
+
+#[test]
+fn download_guards_read_only_offline_and_cancelled_requests() {
+    use llmctl_client::wire::{StoreView, StoresResponse};
+    use llmctl_tui::api::ApiErr;
+    use llmctl_tui::app::download::{DownloadReply, DownloadRequest};
+
+    let mut status = mac_status("m5");
+    status.workloads[0].engine_kind = Some("llama_cpp".into());
+    let mut app = App::new(vec!["m5".into()], true);
+    app.hosts = vec![snapshot("m5", status.clone(), false)];
+    assert!(!render(&app, 80, 25).contains("D Download model"));
+    assert!(press(&mut app, KeyCode::Char('D')).is_empty() && app.modal.is_none());
+
+    app.read_only = false;
+    app.hosts = vec![stale_snapshot("m5", status.clone())];
+    assert!(press(&mut app, KeyCode::Char('D')).is_empty() && app.modal.is_none());
+    app.hosts = vec![snapshot("m5", status, false)];
+    let choose = |app: &mut App| {
+        press(app, KeyCode::Char('D'));
+        let requests = press(app, KeyCode::Enter);
+        let [Request::Download { attempt, action: DownloadRequest::Stores, .. }] = &requests[..] else {
+            panic!("expected stores: {requests:?}");
+        };
+        *attempt
+    };
+
+    let old = choose(&mut app);
+    press(&mut app, KeyCode::Esc);
+    let current = choose(&mut app);
+    let unavailable = |attempt| Msg::Download { attempt, result: DownloadReply::Stores(Ok(StoresResponse {
+        host: "m5".into(), stores: vec![],
+    })) };
+    app.on_msg(unavailable(old), Instant::now());
+    assert!(render(&app, 80, 25).contains("Reading stores"));
+    app.on_msg(unavailable(current), Instant::now());
+    assert!(render(&app, 80, 25).contains("no declared Hugging Face cache or directory store"));
+    press(&mut app, KeyCode::Enter);
+    app.on_msg(Msg::Download { attempt: current, result: DownloadReply::Stores(Ok(StoresResponse {
+        host: "m5".into(), stores: vec![StoreView {
+            name: "weights".into(), kind: "directory".into(), path: "/weights".into(),
+            workload: None, reserve_gib: 0, exists: true, free_bytes: None,
+        }],
+    })) }, Instant::now());
+    assert!(press(&mut app, KeyCode::Enter).is_empty()); // Empty repo cannot start discovery.
+    for c in "org/demo".chars() { press(&mut app, KeyCode::Char(c)); }
+    assert!(matches!(&press(&mut app, KeyCode::Enter)[..], [Request::Download { action: DownloadRequest::Listing(_), .. }]));
+    app.on_msg(Msg::Download { attempt: current, result: DownloadReply::Listing(Err(ApiErr::api("http_404", "not found"))) }, Instant::now());
+    let frame = render(&app, 80, 25);
+    assert!(frame.contains("Upgrade this host's agent") && frame.contains("org/demo"), "{frame}");
+    assert!(press(&mut app, KeyCode::Char('y')).is_empty()); // An older agent cannot fall back to whole-repo acquisition.
+}

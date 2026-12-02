@@ -579,7 +579,7 @@ pub struct HfGgufListResponse {
 /// Download an exact, pinned manifest of files from a Hugging Face repository
 /// into a declared store. Sent on a distinct route (`/v1/models/acquire-selected`)
 /// so older agents reject it instead of falling back to a whole-repo download.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcquireSelectedRequest {
     pub protocol: u32,
     /// `hf:org/repo` (or `hf:org/repo@revision` matching `revision`).

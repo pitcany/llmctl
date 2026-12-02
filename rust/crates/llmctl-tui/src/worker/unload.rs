@@ -58,18 +58,8 @@ impl Worker {
                     return;
                 }
             },
-            Err(e) if e.transport || e.code.is_none() => {
-                match bounded(self.timeout, api.operation_by_key(key.clone())).await {
-                    Ok(op) => Ok((op, true)),
-                    Err(lookup) => {
-                        self.send(Msg::AdmissionUnknown { attempt, host,
-                            detail: format!("Unload unconfirmed (key {key}): {e}; lookup: {lookup}. Check Operations before retrying.") });
-                        return;
-                    }
-                }
-            }
             Err(e) => Err(e),
         };
-        self.follow_admission(api, attempt, host, result).await;
+        self.follow_keyed_write(api, attempt, host, key, "Unload", result).await;
     }
 }

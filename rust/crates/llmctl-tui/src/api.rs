@@ -13,6 +13,7 @@ use llmctl_client::catalog::{
 };
 use llmctl_client::llamacpp::{RouterLoadRequest, RouterLoadResponse};
 use llmctl_client::wire::{
+    AcquireSelectedRequest, AcquireSelectedResponse, HfGgufListRequest, HfGgufListResponse, StoresResponse,
     AdmitRequest, AdmitResponse, AuditResponse, EngineReport, HealthResponse, LaneLogsRequest,
     LaneLogsResponse, LaneMemoryRequest, LaneMemoryResponse, LaneStatusResponse,
     LaneSwapRequest, LaneSwapResponse, LogsRequest, LogsResponse, OperationListResponse,
@@ -107,6 +108,9 @@ pub const DRIFT_CODE: &str = llmctl_client::catalog::codes::PRESET_DRIFT;
 /// agent; the three writes (`admit`, `cancel`, `acknowledge`) are the same
 /// admitted operations the CLI issues.
 pub trait AgentApi: Send + Sync {
+    fn stores(&self) -> BoxFut<'_, StoresResponse>;
+    fn gguf_listing(&self, source: String) -> BoxFut<'_, HfGgufListResponse>;
+    fn acquire_selected(&self, req: AcquireSelectedRequest) -> BoxFut<'_, AcquireSelectedResponse>;
     fn health(&self) -> BoxFut<'_, HealthResponse>;
     fn status(&self) -> BoxFut<'_, StatusResponse>;
     fn operations(&self) -> BoxFut<'_, OperationListResponse>;
@@ -167,6 +171,15 @@ macro_rules! call {
 }
 
 impl AgentApi for ClientApi {
+    fn stores(&self) -> BoxFut<'_, StoresResponse> {
+        call!(self.0.stores())
+    }
+    fn gguf_listing(&self, source: String) -> BoxFut<'_, HfGgufListResponse> {
+        call!(self.0.hf_gguf_list(&HfGgufListRequest { protocol: PROTOCOL_VERSION, source }))
+    }
+    fn acquire_selected(&self, req: AcquireSelectedRequest) -> BoxFut<'_, AcquireSelectedResponse> {
+        call!(self.0.acquire_selected(&req))
+    }
     fn health(&self) -> BoxFut<'_, HealthResponse> {
         call!(self.0.health())
     }
@@ -303,6 +316,9 @@ macro_rules! down {
 
 impl AgentApi for Unreachable {
     down! {
+        stores() -> StoresResponse;
+        gguf_listing(source: String) -> HfGgufListResponse;
+        acquire_selected(req: AcquireSelectedRequest) -> AcquireSelectedResponse;
         health() -> HealthResponse;
         status() -> StatusResponse;
         operations() -> OperationListResponse;

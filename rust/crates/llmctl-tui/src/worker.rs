@@ -3,6 +3,7 @@
 //! whose expiry counts as "outcome unknown" and goes through the CLI's
 //! lost-ACK check, never as "failed".
 
+mod download;
 mod unload;
 
 use std::sync::Arc;
@@ -74,6 +75,7 @@ impl Worker {
 
     async fn run(self, req: Request) {
         match req {
+            Request::Download { attempt, host, action } => self.download(attempt, host, action).await,
             Request::EngineModels { generation, kind, hosts } => {
                 let mut tasks = tokio::task::JoinSet::new();
                 for (host, services) in hosts {
@@ -545,6 +547,24 @@ impl Worker {
             }
         };
         self.follow_admission(api, attempt, host, landed).await;
+    }
+
+    async fn follow_keyed_write(&self, api: Arc<dyn AgentApi>, attempt: u64, host: String,
+        key: String, label: &str, result: ApiResult<(OperationView, bool)>) {
+        let result = match result {
+            Err(e) if e.transport || e.code.is_none() => {
+                match bounded(self.timeout, api.operation_by_key(key.clone())).await {
+                    Ok(op) => Ok((op, true)),
+                    Err(lookup) => {
+                        self.send(Msg::AdmissionUnknown { attempt, host,
+                            detail: format!("{label} unconfirmed (key {key}): {e}; lookup: {lookup}. Check Operations before retrying.") });
+                        return;
+                    }
+                }
+            }
+            other => other,
+        };
+        self.follow_admission(api, attempt, host, result).await;
     }
 
     async fn follow_admission(&self, api: Arc<dyn AgentApi>, attempt: u64, host: String, landed: ApiResult<(OperationView, bool)>) {

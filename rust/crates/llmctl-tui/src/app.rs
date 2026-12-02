@@ -22,6 +22,9 @@ use crate::api::ApiErr;
 use crate::fleet::HostSnapshot;
 use crate::search::{catalog_key, run_key, Browse};
 
+#[path = "download.rs"]
+pub mod download;
+
 #[path = "hosts.rs"]
 pub mod hosts;
 
@@ -126,6 +129,7 @@ impl LogTarget {
 /// Work for the worker. Every variant is one bounded agent conversation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
+    Download { attempt: u64, host: String, action: download::DownloadRequest },
     Unload { attempt: u64, host: String, workload: String, model: String, dry_run: bool },
     EngineModels {
         generation: u64,
@@ -241,6 +245,7 @@ pub enum LogPage {
 /// Answers from the worker.
 #[derive(Debug, Clone)]
 pub enum Msg {
+    Download { attempt: u64, result: download::DownloadReply },
     UnloadPlanned { attempt: u64, result: Result<llmctl_client::llamacpp::RouterLoadResponse, ApiErr> },
     UnloadSkipped { attempt: u64, reason: String },
     EngineModels { generation: u64, kind: String, inventory: hosts::EngineInventory },
@@ -341,6 +346,7 @@ impl From<Result<PlanResponse, ApiErr>> for PreviewPlan {
 
 #[derive(Debug, Clone)]
 pub enum Modal {
+    Download(Box<download::Download>),
     Unload { attempt: u64, host: String, workload: String, model: String, plan: Option<Result<llmctl_client::llamacpp::RouterLoadResponse, ApiErr>> },
     ModelInfo { model: String, host: String, service: String },
     Help,
@@ -1440,6 +1446,7 @@ impl App {
         let yes = matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y'));
         let no = matches!(key.code, KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q'));
         match self.modal.take() {
+            Some(Modal::Download(dialog)) => self.download_key(dialog, key),
             None => Vec::new(),
             Some(Modal::Unload { attempt, host, workload, model, plan }) => {
                 if no {
@@ -1683,6 +1690,12 @@ impl App {
 
     fn apply_msg(&mut self, msg: Msg, now: Instant) -> Vec<Request> {
         match msg {
+            Msg::Download { attempt, result } => {
+                if let Some(Modal::Download(dialog)) = &mut self.modal {
+                    if dialog.attempt == attempt { dialog.receive(result); }
+                }
+                Vec::new()
+            }
             Msg::EngineModels { generation, kind, inventory } => {
                 if self.open_engine.as_deref() == Some(kind.as_str())
                     && generation == self.engine_generation

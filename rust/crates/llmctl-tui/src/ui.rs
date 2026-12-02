@@ -19,6 +19,11 @@ const GOOD: Style = Style::new().fg(Color::Green);
 const SEL: Style = Style::new().add_modifier(Modifier::REVERSED);
 
 pub fn draw(f: &mut Frame, app: &App) {
+    if let Some(Modal::Download(dialog)) = &app.modal {
+        dialog.draw(f);
+        scrub(f);
+        return;
+    }
     let area = f.area();
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -124,7 +129,12 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn action_hints(app: &App) -> &'static str {
+fn action_hints(app: &App) -> String {
+    let hints = screen_hints(app);
+    if app.download_available() { format!("D Download model… · {hints}") } else { hints.to_owned() }
+}
+
+fn screen_hints(app: &App) -> &'static str {
     use crate::search::Browse;
     match app.screen {
         _ if app.editing => "Type to filter · Backspace erase · Enter finish",
@@ -1782,6 +1792,7 @@ pub fn plan_lines(p: &PlanResponse, host: &str) -> Vec<Line<'static>> {
 
 fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
     let (title, lines): (String, Vec<Line>) = match m {
+        Modal::Download(_) => return, // Drawn full-screen with the shared GGUF picker.
         Modal::ModelInfo { model, host, service } => {
             use crate::app::serving::ServingMetricsState;
             use llmctl_client::wire::MetricsScope;
@@ -2055,6 +2066,9 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                             WatchStatus::Retrying(e) => Line::styled(format!("Last known status · retrying: {e}"), STALE),
                             WatchStatus::Expired => Line::styled("Updates paused after 30 min offline. Esc, then o for Operations.", STALE),
                         });
+                    }
+                    if *kind == llmctl_core::OpKind::Acquire && op.status == llmctl_client::wire::OpStatus::Succeeded {
+                        l.push(Line::styled(format!("Downloaded to {host}"), GOOD));
                     }
                     l.extend(op_detail(app, host, op, app.preview_details));
                 }

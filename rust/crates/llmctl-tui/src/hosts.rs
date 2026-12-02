@@ -923,6 +923,10 @@ impl App {
 
     pub(super) fn host_key(&mut self, key: KeyCode, now: Instant) -> Vec<Request> {
         self.engine_initial_selection = false;
+        if key == KeyCode::Char('D') && self.download_available() {
+            self.open_download();
+            return Vec::new();
+        }
         if key == KeyCode::Esc {
             if !self.engine_query.is_empty() {
                 self.engine_query.clear();

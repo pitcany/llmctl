@@ -78,6 +78,7 @@ pub struct PickerState {
     pub selected_projector: Option<usize>,
     pub step: PickerStep,
     pub notice: Option<String>,
+    review_max_scroll: std::cell::Cell<u16>,
 }
 
 /// Action the outer event loop should take after a key press.
@@ -128,6 +129,7 @@ impl PickerState {
             selected_projector: None,
             step: PickerStep::List,
             notice: None,
+            review_max_scroll: std::cell::Cell::default(),
         }
     }
 
@@ -226,7 +228,7 @@ impl PickerState {
                 focus,
                 scroll,
             } => {
-                let max_scroll = plan.files.len().saturating_sub(1).min(u16::MAX as usize) as u16;
+                let max_scroll = self.review_max_scroll.get();
                 match key.code {
                     KeyCode::Char('q') => PickerAction::Finish(PickOutcome::Cancelled),
                     KeyCode::Esc | KeyCode::Char('b') => {
@@ -298,26 +300,22 @@ impl PickerState {
 pub fn draw_picker(f: &mut Frame, state: &PickerState) {
     let area = f.area();
     let short_rev = &state.revision[..state.revision.len().min(12)];
-    let header_lines = vec![
-        Line::from(vec![
-            Span::styled("Host ", DIM),
-            Span::styled(state.host.clone(), BOLD),
-            Span::styled("  Repo ", DIM),
-            Span::styled(format!("hf:{}@{short_rev}", state.repo), BOLD),
-            Span::styled("  Store ", DIM),
-            Span::styled(state.store.clone(), BOLD),
-        ]),
-    ];
+    let header = Paragraph::new(Line::from(vec![
+        Span::styled("Host ", DIM),
+        Span::styled(state.host.clone(), BOLD),
+        Span::styled("  Store ", DIM),
+        Span::styled(state.store.clone(), BOLD),
+        Span::styled("  Repo ", DIM),
+        Span::styled(format!("hf:{}@{short_rev}", state.repo), BOLD),
+    ])).wrap(Wrap { trim: false });
+    let header_height = header.line_count(area.width).saturating_add(1).min(u16::MAX as usize) as u16;
     let chunks = Layout::vertical([
-        Constraint::Length(2),
+        Constraint::Length(header_height),
         Constraint::Min(4),
         Constraint::Length(2),
     ])
     .split(area);
-    f.render_widget(
-        Paragraph::new(header_lines).block(Block::default().borders(Borders::BOTTOM)),
-        chunks[0],
-    );
+    f.render_widget(header.block(Block::default().borders(Borders::BOTTOM)), chunks[0]);
 
     match &state.step {
         PickerStep::List => {
@@ -401,9 +399,6 @@ pub fn draw_picker(f: &mut Frame, state: &PickerState) {
             focus,
             scroll,
         } => {
-            let review_parts =
-                Layout::vertical([Constraint::Min(4), Constraint::Length(7)]).split(chunks[1]);
-
             let mut file_lines = vec![
                 Line::raw(format!("Pinned revision  {}", state.revision)),
                 Line::raw(format!("Selected files   {}", plan.files.len())),
@@ -416,18 +411,6 @@ pub fn draw_picker(f: &mut Frame, state: &PickerState) {
                 };
                 file_lines.push(Line::raw(format!("  • {path}{tag}")));
             }
-            let manifest_title = if file_lines.len() > review_parts[0].height.saturating_sub(2) as usize {
-                " Review download — files (↑↓/PgUp/PgDn to scroll) "
-            } else {
-                " Review download — files "
-            };
-            f.render_widget(
-                Paragraph::new(file_lines)
-                    .scroll((*scroll, 0))
-                    .block(Block::default().borders(Borders::ALL).title(manifest_title)),
-                review_parts[0],
-            );
-
             let mut summary_lines = vec![Line::raw(format!(
                 "Total size       {}",
                 fmt_bytes(plan.total_bytes)
@@ -467,10 +450,29 @@ pub fn draw_picker(f: &mut Frame, state: &PickerState) {
                 Span::raw("   "),
                 Span::styled(" [Back] ", back_style),
             ]));
+            let summary = Paragraph::new(summary_lines).wrap(Wrap { trim: false });
+            let summary_height = summary.line_count(chunks[1].width.saturating_sub(2))
+                .saturating_add(2).min(u16::MAX as usize) as u16;
+            let review_parts = Layout::vertical([
+                Constraint::Min(4), Constraint::Length(summary_height),
+            ]).split(chunks[1]);
+            let manifest = Paragraph::new(file_lines).wrap(Wrap { trim: false });
+            let manifest_height = manifest.line_count(review_parts[0].width.saturating_sub(2));
+            let max_scroll = manifest_height.saturating_sub(review_parts[0].height.saturating_sub(2) as usize);
+            let max_scroll = max_scroll.min(u16::MAX as usize) as u16;
+            state.review_max_scroll.set(max_scroll);
+            let manifest_title = if max_scroll > 0 {
+                " Review download — files (↑↓/PgUp/PgDn to scroll) "
+            } else {
+                " Review download — files "
+            };
             f.render_widget(
-                Paragraph::new(summary_lines)
-                    .wrap(Wrap { trim: false })
-                    .block(Block::default().borders(Borders::ALL).title(" Confirmation ")),
+                manifest.scroll(((*scroll).min(max_scroll), 0))
+                    .block(Block::default().borders(Borders::ALL).title(manifest_title)),
+                review_parts[0],
+            );
+            f.render_widget(
+                summary.block(Block::default().borders(Borders::ALL).title(" Confirmation ")),
                 review_parts[1],
             );
             let hint = if state.dry_run {
@@ -691,6 +693,26 @@ mod tests {
             state.on_key(key(KeyCode::Esc)),
             PickerAction::Finish(PickOutcome::Cancelled)
         );
+    }
+
+    #[test]
+    fn long_repository_and_paths_keep_the_transfer_and_action_visible() {
+        let file = format!("quant/{}/weights-Q4_K_M.gguf", "a".repeat(78));
+        let catalog = catalog_from_listing(&[GgufFile { path: file.clone(), size_bytes: 512 }]).unwrap();
+        let mut picker = PickerState::new("workstation".into(), format!("org/{}", "r".repeat(72)),
+            "a".repeat(40), "archive".into(), false, catalog);
+        picker.on_preview_ready(vec![file.clone()], None, 512, Ok(AcquireSelectedResponse {
+            repo: picker.repo.clone(), revision: picker.revision.clone(), files: vec![file],
+            store: picker.store.clone(), path: "/mnt/archive".into(),
+            destination: format!("/mnt/archive/{}/destination", "b".repeat(80)),
+            workload: "router".into(), total_bytes: Some(512), need_bytes: Some(256),
+            free_bytes: 1024, reserve_gib: 0, command: vec![], operation: None, replayed: false,
+        }));
+        let frame = render_picker(&picker, 80, 25);
+        for label in ["Host workstation", "Store archive", "weights-Q4_K_M.gguf", "destination",
+            "Remaining fetch  256 B", "Download 1 file (256 B)"] {
+            assert!(frame.contains(label), "{frame}");
+        }
     }
 
     #[test]
