@@ -965,12 +965,7 @@ impl App {
                 now,
             ),
             Some(Action::Inspect(host, service, model)) => {
-                self.modal = Some(Modal::ModelInfo {
-                    host,
-                    service,
-                    model,
-                });
-                Vec::new()
+                self.open_model_info(host, service, model, now, true)
             }
             Some(Action::Stop(host, workload, stale)) => {
                 self.start_preview(OpKind::Stop, host, workload, stale)

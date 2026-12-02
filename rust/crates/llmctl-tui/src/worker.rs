@@ -105,6 +105,16 @@ impl Worker {
                 };
                 self.send(Msg::LaneSwapPreview { generation, host, workload, lane, result });
             }
+            Request::WorkloadMetrics { generation, host, service, model } => {
+                let result = match self.api(&host) {
+                    Some(api) => {
+                        bounded(self.timeout, api.workload_metrics(service.clone(), model.clone()))
+                            .await
+                    }
+                    None => Err(ApiErr::transport(format!("unknown host {host}"))),
+                };
+                self.send(Msg::WorkloadMetrics { generation, host, service, model, result });
+            }
             Request::RefreshHosts { skip, discover } => {
                 // Concurrently, each bounded; each snapshot is posted as
                 // it lands.

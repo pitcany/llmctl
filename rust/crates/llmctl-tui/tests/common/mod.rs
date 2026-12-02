@@ -18,7 +18,8 @@ use llmctl_client::wire::{
     GpuView, HealthResponse, LaneLogsRequest, LaneLogsResponse, LaneMemoryResponse,
     LaneStatusResponse, LaneSummary, LaneSwapResponse, LogEntry, LogSource, LogsRequest,
     LogsResponse, OpStatus, OperationListResponse, OperationView, PhaseStatus, PhaseView,
-    PlanRequest, PlanResponse, StatusResponse, VramRecordView, VramResponse, WorkloadView,
+    PlanRequest, PlanResponse, StatusResponse, VramRecordView, VramResponse,
+    WorkloadMetricsResponse, WorkloadView,
 };
 use llmctl_core::{GpuId, HostId, OpKind, OperationId, Plan, PlanStep, UnitName, WorkloadName};
 use llmctl_tui::api::{AgentApi, ApiErr, BoxFut};
@@ -212,6 +213,10 @@ pub struct Fake {
     pub lane_preview_checked: Mutex<Option<bool>>,
     /// Per-lane delay for `lanes_swap_preview` (for out-of-order response tests).
     pub lane_preview_delays: Mutex<BTreeMap<String, Duration>>,
+    /// Canned responses for `workload_metrics`, keyed by `(workload, model)`.
+    pub metrics: Mutex<BTreeMap<(String, String), Result<WorkloadMetricsResponse, ApiErr>>>,
+    /// Per-`(workload, model)` delay for `workload_metrics` (for switch-during-pending-read tests).
+    pub metrics_delays: Mutex<BTreeMap<(String, String), Duration>>,
 }
 
 #[derive(Clone)]
@@ -250,6 +255,8 @@ impl Fake {
             lane_preview_error: Mutex::new(None),
             lane_preview_checked: Mutex::new(Some(true)),
             lane_preview_delays: Mutex::new(BTreeMap::new()),
+            metrics: Mutex::new(BTreeMap::new()),
+            metrics_delays: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -489,6 +496,40 @@ impl AgentApi for Fake {
                 .find(|e| e.workload == workload)
                 .cloned()
                 .ok_or_else(|| ApiErr::api("unsupported", "no engine report"))
+        })
+    }
+    fn workload_metrics(&self, workload: String, model: String) -> BoxFut<'_, WorkloadMetricsResponse> {
+        Box::pin(async move {
+            self.pause().await;
+            let extra = self
+                .metrics_delays
+                .lock()
+                .unwrap()
+                .get(&(workload.clone(), model.clone()))
+                .copied();
+            if let Some(d) = extra {
+                tokio::time::sleep(d).await;
+            }
+            self.log(format!("metrics {workload} {model}"));
+            if let Some(res) = self
+                .metrics
+                .lock()
+                .unwrap()
+                .get(&(workload.clone(), model.clone()))
+                .cloned()
+            {
+                return res;
+            }
+            Ok(WorkloadMetricsResponse {
+                workload,
+                model,
+                available: false,
+                scope: None,
+                active_slots: None,
+                avg_gen_tok_s: None,
+                reason: Some("unavailable".into()),
+                sampled_at: t0(),
+            })
         })
     }
     fn router_model(&self, req: RouterLoadRequest) -> BoxFut<'_, RouterLoadResponse> {

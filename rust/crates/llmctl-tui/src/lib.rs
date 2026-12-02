@@ -54,6 +54,7 @@ fn kind_of_req(r: &Request) -> &'static str {
     match r {
         Request::EngineModels { .. } => "engine models",
         Request::LaneSwapPreview { .. } => "lane preview",
+        Request::WorkloadMetrics { .. } => "metrics",
         Request::RefreshHosts { .. } => "hosts",
         Request::RefreshOps { .. } => "ops",
         Request::RefreshAudit { .. } => "audit",
@@ -81,6 +82,7 @@ fn kind_of_msg(m: &Msg) -> &'static str {
         Msg::ServiceModels { .. } => "model discovery",
         Msg::EngineModels { .. } => "engine models",
         Msg::LaneSwapPreview { .. } => "lane preview",
+        Msg::WorkloadMetrics { .. } => "metrics",
         Msg::HostsDone => "hosts",
         Msg::Ops(_) => "ops",
         Msg::Audit(_) => "audit",

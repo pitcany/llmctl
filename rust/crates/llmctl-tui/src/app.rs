@@ -13,7 +13,7 @@ use llmctl_client::catalog::{
 };
 use llmctl_client::wire::{
     AuditFinding, EngineReport, LaneSwapResponse, LogEntry, LogSource, OpStatus, OperationView,
-    PlanResponse, ProfileRequest, VramResponse, WorkloadView,
+    PlanResponse, ProfileRequest, VramResponse, WorkloadMetricsResponse, WorkloadView,
 };
 use llmctl_core::OpKind;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -26,7 +26,7 @@ use crate::search::{catalog_key, run_key, Browse};
 pub mod hosts;
 
 #[path = "serving.rs"]
-pub(crate) mod serving;
+pub mod serving;
 
 #[path = "navigation.rs"]
 mod navigation;
@@ -41,6 +41,8 @@ pub const AUDIT_EVERY: Duration = Duration::from_secs(30);
 pub const PRESETS_EVERY: Duration = Duration::from_secs(30);
 pub const CATALOG_EVERY: Duration = Duration::from_secs(30);
 pub const LOGS_FOLLOW_EVERY: Duration = Duration::from_secs(1);
+/// How often Serving model metrics refresh while the inspect modal is open.
+pub const METRICS_EVERY: Duration = Duration::from_secs(2);
 /// An unreachable host is asked again on its own at most this often:
 /// every ssh attempt can wake a sleeping Mac (DarkWake), and each costs a
 /// full status timeout. `r` asks at once.
@@ -136,6 +138,12 @@ pub enum Request {
         host: String,
         workload: String,
         lane: String,
+    },
+    WorkloadMetrics {
+        generation: u64,
+        host: String,
+        service: String,
+        model: String,
     },
     /// The bounded multi-host status call; `skip` = unreachable hosts not
     /// due for another try (their snapshot stays as it is).
@@ -242,6 +250,13 @@ pub enum Msg {
         workload: String,
         lane: String,
         result: Result<LaneSwapResponse, ApiErr>,
+    },
+    WorkloadMetrics {
+        generation: u64,
+        host: String,
+        service: String,
+        model: String,
+        result: Result<WorkloadMetricsResponse, ApiErr>,
     },
     /// Snapshots as they land: one host's answer (or timeout) at a time, so
     /// a sleeping host never holds back the others.
@@ -476,6 +491,8 @@ pub struct App {
     pub engine_inventory: Option<hosts::EngineInventory>,
     pub lane_preview: Option<hosts::LanePreview>,
     lane_preview_generation: u64,
+    pub serving_metrics: Option<serving::ServingMetrics>,
+    serving_metrics_generation: u64,
     pub run_sel: usize,
     pub browse: Browse,
     pub query: String,
@@ -544,6 +561,8 @@ impl App {
             engine_inventory: None,
             lane_preview: None,
             lane_preview_generation: 0,
+            serving_metrics: None,
+            serving_metrics_generation: 0,
             run_sel: 0,
             browse: Browse::Models,
             query: String::new(),
@@ -770,6 +789,9 @@ impl App {
             // Nothing else can be asked before the first status answer.
             return out;
         }
+        if let Some(req) = self.poll_serving_metrics(now) {
+            out.push(req);
+        }
         match self.screen {
             Screen::Hosts if self.open_engine.is_some() && self.engine_requested.is_none_or(|t| now.duration_since(t) >= CATALOG_EVERY) => {
                 out.extend(self.request_engine_models(now));
@@ -994,10 +1016,7 @@ impl App {
             matches!(key.code, KeyCode::Down | KeyCode::Char('j')),
         );
         match self.screen {
-            Screen::Serving => {
-                self.serving_key(key.code);
-                Vec::new()
-            }
+            Screen::Serving => self.serving_key(key.code, now),
             Screen::Hosts => self.host_key(key.code, now),
             Screen::Run => {
                 let n = self.run_rows().len();
@@ -1422,7 +1441,11 @@ impl App {
                 Vec::new()
             }
             Some(m @ Modal::ModelInfo { .. }) => {
-                if !(no || key.code == KeyCode::Enter) { self.modal = Some(m); }
+                if no || key.code == KeyCode::Enter {
+                    self.clear_serving_metrics();
+                } else {
+                    self.modal = Some(m);
+                }
                 Vec::new()
             }
             Some(Modal::Help) => Vec::new(),
@@ -1680,6 +1703,34 @@ impl App {
                 }
                 Vec::new()
             }
+            Msg::WorkloadMetrics { generation, host, service, model, result } => {
+                let open_matches = matches!(
+                    &self.modal,
+                    Some(Modal::ModelInfo { host: mh, service: ms, model: mm })
+                        if *mh == host && *ms == service && *mm == model
+                );
+                if open_matches {
+                    if let Some(m) = &mut self.serving_metrics {
+                        if m.key.generation == generation
+                            && m.key.host == host
+                            && m.key.service == service
+                            && m.key.model == model
+                        {
+                            m.in_flight = false;
+                            m.state = match result {
+                                Ok(resp) => serving::ServingMetricsState::Sample(resp),
+                                Err(e) if e.message.contains("404") => {
+                                    serving::ServingMetricsState::Unavailable(
+                                        "unavailable on this agent".into(),
+                                    )
+                                }
+                                Err(e) => serving::ServingMetricsState::Unavailable(e.message),
+                            };
+                        }
+                    }
+                }
+                Vec::new()
+            }
             Msg::ServiceModels { host, models } => {
                 if matches!(self.screen, Screen::Run | Screen::Serving) && !self.host_stale(&host) {
                     self.service_models.insert(host, models);
@@ -1712,6 +1763,7 @@ impl App {
                 clamp(&mut self.hosts_sel, n);
                 let run_n = self.run_rows().len();
                 clamp(&mut self.run_sel, run_n);
+                self.sync_serving_metrics_on_hosts();
                 // The first answer unblocks the shown screen's own request.
                 self.on_enter_if_idle(now)
             }

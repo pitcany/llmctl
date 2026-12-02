@@ -995,6 +995,37 @@ pub struct EngineReport {
     pub supports_load: bool,
 }
 
+/// Scope of observed llama.cpp `/metrics` counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricsScope {
+    /// Dedicated backend verified to serve this exact model.
+    Model,
+    /// Shared router whose identity is verified; counters are service-wide.
+    Service,
+}
+
+/// Read-only llama.cpp runtime metrics snapshot for one inspected model in
+/// Serving. Missing or malformed gauges stay `None` independently without
+/// affecting workload health or readiness.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkloadMetricsResponse {
+    pub workload: String,
+    pub model: String,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<MetricsScope>,
+    /// `llamacpp:requests_processing` (measured zero is `Some(0)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_slots: Option<u64>,
+    /// `llamacpp:predicted_tokens_seconds` (measured zero is `Some(0.0)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_gen_tok_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub sampled_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdmitResponse {
     pub operation: OperationView,

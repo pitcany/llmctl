@@ -415,6 +415,23 @@ impl ControlClient {
         self.get_json(&format!("/v1/workloads/{workload}/engine")).await
     }
 
+    pub async fn workload_metrics(
+        &self,
+        workload: &str,
+        model: &str,
+    ) -> Result<crate::wire::WorkloadMetricsResponse, ClientError> {
+        let mut encoded = String::with_capacity(model.len());
+        for b in model.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                encoded.push(b as char);
+            } else {
+                encoded.push_str(&format!("%{b:02X}"));
+            }
+        }
+        self.get_json(&format!("/v1/workloads/{workload}/metrics?model={encoded}"))
+            .await
+    }
+
     pub async fn adoption_preview(
         &self,
         req: &AdoptRequest,

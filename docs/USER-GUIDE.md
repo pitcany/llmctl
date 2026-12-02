@@ -61,7 +61,10 @@ or `Unknown`), `/` to filter within that engine, `i` to inspect a serving or loa
 model, `p` to preview loading a configured workload, and `h` to switch to **Serving**.
 Highlighting a Mac `llama-swap` lane in **Engines** shows an inline read-only swap
 preview (target, running lanes, lanes that would unload or stay, and matrix set/cost)
-matching `llmctl --host MAC lanes swap WORKLOAD LANE --dry-run`.
+matching `llmctl --host MAC lanes swap WORKLOAD LANE --dry-run`. In **Serving** (`h`),
+pressing `Enter` on a running `llama.cpp` model opens the read-only detail view with
+live **Active slots**, **Average generation tok/s**, sample age, and scope (`Model
+backend` or `Entire service` for a verified shared router).
 
 Mutations normally return an operation ID. `--wait` waits for its terminal result;
 `op ID --watch` observes an existing operation. If recovery needs attention,

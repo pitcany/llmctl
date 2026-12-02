@@ -1777,13 +1777,62 @@ pub fn plan_lines(p: &PlanResponse, host: &str) -> Vec<Line<'static>> {
 fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
     let (title, lines): (String, Vec<Line>) = match m {
         Modal::ModelInfo { model, host, service } => {
+            use crate::app::serving::ServingMetricsState;
+            use llmctl_client::wire::MetricsScope;
+
             let state = app.inspected_state(host, service, model)
                 .unwrap_or_else(|| "Current model state unavailable".into());
-            (" Model information · read only ".into(), vec![
-                Line::styled(model.clone(), BOLD), Line::raw(format!("Host  {host}")),
-                Line::raw(format!("Service  {service}")), Line::raw(format!("State  {state}")),
-                Line::styled("Esc / Enter back", DIM),
-            ])
+            let mut lines = vec![
+                Line::styled(model.clone(), BOLD),
+                Line::raw(format!("Host  {host}")),
+                Line::raw(format!("Service  {service}")),
+                Line::raw(format!("State  {state}")),
+            ];
+            let metrics = app.serving_metrics.as_ref().filter(|m| {
+                m.key.host == *host && m.key.service == *service && m.key.model == *model
+            });
+            match metrics.map(|m| &m.state) {
+                Some(ServingMetricsState::Loading) => {
+                    lines.push(Line::styled("Active slots  checking…", DIM));
+                    lines.push(Line::styled("Average generation  checking…", DIM));
+                }
+                Some(ServingMetricsState::Unavailable(reason)) => {
+                    lines.push(Line::styled(format!("Active slots  — ({reason})"), DIM));
+                    lines.push(Line::styled(format!("Average generation  — ({reason})"), DIM));
+                }
+                Some(ServingMetricsState::Sample(resp)) => {
+                    let missing_why = resp
+                        .reason
+                        .as_deref()
+                        .unwrap_or("unavailable");
+                    let slots_str = match resp.active_slots {
+                        Some(n) => n.to_string(),
+                        None => format!("— ({missing_why})"),
+                    };
+                    let gen_str = match resp.avg_gen_tok_s {
+                        Some(v) if (v - v.round()).abs() < 0.05 => format!("{:.0} tok/s", v),
+                        Some(v) => format!("{:.1} tok/s", v),
+                        None => format!("— ({missing_why})"),
+                    };
+                    lines.push(Line::raw(format!("Active slots  {slots_str}")));
+                    lines.push(Line::raw(format!("Average generation  {gen_str}")));
+                    let scope_label = match resp.scope {
+                        Some(MetricsScope::Service) => "Entire service",
+                        Some(MetricsScope::Model) => "Model backend",
+                        None => "Unavailable",
+                    };
+                    lines.push(Line::styled(
+                        format!("Scope  {scope_label} · sampled {}", app.ago(resp.sampled_at)),
+                        DIM,
+                    ));
+                }
+                None => {
+                    lines.push(Line::styled("Active slots  — (unavailable)", DIM));
+                    lines.push(Line::styled("Average generation  — (unavailable)", DIM));
+                }
+            }
+            lines.push(Line::styled("Esc / Enter back", DIM));
+            (" Model information · read only ".into(), lines)
         }
         Modal::AuditDetail { host, event } => (
             " Audit event · PgUp/PgDn scroll · Esc back ".into(),

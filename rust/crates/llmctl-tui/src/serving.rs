@@ -1,6 +1,33 @@
-//! The rows on Serving, including the exact identity used for inspection.
-use super::{hosts, step, App, Modal};
+//! The rows on Serving, including the exact identity used for inspection
+//! and read-only llama.cpp metrics polling while the detail modal is open.
+use std::time::Instant;
+
+use super::{hosts, step, App, Modal, Request, METRICS_EVERY};
+use llmctl_client::wire::WorkloadMetricsResponse;
 use ratatui::crossterm::event::KeyCode;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServingMetricsKey {
+    pub generation: u64,
+    pub host: String,
+    pub service: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ServingMetricsState {
+    Loading,
+    Sample(WorkloadMetricsResponse),
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ServingMetrics {
+    pub key: ServingMetricsKey,
+    pub state: ServingMetricsState,
+    pub in_flight: bool,
+    pub last_req: Option<Instant>,
+}
 
 pub(crate) enum ServingRow<'a> {
     Host(&'a str),
@@ -98,25 +125,174 @@ impl App {
         rows
     }
 
-    pub(super) fn serving_key(&mut self, key: KeyCode) {
+    pub(super) fn clear_serving_metrics(&mut self) {
+        if self.serving_metrics.take().is_some() {
+            self.serving_metrics_generation += 1;
+        }
+    }
+
+    pub(super) fn open_model_info(
+        &mut self,
+        host: String,
+        service: String,
+        model: String,
+        now: Instant,
+        probe_swap: bool,
+    ) -> Vec<Request> {
+        self.clear_serving_metrics();
+        self.modal = Some(Modal::ModelInfo {
+            host: host.clone(),
+            service: service.clone(),
+            model: model.clone(),
+        });
+        let stale = self.host_stale(&host);
+        let workload = self.workload_on(&host, &service);
+        let running = workload.is_some_and(|w| {
+            !w.observation_unknown && w.process.eq_ignore_ascii_case("running")
+        });
+        let kind = workload.map(hosts::engine_kind).unwrap_or("unspecified");
+        let supports_metrics = matches!(kind, "llama_cpp" | "llama_cpp_router")
+            || (probe_swap && kind == "llama_swap");
+        if stale || !running {
+            self.serving_metrics_generation += 1;
+            self.serving_metrics = Some(ServingMetrics {
+                key: ServingMetricsKey {
+                    generation: self.serving_metrics_generation,
+                    host,
+                    service,
+                    model,
+                },
+                state: ServingMetricsState::Unavailable(
+                    if stale {
+                        "host offline".into()
+                    } else {
+                        "workload not running".into()
+                    },
+                ),
+                in_flight: false,
+                last_req: None,
+            });
+            return Vec::new();
+        }
+        if !supports_metrics {
+            self.serving_metrics_generation += 1;
+            self.serving_metrics = Some(ServingMetrics {
+                key: ServingMetricsKey {
+                    generation: self.serving_metrics_generation,
+                    host,
+                    service,
+                    model,
+                },
+                state: ServingMetricsState::Unavailable("metrics unsupported for this engine".into()),
+                in_flight: false,
+                last_req: None,
+            });
+            return Vec::new();
+        }
+        self.serving_metrics_generation += 1;
+        let generation = self.serving_metrics_generation;
+        self.serving_metrics = Some(ServingMetrics {
+            key: ServingMetricsKey {
+                generation,
+                host: host.clone(),
+                service: service.clone(),
+                model: model.clone(),
+            },
+            state: ServingMetricsState::Loading,
+            in_flight: true,
+            last_req: Some(now),
+        });
+        vec![Request::WorkloadMetrics {
+            generation,
+            host,
+            service,
+            model,
+        }]
+    }
+
+    pub(super) fn sync_serving_metrics_on_hosts(&mut self) {
+        let Some(Modal::ModelInfo { host, service, .. }) = &self.modal else {
+            return;
+        };
+        let stale = self.host_stale(host);
+        let running = self.workload_on(host, service).is_some_and(|w| {
+            !w.observation_unknown && w.process.eq_ignore_ascii_case("running")
+        });
+        if stale || !running {
+            if let Some(m) = &mut self.serving_metrics {
+                m.in_flight = false;
+                m.state = ServingMetricsState::Unavailable(if stale {
+                    "host offline".into()
+                } else {
+                    "workload stopped".into()
+                });
+            }
+            self.serving_metrics_generation += 1;
+            if let Some(m) = &mut self.serving_metrics {
+                m.key.generation = self.serving_metrics_generation;
+            }
+        }
+    }
+
+    pub(super) fn poll_serving_metrics(&mut self, now: Instant) -> Option<Request> {
+        let Some(Modal::ModelInfo { host, service, model }) = self.modal.clone() else {
+            return None;
+        };
+        let stale = self.host_stale(&host);
+        let workload = self.workload_on(&host, &service);
+        let running = workload.is_some_and(|w| {
+            !w.observation_unknown && w.process.eq_ignore_ascii_case("running")
+        });
+        if stale || !running {
+            self.sync_serving_metrics_on_hosts();
+            return None;
+        }
+        let kind = workload.map(hosts::engine_kind).unwrap_or("unspecified");
+        if !matches!(kind, "llama_cpp" | "llama_cpp_router" | "llama_swap") {
+            return None;
+        }
+        let metrics = self.serving_metrics.as_mut()?;
+        if metrics.key.host != host
+            || metrics.key.service != service
+            || metrics.key.model != model
+        {
+            return None;
+        }
+        if metrics.in_flight {
+            return None;
+        }
+        if metrics
+            .last_req
+            .is_some_and(|t| now.duration_since(t) < METRICS_EVERY)
+        {
+            return None;
+        }
+        metrics.in_flight = true;
+        metrics.last_req = Some(now);
+        Some(Request::WorkloadMetrics {
+            generation: metrics.key.generation,
+            host,
+            service,
+            model,
+        })
+    }
+
+    pub(super) fn serving_key(&mut self, key: KeyCode, now: Instant) -> Vec<Request> {
         let rows = self.serving_rows();
         let entries: Vec<_> = rows.iter().filter(|row| row.key().is_some()).collect();
         let count = entries.len();
         if count == 0 {
-            return;
+            return Vec::new();
         }
         if key == KeyCode::Enter {
             if let Some(ServingRow::Model {
                 host, service, id, ..
             }) = entries.get(self.serving_sel)
             {
-                self.modal = Some(Modal::ModelInfo {
-                    host: (*host).into(),
-                    service: (*service).into(),
-                    model: (*id).into(),
-                });
+                let (h, s, m) = ((*host).to_string(), (*service).to_string(), (*id).to_string());
+                return self.open_model_info(h, s, m, now, true);
             }
-            return;
+            return Vec::new();
         }
         let mut selection = self.serving_sel;
         match key {
@@ -142,9 +318,10 @@ impl App {
                         .map_or(selection, |i| selection + i)
                 };
             }
-            _ => return,
+            _ => return Vec::new(),
         }
         self.serving_sel = selection;
         self.message = None;
+        Vec::new()
     }
 }

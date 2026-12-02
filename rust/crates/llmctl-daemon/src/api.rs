@@ -68,6 +68,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/workloads/{name}/recipe", post(workload_recipe))
         .route("/v1/workloads/{name}/forget", post(workload_forget))
         .route("/v1/workloads/{name}/engine", get(workload_engine))
+        .route("/v1/workloads/{name}/metrics", get(workload_metrics))
         .route("/v1/unloads", post(admit_unload))
         .route("/v1/loads", post(admit_load))
         .route("/v1/lanes/import", post(lanes_import))
@@ -736,6 +737,21 @@ async fn admit_unload(
         }),
     )
         .into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct MetricsQuery {
+    #[serde(default)]
+    model: String,
+}
+
+async fn workload_metrics(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<MetricsQuery>,
+) -> Result<Json<llmctl_client::wire::WorkloadMetricsResponse>, ApiError> {
+    let resp = crate::metrics::query(&state, &name, &q.model).await?;
+    Ok(Json(resp))
 }
 
 /// Engine-level view of one workload: readiness, servable and loaded

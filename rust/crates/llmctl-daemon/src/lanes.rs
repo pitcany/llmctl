@@ -403,7 +403,7 @@ struct Planned {
 
 /// Read the native file only while it still represents the imported records.
 /// This is a preflight check, not a lock against an external config editor.
-async fn read_unchanged_config(store: &LaneStore) -> Result<Vec<u8>, LanesError> {
+pub(crate) async fn read_unchanged_config(store: &LaneStore) -> Result<Vec<u8>, LanesError> {
     let bytes = tokio::fs::read(&store.config_path)
         .await
         .map_err(|e| LanesError::Io(format!("reading {}: {e}", store.config_path)))?;

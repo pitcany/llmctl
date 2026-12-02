@@ -16,7 +16,8 @@ use llmctl_client::wire::{
     AdmitRequest, AdmitResponse, AuditResponse, EngineReport, HealthResponse, LaneLogsRequest,
     LaneLogsResponse, LaneMemoryRequest, LaneMemoryResponse, LaneStatusResponse,
     LaneSwapRequest, LaneSwapResponse, LogsRequest, LogsResponse, OperationListResponse,
-    OperationView, PlanRequest, PlanResponse, StatusResponse, VramResponse, PROTOCOL_VERSION,
+    OperationView, PlanRequest, PlanResponse, StatusResponse, VramResponse,
+    WorkloadMetricsResponse, PROTOCOL_VERSION,
 };
 use llmctl_client::{ClientError, ControlClient};
 
@@ -104,6 +105,8 @@ pub trait AgentApi: Send + Sync {
     /// `unload=false`, `force=false`). Read-only; admits nothing.
     fn lanes_swap_preview(&self, workload: String, lane: String) -> BoxFut<'_, LaneSwapResponse>;
     fn engine_report(&self, workload: String) -> BoxFut<'_, EngineReport>;
+    /// Read-only llama.cpp `/metrics` snapshot for an inspected model in Serving.
+    fn workload_metrics(&self, workload: String, model: String) -> BoxFut<'_, WorkloadMetricsResponse>;
     fn router_model(&self, req: RouterLoadRequest) -> BoxFut<'_, RouterLoadResponse>;
     fn plan(&self, req: PlanRequest) -> BoxFut<'_, PlanResponse>;
     fn admit(&self, req: AdmitRequest) -> BoxFut<'_, AdmitResponse>;
@@ -214,6 +217,9 @@ impl AgentApi for ClientApi {
     fn engine_report(&self, workload: String) -> BoxFut<'_, EngineReport> {
         Box::pin(async move { self.0.engine_report(&workload).await.map_err(ApiErr::from) })
     }
+    fn workload_metrics(&self, workload: String, model: String) -> BoxFut<'_, WorkloadMetricsResponse> {
+        Box::pin(async move { self.0.workload_metrics(&workload, &model).await.map_err(ApiErr::from) })
+    }
     fn plan(&self, req: PlanRequest) -> BoxFut<'_, PlanResponse> {
         call!(self.0.plan(req))
     }
@@ -288,6 +294,7 @@ impl AgentApi for Unreachable {
         lanes_running(workload: String, lane: String) -> Vec<String>;
         lanes_swap_preview(workload: String, lane: String) -> LaneSwapResponse;
         engine_report(workload: String) -> EngineReport;
+        workload_metrics(workload: String, model: String) -> WorkloadMetricsResponse;
         router_model(req: RouterLoadRequest) -> RouterLoadResponse;
         plan(req: PlanRequest) -> PlanResponse;
         admit(req: AdmitRequest) -> AdmitResponse;

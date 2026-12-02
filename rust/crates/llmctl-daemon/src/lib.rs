@@ -39,6 +39,7 @@ pub mod hooks;
 pub mod inflight;
 pub mod local_config;
 pub mod logfile;
+pub mod metrics;
 pub mod ops;
 pub mod own;
 pub mod pin;

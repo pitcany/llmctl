@@ -148,10 +148,13 @@ impl App {
                         self.message = Some(format!("{} has no configured workload on {}", t.name, t.host));
                         Vec::new()
                     }
-                    Some(t) if t.inspect => {
-                        self.modal = Some(Modal::ModelInfo { model: t.model.clone(), host: t.host.clone(), service: t.workload.clone().expect("configured service") });
-                        Vec::new()
-                    }
+                    Some(t) if t.inspect => self.open_model_info(
+                        t.host.clone(),
+                        t.workload.clone().expect("configured service"),
+                        t.model.clone(),
+                        now,
+                        false,
+                    ),
                     Some(t) if t.preset => self.start_preset_preview(&t.host, &t.name, t.stale),
                     Some(t) => self.start_preview(OpKind::Run, t.host.clone(), t.name.clone(), t.stale),
                 };
