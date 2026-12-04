@@ -115,6 +115,46 @@ pub fn unit_from_cgroup(cgroup: &str) -> Option<String> {
         .map(|name| format!("{scope}/{name}"))
 }
 
+/// The container id of a Docker scope cgroup
+/// (`0::/system.slice/docker-<64 hex>.scope`), or `None`.
+pub fn docker_container_id(cgroup: &str) -> Option<String> {
+    cgroup
+        .lines()
+        .flat_map(|line| line.rsplit("::").next().unwrap_or(line).split('/'))
+        .filter_map(|seg| seg.strip_prefix("docker-")?.strip_suffix(".scope"))
+        .find(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_string)
+}
+
+/// The container a docker client process holds in the foreground:
+/// `docker start -a NAME` / `--attach NAME`, or `docker run --name NAME`
+/// without `-d`/`--detach`. A detached client exits at once and owns
+/// nothing; any other command line is `None`.
+pub fn attached_container(cmdline: &str) -> Option<String> {
+    let args: Vec<&str> = cmdline.split_whitespace().collect();
+    let docker = args.iter().position(|a| a.rsplit('/').next() == Some("docker"))?;
+    let rest = &args[docker + 1..];
+    match *rest.first()? {
+        "start" => {
+            let flags = &rest[1..];
+            let attached = flags.iter().any(|a| *a == "-a" || *a == "--attach" || *a == "-ai" || *a == "-ia");
+            // shortcut: takes the last argument as the (single) container name; `docker start -a A B` is not used for lanes.
+            attached.then(|| flags.last().filter(|n| !n.starts_with('-')).map(|n| n.to_string())).flatten()
+        }
+        "run" => {
+            if rest.iter().any(|a| *a == "-d" || *a == "--detach" || a.starts_with("--detach=")) {
+                return None;
+            }
+            rest.iter().enumerate().find_map(|(i, a)| {
+                a.strip_prefix("--name=").map(str::to_string).or_else(|| {
+                    (*a == "--name").then(|| rest.get(i + 1).map(|n| n.to_string())).flatten()
+                })
+            })
+        }
+        _ => None,
+    }
+}
+
 /// `nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits`
 /// rows: `0, 5123`. A row that does not parse makes the whole answer
 /// `None`: a card that could not be read is never reported as free.
@@ -162,6 +202,9 @@ pub async fn probe_nvidia(timeout: std::time::Duration) -> Result<Vec<GpuOccupan
     for occ in &mut occupants {
         occ.unit = cgroup_unit_of(occ.pid).await;
         occ.cmdline = cmdline_of(occ.pid).await;
+        if occ.unit.is_none() {
+            occ.unit = docker_owner_unit(occ.pid, timeout).await;
+        }
     }
     Ok(occupants)
 }
@@ -207,6 +250,40 @@ async fn cgroup_unit_of(pid: u32) -> Option<String> {
         .await
         .ok()?;
     unit_from_cgroup(&text)
+}
+
+/// A process in a Docker container belongs to the unit whose docker client
+/// holds that container in the foreground (`ExecStart=docker start -a NAME`):
+/// stopping that unit stops the container. `None` (foreign) when the
+/// container has no such client, or anything cannot be read.
+#[cfg(all(unix, target_os = "linux", not(llmctl_macos)))]
+async fn docker_owner_unit(pid: u32, timeout: std::time::Duration) -> Option<String> {
+    let cgroup = tokio::fs::read_to_string(format!("/proc/{pid}/cgroup")).await.ok()?;
+    let id = docker_container_id(&cgroup)?;
+    let mut cmd = Command::new("docker");
+    cmd.args(["inspect", "--format", "{{.Name}}", &id]).kill_on_drop(true);
+    let out = tokio::time::timeout(timeout, cmd.output()).await.ok()?.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&out.stdout).trim().trim_start_matches('/').to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let mut owners = std::collections::BTreeSet::new();
+    let mut dir = tokio::fs::read_dir("/proc").await.ok()?;
+    while let Ok(Some(entry)) = dir.next_entry().await {
+        let Some(client) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        if cmdline_of(client).await.and_then(|c| attached_container(&c)).as_deref() == Some(name.as_str()) {
+            if let Some(unit) = cgroup_unit_of(client).await {
+                owners.insert(unit);
+            }
+        }
+    }
+    // Two units attached to one container: ownership is ambiguous, stay foreign.
+    (owners.len() == 1).then(|| owners.into_iter().next()).flatten()
 }
 
 #[cfg(all(unix, target_os = "linux", not(llmctl_macos)))]
@@ -308,10 +385,34 @@ mod tests {
             unit_from_cgroup("0::/system.slice/docker-abc123.scope"),
             None
         );
+        // ...but the container id is readable for the docker owner lookup.
+        let id = "401f79e592d04a8deb1c3097022a5c8e4d39ded2c08b6ee483cd339bfb0d5d40";
+        assert_eq!(
+            docker_container_id(&format!("0::/system.slice/docker-{id}.scope")),
+            Some(id.into())
+        );
+        assert_eq!(docker_container_id("0::/system.slice/foo.service"), None);
         // cgroup v1 lines (multiple controllers) also handled: last .service wins.
         assert_eq!(
             unit_from_cgroup("10:memory:/system.slice/foo.service\n0::/"),
             Some("system/foo.service".into())
         );
+    }
+
+    #[test]
+    fn attached_container_names_only_foreground_clients() {
+        assert_eq!(attached_container("/usr/bin/docker start -a qwen4-fp8"), Some("qwen4-fp8".into()));
+        assert_eq!(attached_container("docker start --attach qwen4-fp8"), Some("qwen4-fp8".into()));
+        assert_eq!(
+            attached_container("docker run --rm --gpus all --name vllm-x img:tag"),
+            Some("vllm-x".into())
+        );
+        assert_eq!(attached_container("docker run --name=vllm-x img"), Some("vllm-x".into()));
+        // Detached clients exit at once: they own nothing.
+        assert_eq!(attached_container("docker run -d --name vllm-x img"), None);
+        assert_eq!(attached_container("docker start qwen4-fp8"), None);
+        assert_eq!(attached_container("docker stop -t 60 qwen4-fp8"), None);
+        assert_eq!(attached_container("python3 serve.py --name x"), None);
+        assert_eq!(attached_container(""), None);
     }
 }
