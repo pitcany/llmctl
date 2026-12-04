@@ -85,6 +85,11 @@ fn request(value: Value) -> Request {
 #[tokio::test]
 async fn grants_require_native_acknowledgement_and_committed_recovery_rejoins_after_restart() {
     let dir = tempfile::tempdir().unwrap();
+    // check_legacy() otherwise reads the host's real ~/AI/logs/lane-lease.json and fails while any longjob holds it.
+    std::env::set_var(
+        llmctl_client::lease::LEASE_ENV,
+        dir.path().join("no-lane-lease.json"),
+    );
     let path = dir.path().join("native.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
