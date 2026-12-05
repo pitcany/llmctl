@@ -1001,7 +1001,8 @@ impl App {
                 self.message = None;
                 Vec::new()
             }
-            KeyCode::Char(c) if Screen::from_key(c).is_some() => {
+            // On Engines `l` is the logs of the selected row.
+            KeyCode::Char(c) if Screen::from_key(c).is_some() && !(c == 'l' && self.screen == Screen::Hosts) => {
                 self.message = None;
                 self.screen = Screen::from_key(c).expect("checked");
                 // Show what is there at once; ask for fresh data on entry.

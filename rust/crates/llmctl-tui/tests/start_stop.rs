@@ -1,0 +1,145 @@
+//! M2: one action table drives the Engines keys and footer; Enter starts.
+mod common;
+
+use std::time::Instant;
+
+use common::*;
+use llmctl_core::OpKind;
+use llmctl_tui::app::hosts::{EngineInventory, HostEngineInventory, HostRow};
+use llmctl_tui::app::{App, Modal, Msg, Request, Screen};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+fn press(app: &mut App, code: KeyCode) -> Vec<Request> {
+    app.on_key(KeyEvent::new(code, KeyModifiers::NONE), Instant::now())
+}
+
+/// Workstation: stopped vLLM with a linked preset and an unlinked one, stopped Ollama.
+fn app(read_only: bool, stale: bool) -> App {
+    let mut app = App::new(vec!["workstation".into()], read_only);
+    let mut status = workstation_status();
+    let mut vllm = workload("vllm-engine", "Stopped", "NotReady", "stopped (manual)", None);
+    vllm.engine_kind = Some("vllm".into());
+    vllm.model = "qwen3.8-27b".into();
+    let mut ollama = workload("ollama-gpu1", "Stopped", "NotReady", "stopped (manual)", None);
+    ollama.engine_kind = Some("ollama".into());
+    status.workloads = vec![vllm, ollama];
+    let snap = if stale { stale_snapshot("workstation", status) } else { snapshot("workstation", status, true) };
+    app.on_msg(Msg::Hosts(vec![snap]), Instant::now());
+    app
+}
+
+fn open(app: &mut App, engine: &str) {
+    app.hosts_sel = app
+        .host_rows()
+        .iter()
+        .position(|r| matches!(r, HostRow::Engine { kind, .. } if *kind == engine))
+        .unwrap_or_else(|| panic!("no {engine} row"));
+    let reqs = press(app, KeyCode::Enter);
+    if let [Request::EngineModels { generation, kind, .. }] = reqs.as_slice() {
+        let presets = vec![preset("ready27", "ready"), preset("orphan", "none")];
+        let host = HostEngineInventory { presets, ..Default::default() };
+        let inv = EngineInventory { hosts: [("workstation".into(), host)].into() };
+        app.on_msg(Msg::EngineModels { generation: *generation, kind: kind.clone(), inventory: inv }, Instant::now());
+    }
+}
+
+fn select(app: &mut App, pred: impl Fn(&HostRow) -> bool) {
+    app.hosts_sel = app.host_rows().iter().position(pred).expect("row");
+}
+
+fn model(id: &'static str) -> impl Fn(&HostRow) -> bool {
+    move |r| matches!(r, HostRow::Model(m) if m.variant.as_deref() == Some(id) || (m.variant.is_none() && m.id == id))
+}
+
+#[test]
+fn enter_starts_a_stopped_service_or_a_preset_through_a_preview() {
+    let mut app = app(false, false);
+    open(&mut app, "vllm");
+    select(&mut app, model("qwen3.8-27b"));
+    assert!(app.row_actions(&app.host_rows()[app.hosts_sel]).footer().starts_with("Enter Start…"));
+    let reqs = press(&mut app, KeyCode::Enter);
+    assert!(matches!(reqs.as_slice(), [Request::Plan { kind: OpKind::Run, workload, .. }] if workload == "vllm-engine"), "{reqs:?}");
+    assert!(matches!(app.modal, Some(Modal::Preview { .. })));
+
+    app.modal = None;
+    select(&mut app, model("preset ready27"));
+    let reqs = press(&mut app, KeyCode::Enter);
+    assert!(matches!(reqs.as_slice(), [Request::PresetPlan { alias, .. }] if alias == "ready27"), "{reqs:?}");
+}
+
+#[test]
+fn enter_on_a_stopped_model_server_starts_the_service() {
+    let mut app = app(false, false);
+    open(&mut app, "ollama");
+    select(&mut app, |r| matches!(r, HostRow::Service(w) if w.workload.name == "ollama-gpu1"));
+    let reqs = press(&mut app, KeyCode::Enter);
+    assert!(matches!(reqs.as_slice(), [Request::Plan { kind: OpKind::Run, workload, .. }] if workload == "ollama-gpu1"), "{reqs:?}");
+}
+
+#[test]
+fn unavailable_start_says_why_for_setup_read_only_and_offline() {
+    let mut app = app(false, false);
+    open(&mut app, "vllm");
+    select(&mut app, model("preset orphan"));
+    let footer = app.row_actions(&app.host_rows()[app.hosts_sel]).footer();
+    assert!(footer.starts_with("Enter Start: preset orphan"), "{footer}");
+    assert!(press(&mut app, KeyCode::Enter).is_empty());
+    assert!(app.message.as_deref().unwrap().contains("preset orphan"));
+
+    let mut app = self::app(true, false);
+    open(&mut app, "vllm");
+    select(&mut app, model("qwen3.8-27b"));
+    assert!(press(&mut app, KeyCode::Enter).is_empty());
+    assert!(app.message.as_deref().unwrap().contains("read-only"));
+
+    let mut app = self::app(false, true);
+    open(&mut app, "vllm");
+    select(&mut app, model("qwen3.8-27b"));
+    assert!(press(&mut app, KeyCode::Enter).is_empty());
+    assert!(app.message.as_deref().unwrap().contains("workstation does not answer"));
+}
+
+#[test]
+fn l_opens_the_logs_of_the_selected_service() {
+    let mut app = app(false, false);
+    open(&mut app, "vllm");
+    select(&mut app, model("qwen3.8-27b"));
+    press(&mut app, KeyCode::Char('l'));
+    assert_eq!(app.screen, Screen::Logs);
+    assert_eq!(app.logs.target.as_ref().map(|t| t.workload.as_str()), Some("vllm-engine"));
+}
+
+/// Every action in the footer works, and every key that does nothing is absent.
+#[test]
+fn the_footer_lists_exactly_the_actions_whose_keys_act() {
+    for (read_only, stale) in [(false, false), (true, false), (false, true)] {
+        for engine in ["vllm", "ollama"] {
+            let mut app = app(read_only, stale);
+            open(&mut app, engine);
+            for i in 0..app.host_rows().len() {
+                for (key, labels) in [
+                    (KeyCode::Enter, &["Enter Start…", "Enter Inspect", "Enter Logs"][..]),
+                    (KeyCode::Char('s'), &["s Stop…", "s Unload…"][..]),
+                    (KeyCode::Char('S'), &["S Stop service…"][..]),
+                    (KeyCode::Char('T'), &["T Restart…"][..]),
+                    (KeyCode::Char('i'), &["i Inspect"][..]),
+                    (KeyCode::Char('l'), &["l Logs"][..]),
+                ] {
+                    app.hosts_sel = i;
+                    let footer = app.row_actions(&app.host_rows()[i]).footer();
+                    let reqs = press(&mut app, key);
+                    let acted = !reqs.is_empty() || app.modal.is_some() || app.screen != Screen::Hosts;
+                    let shown = labels.iter().any(|l| footer.contains(l));
+                    if shown {
+                        assert!(acted, "{key:?} shown but did nothing: {footer}");
+                    }
+                    if key == KeyCode::Enter {
+                        assert_eq!(acted, !footer.contains("Enter Start:"), "{footer}");
+                    }
+                    app.modal = None;
+                    app.screen = Screen::Hosts;
+                }
+            }
+        }
+    }
+}

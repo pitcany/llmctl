@@ -224,7 +224,7 @@ fn stop_from_a_serving_preset_targets_its_engine_and_respects_write_guards() {
     // Row 0 is m5 (fresh), row 1 is mbp2 (STALE).
     app.hosts_sel = 1;
     assert!(app.on_key(stop, now).is_empty());
-    assert!(app.message.as_deref().unwrap().contains("STALE"));
+    assert!(app.message.as_deref().unwrap().contains("mbp2 does not answer"));
 }
 
 #[test]

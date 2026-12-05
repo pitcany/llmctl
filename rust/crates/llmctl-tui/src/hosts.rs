@@ -956,74 +956,35 @@ impl App {
             matches!(key, KeyCode::Down | KeyCode::Char('j')),
         );
         let row = rows.get(selection);
-        enum Action {
-            OpenEngine(String),
-            Logs(String, String),
-            Inspect(String, String, String),
-            Stop(String, String, bool),
-            Run(String, String, bool),
-            PresetRun(String, String, bool),
-            Unload(String, String, String),
-        }
         let action = match (key, row) {
-            (KeyCode::Enter, Some(HostRow::Engine { kind, .. })) => {
-                Some(Action::OpenEngine((*kind).to_string()))
-            }
-            (KeyCode::Char('i'), Some(HostRow::Model(m)))
-                if matches!(m.state, "Serving" | "Loaded") =>
-            {
-                m.owner
-                    .as_ref()
-                    .filter(|o| !o.stale)
-                    .map(|o| Action::Inspect(m.host.to_string(), o.workload.name.clone(), m.id.clone()))
-            }
-            (KeyCode::Char('p'), Some(HostRow::Model(m)))
-                if m.state == "Configured" && !self.read_only =>
-            {
-                if let Some(alias) = &m.preset {
-                    let stale = m.owner.as_ref().is_some_and(|o| o.stale);
-                    Some(Action::PresetRun(m.host.to_string(), alias.clone(), stale))
-                } else {
-                    m.owner
-                        .as_ref()
-                        .filter(|o| !model_server(engine_kind(o.workload)))
-                        .map(|o| Action::Run(o.host.to_owned(), o.workload.name.clone(), o.stale))
+            (KeyCode::Enter, Some(row)) => Some(self.row_actions(row).enter()),
+            (KeyCode::Char(c), Some(row)) => {
+                let acts = self.row_actions(row);
+                match c {
+                    'p' => Some(acts.start),
+                    's' | 'u' => Some(acts.stop),
+                    'S' => Some(acts.stop_service),
+                    'T' => Some(acts.restart),
+                    'i' => Some(acts.inspect),
+                    'l' => Some(acts.logs),
+                    _ => None,
                 }
             }
-            (KeyCode::Char('u'), Some(HostRow::Model(m)))
-                if m.state == "Loaded" && !self.read_only =>
-            {
-                m.owner
-                    .as_ref()
-                    .filter(|o| engine_kind(o.workload) == "llama_cpp_router" && !o.stale)
-                    .map(|o| Action::Unload(o.host.to_owned(), o.workload.name.clone(), m.id.clone()))
-            }
-            (KeyCode::Char('s' | 'S'), Some(HostRow::Model(m)))
-                if m.owner
-                    .as_ref()
-                    .is_some_and(|o| engine_kind(o.workload) == "llama_cpp_router") =>
-            {
-                None
-            }
-            (KeyCode::Char('s' | 'S'), Some(HostRow::Service(row))) => {
-                Some(Action::Stop(row.host.to_owned(), row.workload.name.clone(), row.stale))
-            }
-            (KeyCode::Char('s' | 'S'), Some(HostRow::Model(m))) => m
-                .owner
-                .as_ref()
-                .map(|o| Action::Stop(o.host.to_owned(), o.workload.name.clone(), o.stale)),
-            (KeyCode::Enter, Some(HostRow::Service(row))) => {
-                Some(Action::Logs(row.host.to_owned(), row.workload.name.clone()))
-            }
-            (KeyCode::Enter, Some(HostRow::Model(m))) => m
-                .owner
-                .as_ref()
-                .map(|o| Action::Logs(o.host.to_owned(), o.workload.name.clone())),
             _ => None,
+        };
+        drop(rows);
+        let action = match action {
+            Some(Err(reason)) => {
+                self.hosts_sel = selection;
+                self.message = Some(reason);
+                return self.sync_lane_preview(false);
+            }
+            Some(Ok(a)) => Some(a),
+            None => None,
         };
         self.hosts_sel = selection;
         match action {
-            Some(Action::OpenEngine(kind)) => {
+            Some(RowAction::OpenEngine(kind)) => {
                 self.clear_lane_preview();
                 self.open_engine = Some(kind);
                 self.hosts_sel = 0;
@@ -1032,7 +993,7 @@ impl App {
                 self.engine_initial_selection = true;
                 self.request_engine_models(now)
             }
-            Some(Action::Logs(host, workload)) => self.open_logs(
+            Some(RowAction::Logs(host, workload)) => self.open_logs(
                 LogTarget {
                     host,
                     workload,
@@ -1040,20 +1001,236 @@ impl App {
                 },
                 now,
             ),
-            Some(Action::Inspect(host, service, model)) => {
+            Some(RowAction::Inspect(host, service, model)) => {
                 self.open_model_info(host, service, model, now, true)
             }
-            Some(Action::Stop(host, workload, stale)) => {
+            Some(RowAction::Stop(host, workload, stale)) => {
                 self.start_preview(OpKind::Stop, host, workload, stale)
             }
-            Some(Action::Run(host, workload, stale)) => {
+            Some(RowAction::Restart(host, workload, stale)) => {
+                self.start_preview(OpKind::Restart, host, workload, stale)
+            }
+            Some(RowAction::Run(host, workload, stale)) => {
                 self.start_preview(OpKind::Run, host, workload, stale)
             }
-            Some(Action::PresetRun(host, alias, stale)) => {
+            Some(RowAction::PresetRun(host, alias, stale)) => {
                 self.start_preset_preview(&host, &alias, stale)
             }
-            Some(Action::Unload(host, service, model)) => self.preview_unload(host, service, model),
+            Some(RowAction::Unload(host, service, model)) => self.preview_unload(host, service, model),
             None => self.sync_lane_preview(false),
+        }
+    }
+}
+
+/// What one key does on an Engines row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowAction {
+    OpenEngine(String),
+    Logs(String, String),
+    Inspect(String, String, String),
+    Stop(String, String, bool),
+    Restart(String, String, bool),
+    Run(String, String, bool),
+    PresetRun(String, String, bool),
+    Unload(String, String, String),
+}
+
+/// Every action of one Engines row: the action, or why it is not available.
+/// The key handler and the footer both read this, so they cannot disagree.
+#[derive(Debug, Clone)]
+pub struct RowActions {
+    pub open: Option<RowAction>,
+    pub start: Result<RowAction, String>,
+    pub stop: Result<RowAction, String>,
+    pub stop_service: Result<RowAction, String>,
+    pub restart: Result<RowAction, String>,
+    pub inspect: Result<RowAction, String>,
+    pub logs: Result<RowAction, String>,
+}
+
+impl RowActions {
+    /// Enter: open a group, else start, else inspect, else logs of a service row.
+    pub fn enter(&self) -> Result<RowAction, String> {
+        if let Some(open) = &self.open {
+            return Ok(open.clone());
+        }
+        match (&self.start, &self.inspect) {
+            (Ok(a), _) | (Err(_), Ok(a)) => Ok(a.clone()),
+            (Err(reason), Err(_)) => match &self.logs {
+                Ok(a @ RowAction::Logs(..)) if self.service_row() => Ok(a.clone()),
+                _ => Err(format!("Start: {reason}")),
+            },
+        }
+    }
+
+    pub fn enter_label(&self) -> String {
+        match self.enter() {
+            Ok(RowAction::OpenEngine(_)) => "Enter Open".into(),
+            Ok(RowAction::Inspect(..)) => "Enter Inspect".into(),
+            Ok(RowAction::Logs(..)) => "Enter Logs".into(),
+            Ok(_) => "Enter Start…".into(),
+            Err(reason) => format!("Enter {reason}"),
+        }
+    }
+
+    fn service_row(&self) -> bool {
+        matches!(self.inspect, Err(ref r) if r == SERVICE_ROW)
+    }
+
+    /// The footer: Enter first, then each available action.
+    pub fn footer(&self) -> String {
+        let mut parts = vec![self.enter_label()];
+        if self.open.is_none() {
+            let enter = self.enter().ok();
+            let stop = match &self.stop {
+                Ok(RowAction::Unload(..)) => Some("s Unload…"),
+                Ok(_) => Some("s Stop…"),
+                Err(_) => None,
+            };
+            for (label, act) in [
+                (stop, &self.stop),
+                (Some("S Stop service…"), &self.stop_service),
+                (Some("T Restart…"), &self.restart),
+                (Some("i Inspect"), &self.inspect),
+                (Some("l Logs"), &self.logs),
+            ] {
+                if let (Some(label), Ok(a)) = (label, act) {
+                    // Enter already says it; S equal to s says nothing new.
+                    let same_stop = label.starts_with('S') && self.stop.as_ref().ok() == Some(a);
+                    if enter.as_ref() != Some(a) && !same_stop {
+                        parts.push(label.into());
+                    }
+                }
+            }
+        }
+        parts.push("/ Filter".into());
+        parts.push(if self.open.is_some() { "r Refresh · ? Help" } else { "Esc Back" }.into());
+        parts.join(" · ")
+    }
+}
+
+const SERVICE_ROW: &str = "select a model row to inspect";
+
+impl App {
+    pub fn row_actions(&self, row: &HostRow<'_>) -> RowActions {
+        let write_guard = |host: &str, stale: bool| -> Result<(), String> {
+            if self.read_only {
+                Err("read-only mode; restart llmctl tui without --read-only".into())
+            } else if stale {
+                Err(format!("{host} does not answer; press r to try again"))
+            } else {
+                Ok(())
+            }
+        };
+        let running = |w: &WorkloadView| !w.observation_unknown && w.process.eq_ignore_ascii_case("running");
+        let stopped = |w: &WorkloadView| !w.observation_unknown && w.process.eq_ignore_ascii_case("stopped");
+        let not_running = |what: &str, host: &str| format!("{what} does not run on {host}; nothing to stop");
+        let service_ops = |o: &WorkloadRow<'_>| -> (Result<RowAction, String>, Result<RowAction, String>) {
+            let (host, name) = (o.host.to_owned(), o.workload.name.clone());
+            let guard = write_guard(o.host, o.stale).and_then(|()| {
+                if running(o.workload) { Ok(()) } else { Err(not_running(&name, o.host)) }
+            });
+            (
+                guard.clone().map(|()| RowAction::Stop(host.clone(), name.clone(), o.stale)),
+                guard.map(|()| RowAction::Restart(host, name, o.stale)),
+            )
+        };
+        match row {
+            HostRow::Engine { kind, .. } => {
+                let none = || Err("open the engine first".to_string());
+                RowActions {
+                    open: Some(RowAction::OpenEngine((*kind).to_string())),
+                    start: none(),
+                    stop: none(),
+                    stop_service: none(),
+                    restart: none(),
+                    inspect: none(),
+                    logs: none(),
+                }
+            }
+            HostRow::Service(o) => {
+                let (stop, restart) = service_ops(o);
+                let start = write_guard(o.host, o.stale).and_then(|()| {
+                    if stopped(o.workload) {
+                        Ok(RowAction::Run(o.host.to_owned(), o.workload.name.clone(), o.stale))
+                    } else if running(o.workload) {
+                        Err(format!("{} already runs on {}", o.workload.name, o.host))
+                    } else {
+                        Err(format!("state of {} is unknown; press r", o.workload.name))
+                    }
+                });
+                RowActions {
+                    open: None,
+                    start,
+                    stop_service: stop.clone(),
+                    stop,
+                    restart,
+                    inspect: Err(SERVICE_ROW.into()),
+                    logs: if o.stale {
+                        Err(format!("{} does not answer; press r to try again", o.host))
+                    } else {
+                        Ok(RowAction::Logs(o.host.to_owned(), o.workload.name.clone()))
+                    },
+                }
+            }
+            HostRow::Model(m) => {
+                let owner = m.owner.as_ref();
+                let kind = owner.map(|o| engine_kind(o.workload)).unwrap_or("");
+                let on_server = model_server(kind);
+                let stale = owner.is_some_and(|o| o.stale);
+                let active = matches!(m.state, "Serving" | "Loaded");
+                let start = write_guard(m.host, stale).and_then(|()| {
+                    if active {
+                        return Err(format!("{} already runs on {}", m.id, m.host));
+                    }
+                    if m.state == "Configured" {
+                        if let Some(alias) = &m.preset {
+                            return Ok(RowAction::PresetRun(m.host.to_string(), alias.clone(), stale));
+                        }
+                        if let Some(o) = owner.filter(|o| !on_server || stopped(o.workload)) {
+                            return Ok(RowAction::Run(o.host.to_owned(), o.workload.name.clone(), o.stale));
+                        }
+                    }
+                    Err(match (&m.evidence, m.state) {
+                        (ModelEvidence::Preset { alias, missing: Some(why), .. }, _) => format!("preset {alias}: {why}"),
+                        (_, "Unknown") => format!("{}; press r", m.state_detail.as_deref().unwrap_or("state unknown")),
+                        _ if owner.is_some() && on_server => {
+                            format!("{} load is not in the TUI yet; use the llmctl CLI", engine_label(kind))
+                        }
+                        _ => format!("no service on {} can start this model; add a preset or a workload", m.host),
+                    })
+                });
+                let (stop_service, restart) = match owner {
+                    Some(o) => service_ops(o),
+                    None => (Err(not_running(&m.id, m.host)), Err(not_running(&m.id, m.host))),
+                };
+                let stop = match owner {
+                    Some(o) if kind == "llama_cpp_router" => write_guard(m.host, o.stale).and_then(|()| {
+                        if m.state == "Loaded" {
+                            Ok(RowAction::Unload(o.host.to_owned(), o.workload.name.clone(), m.id.clone()))
+                        } else {
+                            Err(not_running(&m.id, m.host))
+                        }
+                    }),
+                    Some(o) if on_server => write_guard(m.host, o.stale).and_then(|()| {
+                        Err(format!("{} cannot unload one model yet; S stops the whole service", engine_label(kind)))
+                    }),
+                    _ => stop_service.clone(),
+                };
+                let inspect = match owner {
+                    Some(o) if active && !o.stale => {
+                        Ok(RowAction::Inspect(m.host.to_string(), o.workload.name.clone(), m.id.clone()))
+                    }
+                    Some(o) if o.stale => Err(format!("{} does not answer; press r to try again", m.host)),
+                    _ => Err(format!("{} does not run on {}", m.id, m.host)),
+                };
+                let logs = match owner {
+                    Some(o) if o.stale => Err(format!("{} does not answer; press r to try again", m.host)),
+                    Some(o) => Ok(RowAction::Logs(o.host.to_owned(), o.workload.name.clone())),
+                    None => Err(format!("{} has no service on {}; no logs", m.id, m.host)),
+                };
+                RowActions { open: None, start, stop, stop_service, restart, inspect, logs }
+            }
         }
     }
 }

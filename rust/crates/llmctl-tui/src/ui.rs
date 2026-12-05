@@ -130,7 +130,9 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn action_hints(app: &App) -> String {
-    let hints = screen_hints(app);
+    let rows = if app.screen == Screen::Hosts && !app.editing { app.host_rows() } else { Vec::new() };
+    let engines = rows.get(app.hosts_sel).map(|row| app.row_actions(row).footer());
+    let hints = engines.as_deref().unwrap_or_else(|| screen_hints(app));
     if app.download_available() { format!("D Download model… · {hints}") } else { hints.to_owned() }
 }
 
@@ -165,53 +167,7 @@ fn screen_hints(app: &App) -> &'static str {
         Screen::Ops if app.read_only => "↑↓ operation · l service logs · PgUp/PgDn details · r refresh",
         Screen::Hosts if app.editing => "Type to filter · Enter done · Esc cancel",
         Screen::Hosts => match app.host_rows().get(app.hosts_sel) {
-            Some(HostRow::Engine { .. }) => "Enter show models · ↑↓ select engine · r refresh · ? help",
-            Some(HostRow::Model(m)) if m.owner.is_none() => "↑↓ select model · / filter · Esc engines · r refresh",
-            Some(HostRow::Model(m)) if m.owner.as_ref().is_some_and(|r| r.stale) => "↑↓ select · / filter · Esc engines · r refresh",
-            Some(HostRow::Service(row)) if row.stale => "↑↓ select · / filter · Esc engines · r refresh",
-            Some(HostRow::Service(row)) if engine_kind(row.workload) == "llama_cpp_router" && !app.read_only =>
-                "s Stop router · Enter logs · / filter · Esc engines",
-            Some(HostRow::Service(_)) if app.read_only => "Enter logs · / filter · Esc engines · r refresh",
-            Some(HostRow::Service(_)) => "s Stop service · Enter logs · / filter · Esc engines",
-            Some(HostRow::Model(m)) => {
-                let is_router = m.owner.as_ref().is_some_and(|r| engine_kind(r.workload) == "llama_cpp_router");
-                let is_swap = m.owner.as_ref().is_some_and(|r| engine_kind(r.workload) == "llama_swap");
-                let can_preview_load = m.state == "Configured" && !app.read_only
-                    && (m.preset.is_some() || m.owner.as_ref().is_some_and(|r| !model_server(engine_kind(r.workload))));
-                if is_swap {
-                    if app.read_only {
-                        "↑↓ preview lane swap · Enter logs · / filter · Esc engines"
-                    } else {
-                        "↑↓ preview lane swap · s stop service · Enter logs · / filter · Esc engines"
-                    }
-                } else if is_router {
-                    if m.state == "Loaded" && !app.read_only {
-                        "u Unload model · i Inspect · Enter logs · / filter · Esc engines"
-                    } else if m.state == "Loaded" {
-                        "i Inspect · Enter logs · / filter · Esc engines"
-                    } else {
-                        "Enter logs · / filter · Esc engines"
-                    }
-                } else if m.state == "Serving" {
-                    if app.read_only {
-                        "i Inspect · Enter logs · / filter · Esc engines"
-                    } else {
-                        "i Inspect · s Stop service · Enter logs · / filter · Esc engines"
-                    }
-                } else if m.state == "Loaded" {
-                    if app.read_only {
-                        "i Inspect · Enter logs · / filter · Esc engines"
-                    } else {
-                        "i Inspect · s stop service · Enter logs · / filter · Esc engines"
-                    }
-                } else if can_preview_load {
-                    "p Preview load · Enter logs · / filter · Esc engines"
-                } else if app.read_only {
-                    "Enter logs · / filter · Esc engines · r refresh"
-                } else {
-                    "s stop service · Enter logs · / filter · Esc engines"
-                }
-            }
+            Some(_) => "",
             None if !app.engine_query.is_empty() => "/ new filter · Esc clear filter · r refresh",
             None => "↑↓ select · Esc engines · r refresh · ? help",
         },

@@ -48,11 +48,12 @@ fn all_host_arrival_orders_preserve_the_first_target_and_removal_disarms_it() {
             assert_eq!((m.host, m.owner.as_ref().unwrap().workload.name.as_str()), (order[0], "flash"));
         }
         reply(&mut app, order[0], &[]);
-        assert!(press(&mut app, KeyCode::Char('s')).is_empty());
+        assert!(press(&mut app, KeyCode::Enter).is_empty());
         assert!(app.modal.is_none());
         press(&mut app, KeyCode::Down);
+        // The workloads are stopped: Enter starts the one on the remaining host.
         assert!(
-            matches!(press(&mut app,KeyCode::Char('s')).as_slice(),[Request::Plan{host,kind:OpKind::Stop,..}] if host!=order[0])
+            matches!(press(&mut app,KeyCode::Enter).as_slice(),[Request::Plan{host,kind:OpKind::Run,..}] if host!=order[0])
         );
     }
 }

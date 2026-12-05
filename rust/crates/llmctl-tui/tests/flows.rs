@@ -302,9 +302,9 @@ async fn logs_follow_pages_by_cursor_and_lane_logs_come_from_the_lane() {
     let mut r = runner(vec![target(fake.clone(), true)], false, T);
     settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
     r.step(key('d')).unwrap();
-    // Enter opens the engine, then the selected workload log.
+    // Enter opens the engine; `l` opens the selected workload log.
     r.step(code(KeyCode::Enter)).unwrap();
-    r.step(code(KeyCode::Enter)).unwrap();
+    r.step(key('l')).unwrap();
     assert_eq!(r.app.screen, Screen::Logs);
     settle(&mut r, T, "first page", |r| r.app.logs.lines.iter().any(|l| l.contains("second"))).await;
     fake.logs.lock().unwrap().push(entry(3, "third"));
@@ -379,7 +379,7 @@ async fn gpu_screen_gathers_lanes_and_engine_models_and_hosts_show_them_as_rows(
     }
 
     // The logs picker lists the lanes; a lane's log comes from the lane.
-    r.step(key('l')).unwrap();
+    r.step(key('5')).unwrap();
     let idx = r.app.log_targets().iter().position(|t| t.lane.as_deref() == Some("gemma-27b")).unwrap();
     for _ in 0..idx {
         r.step(code(KeyCode::Down)).unwrap();
@@ -734,21 +734,23 @@ async fn llama_cpp_service_and_model_controls_have_distinct_scopes_at_80x25() {
     r.step(code(KeyCode::Enter)).unwrap();
     settle(&mut r, T, "two router models", |r| r.app.host_rows().len() == 4).await;
     let frame = screen_text(&r);
-    for label in ["Dedicated · qwen3.8-27b", "Multi-model · llama-router", "s Stop service"] {
+    for label in ["Dedicated · qwen3.8-27b", "Multi-model · llama-router", "s Stop…"] {
         assert!(frame.contains(label), "{frame}");
     }
     r.step(key('s')).unwrap();
     settle(&mut r, T, "dedicated service preview", |r| screen_text(r).contains("Stop service vllm-engine on workstation")).await;
     r.step(code(KeyCode::Esc)).unwrap();
     r.step(code(KeyCode::Down)).unwrap();
-    assert!(screen_text(&r).contains("s Stop router"));
+    assert!(screen_text(&r).contains("s Stop…"));
     r.step(key('s')).unwrap();
     settle(&mut r, T, "router stop preview", |r| screen_text(r).contains("Every model loaded on this router goes offline.")).await;
     r.step(code(KeyCode::Esc)).unwrap();
     r.step(code(KeyCode::Down)).unwrap();
-    assert!(screen_text(&r).contains("u Unload model"));
+    // `s` stops the smallest scope: on a router model it unloads that model.
+    assert!(screen_text(&r).contains("s Unload…"));
     r.step(key('s')).unwrap();
-    assert!(r.app.modal.is_none());
+    settle(&mut r, T, "unload preview via s", |r| screen_text(r).contains("Other loaded models: b")).await;
+    r.step(code(KeyCode::Esc)).unwrap();
     r.step(key('u')).unwrap();
     settle(&mut r, T, "unload preview", |r| screen_text(r).contains("Other loaded models: b")).await;
     assert!(screen_text(&r).contains("Unload model a"));
@@ -757,7 +759,7 @@ async fn llama_cpp_service_and_model_controls_have_distinct_scopes_at_80x25() {
     assert!(fake.ops.lock().unwrap().is_empty());
     r.app.read_only = true;
     r.step(key('u')).unwrap();
-    assert!(r.app.modal.is_none() && !screen_text(&r).contains("u Unload model"));
+    assert!(r.app.modal.is_none() && !screen_text(&r).contains("s Unload…"));
     r.app.read_only = false;
     r.step(key('u')).unwrap();
     settle(&mut r, T, "confirmable unload", |r| screen_text(r).contains("y Unload model")).await;
