@@ -137,7 +137,8 @@ impl LogTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
     Download { attempt: u64, host: String, action: download::DownloadRequest },
-    Unload { attempt: u64, host: String, workload: String, model: String, dry_run: bool },
+    /// A router model operation: load (`unload: false`) or unload one model.
+    Unload { attempt: u64, host: String, workload: String, model: String, unload: bool, dry_run: bool },
     EngineModels {
         generation: u64,
         kind: String,
@@ -354,7 +355,7 @@ impl From<Result<PlanResponse, ApiErr>> for PreviewPlan {
 #[derive(Debug, Clone)]
 pub enum Modal {
     Download(Box<download::Download>),
-    Unload { attempt: u64, host: String, workload: String, model: String, plan: Option<Result<llmctl_client::llamacpp::RouterLoadResponse, ApiErr>> },
+    Unload { attempt: u64, host: String, workload: String, model: String, unload: bool, plan: Option<Result<llmctl_client::llamacpp::RouterLoadResponse, ApiErr>> },
     ModelInfo { model: String, host: String, service: String },
     Help,
     AuditDetail { host: String, event: AuditFinding },
@@ -1270,13 +1271,13 @@ impl App {
         vec![self.logs_request(now, target)]
     }
 
-    fn preview_unload(&mut self, host: String, workload: String, model: String) -> Vec<Request> {
+    pub(super) fn preview_unload(&mut self, host: String, workload: String, model: String, unload: bool) -> Vec<Request> {
         self.last_admit_attempt += 1;
         let attempt = self.last_admit_attempt;
         self.preview_scroll = 0;
         self.preview_details = false;
-        self.modal = Some(Modal::Unload { attempt, host: host.clone(), workload: workload.clone(), model: model.clone(), plan: None });
-        vec![Request::Unload { attempt, host, workload, model, dry_run: true }]
+        self.modal = Some(Modal::Unload { attempt, host: host.clone(), workload: workload.clone(), model: model.clone(), unload, plan: None });
+        vec![Request::Unload { attempt, host, workload, model, unload, dry_run: true }]
     }
 
     fn start_preview(&mut self, kind: OpKind, host: String, workload: String, stale: bool) -> Vec<Request> {
@@ -1474,17 +1475,18 @@ impl App {
         match self.modal.take() {
             Some(Modal::Download(dialog)) => self.download_key(dialog, key),
             None => Vec::new(),
-            Some(Modal::Unload { attempt, host, workload, model, plan }) => {
+            Some(Modal::Unload { attempt, host, workload, model, unload, plan }) => {
+                let verb = if unload { "unload" } else { "load" };
                 if no {
-                    self.message = Some("Unload canceled. No operation was sent.".into());
+                    self.message = Some(format!("{} canceled. No operation was sent.", if unload { "Unload" } else { "Load" }));
                 } else if yes && !self.read_only && !self.host_stale(&host)
-                    && matches!(&plan, Some(Ok(p)) if p.decision == "unload" && p.unload && p.model == model && p.workload == workload)
+                    && matches!(&plan, Some(Ok(p)) if p.decision == verb && p.unload == unload && p.model == model && p.workload == workload)
                 {
                     self.modal = Some(Modal::Progress { attempt, host: host.clone(), kind: OpKind::RouterModel,
                         workload: workload.clone(), alias: None, profile: None, state: Progress::Admitting });
-                    return vec![Request::Unload { attempt, host, workload, model, dry_run: false }];
+                    return vec![Request::Unload { attempt, host, workload, model, unload, dry_run: false }];
                 } else {
-                    self.modal = Some(Modal::Unload { attempt, host, workload, model, plan });
+                    self.modal = Some(Modal::Unload { attempt, host, workload, model, unload, plan });
                 }
                 Vec::new()
             }

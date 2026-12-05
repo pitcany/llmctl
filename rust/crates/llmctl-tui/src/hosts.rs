@@ -1016,7 +1016,8 @@ impl App {
             Some(RowAction::PresetRun(host, alias, stale)) => {
                 self.start_preset_preview(&host, &alias, stale)
             }
-            Some(RowAction::Unload(host, service, model)) => self.preview_unload(host, service, model),
+            Some(RowAction::Unload(host, service, model)) => self.preview_unload(host, service, model, true),
+            Some(RowAction::Load(host, service, model)) => self.preview_unload(host, service, model, false),
             None => self.sync_lane_preview(false),
         }
     }
@@ -1033,6 +1034,7 @@ pub enum RowAction {
     Run(String, String, bool),
     PresetRun(String, String, bool),
     Unload(String, String, String),
+    Load(String, String, String),
 }
 
 /// Every action of one Engines row: the action, or why it is not available.
@@ -1190,6 +1192,9 @@ impl App {
                         if let Some(o) = owner.filter(|o| !on_server || stopped(o.workload)) {
                             return Ok(RowAction::Run(o.host.to_owned(), o.workload.name.clone(), o.stale));
                         }
+                    }
+                    if let Some(o) = owner.filter(|_| kind == "llama_cpp_router" && m.state == "Available to load") {
+                        return Ok(RowAction::Load(o.host.to_owned(), o.workload.name.clone(), m.id.clone()));
                     }
                     Err(match (&m.evidence, m.state) {
                         (ModelEvidence::Preset { alias, missing: Some(why), .. }, _) => format!("preset {alias}: {why}"),

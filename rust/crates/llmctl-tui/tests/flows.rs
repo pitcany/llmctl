@@ -773,3 +773,45 @@ async fn llama_cpp_service_and_model_controls_have_distinct_scopes_at_80x25() {
     r.step(key('u')).unwrap();
     assert!(r.app.modal.is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enter_loads_an_available_router_model_after_a_dry_run_preview() {
+    let mut status = workstation_status();
+    status.workloads = vec![status.workloads[1].clone()];
+    status.workloads[0].engine_kind = Some("llama_cpp_router".into());
+    let fake = Arc::new(Fake::new("workstation", status));
+    fake.engines.lock().unwrap().push(llmctl_client::wire::EngineReport {
+        workload: "llama-router".into(), engine_kind: "llama_cpp_router".into(), protocol: "llamacpp-router".into(),
+        state: "ready".into(), servable: vec!["a".into(), "c".into()], loaded: Some(vec!["a".into()]),
+        supports_unload: true, supports_load: true,
+    });
+    let mut r = Runner::new(vec![target(fake.clone(), true)], &Options { read_only: false, timeout: T },
+        Terminal::new(TestBackend::new(80, 25)).unwrap());
+    settle(&mut r, T, "host inventory", |r| !r.app.hosts.is_empty()).await;
+    r.step(key('1')).unwrap();
+    r.step(code(KeyCode::Enter)).unwrap();
+    settle(&mut r, T, "router models", |r| r.app.host_rows().iter().any(|row|
+        matches!(row, llmctl_tui::app::hosts::HostRow::Model(m) if m.id == "c" && m.state == "Available to load"))).await;
+    r.app.hosts_sel = r.app.host_rows().iter().position(|row|
+        matches!(row, llmctl_tui::app::hosts::HostRow::Model(m) if m.id == "c")).unwrap();
+    r.step(None).unwrap();
+    assert!(screen_text(&r).contains("Enter Start…"), "{}", screen_text(&r));
+
+    // Enter previews (dry run); Esc sends nothing.
+    r.step(code(KeyCode::Enter)).unwrap();
+    settle(&mut r, T, "load preview", |r| screen_text(r).contains("y Load model")).await;
+    assert!(screen_text(&r).contains("Load model c") && screen_text(&r).contains("Other loaded models: a"));
+    r.step(code(KeyCode::Esc)).unwrap();
+    assert!(screen_text(&r).contains("Load canceled. No operation was sent."));
+    assert!(fake.ops.lock().unwrap().is_empty());
+
+    // y sends the same request for real, with an idempotency key (the fake asserts it).
+    r.step(code(KeyCode::Enter)).unwrap();
+    settle(&mut r, T, "load preview again", |r| screen_text(r).contains("y Load model")).await;
+    r.step(key('y')).unwrap();
+    let ops = fake.clone();
+    settle(&mut r, T, "load submitted", move |_| !ops.ops.lock().unwrap().is_empty()).await;
+    let calls = fake.calls();
+    assert!(calls.iter().any(|c| c == "load llama-router c dry_run=true"), "{calls:?}");
+    assert!(calls.iter().any(|c| c == "load llama-router c dry_run=false"), "{calls:?}");
+}

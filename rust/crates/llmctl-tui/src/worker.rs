@@ -240,8 +240,8 @@ impl Worker {
                 )
                 .await;
             }
-            Request::Unload { attempt, host, workload, model, dry_run } => {
-                self.unload(attempt, host, workload, model, dry_run).await;
+            Request::Unload { attempt, host, workload, model, unload, dry_run } => {
+                self.unload(attempt, host, workload, model, unload, dry_run).await;
             }
             Request::InterruptSwitch { host, id } => {
                 let result = match self.api(&host) {

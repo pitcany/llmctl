@@ -9,14 +9,16 @@ impl Worker {
         host: String,
         workload: String,
         model: String,
+        unload: bool,
         dry_run: bool,
     ) {
-        let key = (!dry_run).then(|| format!("unload-{}", uuid::Uuid::new_v4()));
+        let verb = if unload { "unload" } else { "load" };
+        let key = (!dry_run).then(|| format!("{verb}-{}", uuid::Uuid::new_v4()));
         let req = RouterLoadRequest {
             protocol: PROTOCOL_VERSION,
             workload,
             model,
-            unload: true,
+            unload,
             dry_run,
             force: false,
             evict: false,
@@ -60,6 +62,6 @@ impl Worker {
             },
             Err(e) => Err(e),
         };
-        self.follow_keyed_write(api, attempt, host, key, "Unload", result).await;
+        self.follow_keyed_write(api, attempt, host, key, if unload { "Unload" } else { "Load" }, result).await;
     }
 }

@@ -61,8 +61,10 @@ pub fn draw(f: &mut Frame, app: &App) {
             draw_modal(f, app, m, Rect { height: area.height.saturating_sub(1), ..area });
             let hint = match m {
                 Modal::Help => "Any key closes help",
-                Modal::Unload { host, plan: Some(Ok(p)), .. } if !app.host_stale(host) && !app.read_only && p.decision == "unload" =>
+                Modal::Unload { host, unload: true, plan: Some(Ok(p)), .. } if !app.host_stale(host) && !app.read_only && p.decision == "unload" =>
                     "y Unload model · PgUp/PgDn scroll · Esc cancel",
+                Modal::Unload { host, unload: false, plan: Some(Ok(p)), .. } if !app.host_stale(host) && !app.read_only && p.decision == "load" =>
+                    "y Load model · PgUp/PgDn scroll · Esc cancel",
                 Modal::Confirm { .. } => "y confirm · Esc cancel",
                 Modal::Progress { state: Progress::Observed { .. }, .. } => "v execution details / summary · PgUp/PgDn scroll · Esc close",
                 Modal::AuditDetail { .. } => "PgUp/PgDn scroll · Esc back",
@@ -1857,26 +1859,39 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                 Line::raw(action_hints(app)),
             ],
         ),
-        Modal::Unload { host, workload, model, plan, .. } => {
-            let mut lines = vec![Line::styled(format!("Unload model {model}"), BOLD),
+        Modal::Unload { host, workload, model, unload, plan, .. } => {
+            let (verb, title) = if *unload { ("unload", "Unload") } else { ("load", "Load") };
+            let mut lines = vec![Line::styled(format!("{title} model {model}"), BOLD),
                 Line::raw(format!("Multi-model service  {workload} on {host}"))];
             match plan {
                 None => lines.push(Line::styled("Checking the router…", DIM)),
                 Some(Err(e)) => lines.push(Line::styled(e.to_string(), BAD)),
-                Some(Ok(p)) if p.decision == "unload" => {
-                    lines.push(Line::raw("The router keeps running. Only this model is unloaded."));
+                Some(Ok(p)) if p.decision == verb => {
+                    lines.push(Line::raw(if *unload {
+                        "The router keeps running. Only this model is unloaded."
+                    } else {
+                        "The router keeps running. This model is loaded next to the others."
+                    }));
                     let others: Vec<_> = p.loaded_now.iter().filter(|id| *id != model).map(String::as_str).collect();
                     if !others.is_empty() {
                         lines.push(Line::raw(format!("Other loaded models: {}", others.join(", "))));
                     }
+                    for stop in &p.evicts {
+                        lines.push(Line::styled(format!("Stops first: {stop}"), BAD));
+                    }
                     for hook in &p.hooks {
                         lines.push(Line::raw(format!("Hook: {hook}")));
                     }
-                    if app.host_stale(host) { lines.push(Line::styled("Host offline · unload unavailable", STALE)); }
+                    if app.host_stale(host) { lines.push(Line::styled(format!("Host offline · {verb} unavailable"), STALE)); }
                 }
-                Some(Ok(p)) => lines.push(Line::raw(p.reason.clone())),
+                Some(Ok(p)) => {
+                    lines.push(Line::raw(p.reason.clone()));
+                    for finding in &p.preload {
+                        lines.push(Line::styled(format!("Pre-load check: {finding}"), BAD));
+                    }
+                }
             }
-            (" Unload model · preview ".into(), lines)
+            (format!(" {title} model · preview "), lines)
         }
         Modal::Confirm { title, lines, .. } => {
             let mut l: Vec<Line> = lines.iter().map(|s| Line::raw(s.clone())).collect();

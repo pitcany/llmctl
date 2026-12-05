@@ -577,21 +577,23 @@ impl AgentApi for Fake {
             .ok_or_else(|| ApiErr::transport("no router fixture")))
     }
     fn router_model(&self, req: RouterLoadRequest) -> BoxFut<'_, RouterLoadResponse> {
-        fake!(self, format!("unload {} {} dry_run={}", req.workload, req.model, req.dry_run), {
-            assert!(req.unload && !req.force && !req.evict);
+        let verb = if req.unload { "unload" } else { "load" };
+        fake!(self, format!("{verb} {} {} dry_run={}", req.workload, req.model, req.dry_run), {
+            assert!(!req.force && !req.evict);
             assert_eq!(req.idempotency_key.is_none(), req.dry_run);
             let mut engines = self.engines.lock().unwrap();
             let loaded = engines.iter_mut().find(|e| e.workload == req.workload)
                 .and_then(|e| e.loaded.as_mut()).expect("fixture router");
             let loaded_now = loaded.clone();
             let operation = (!req.dry_run).then(|| {
-                loaded.retain(|id| id != &req.model);
-                let op = op("unload-1", OpKind::RouterModel, &req.workload, OpStatus::Executing,
-                    &[("unload model", PhaseStatus::Pending)]);
+                if req.unload { loaded.retain(|id| id != &req.model) } else { loaded.push(req.model.clone()) }
+                let phase = format!("{verb} model");
+                let op = op(&format!("{verb}-1"), OpKind::RouterModel, &req.workload, OpStatus::Executing,
+                    &[(phase.as_str(), PhaseStatus::Pending)]);
                 self.ops.lock().unwrap().push(op.clone());
                 op
             });
-            Ok(RouterLoadResponse { workload: req.workload, model: req.model, unload: true, decision: "unload".into(),
+            Ok(RouterLoadResponse { workload: req.workload, model: req.model, unload: req.unload, decision: verb.into(),
                 reason: String::new(), loaded_now, preload: vec![], evicts: vec![], hooks: vec![], operation, replayed: false })
         })
     }
