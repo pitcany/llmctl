@@ -250,3 +250,28 @@ fn run_host_picker_loads_a_model_server_model() {
     let reqs = press(&mut app, KeyCode::Char('s'));
     assert!(matches!(reqs.as_slice(), [Request::Plan { kind: OpKind::Stop, workload, .. }] if workload == "vllm-engine"), "{reqs:?}");
 }
+
+/// Inspect names the gateway route; c copies a curl line for it, or says why not.
+#[test]
+fn inspect_shows_and_copies_the_gateway_route() {
+    let mut app = serving_app(false);
+    app.gateway_routes = llmctl_tui::gateway::parse_routes(
+        "model_list:\n  - model_name: big\n    litellm_params: {model: openai/qwen3.8-27b}\n",
+    );
+    select_serving(&mut app, "qwen3.8-27b");
+    press(&mut app, KeyCode::Enter);
+    let text = render(&app, 132, 30);
+    assert!(text.contains("Gateway  http://127.0.0.1:4000 · model big") && text.contains("c Copy curl line"), "{text}");
+    press(&mut app, KeyCode::Char('c'));
+    let copied = app.clipboard.take().expect("copied");
+    assert!(copied.starts_with("curl -s http://127.0.0.1:4000/v1/chat/completions") && copied.contains("\"model\":\"big\""), "{copied}");
+    assert!(copied.contains("$LLM_GATEWAY_KEY"));
+    assert!(matches!(app.modal, Some(Modal::ModelInfo { .. })), "Inspect stays open");
+
+    press(&mut app, KeyCode::Esc);
+    select_serving(&mut app, "llama3:8b");
+    press(&mut app, KeyCode::Enter);
+    assert!(render(&app, 132, 30).contains("no route serves this model"));
+    press(&mut app, KeyCode::Char('c'));
+    assert!(app.clipboard.is_none() && app.message.as_deref().is_some_and(|m| m.contains("nothing copied")));
+}

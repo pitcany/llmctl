@@ -527,6 +527,10 @@ pub struct App {
     pub serving_scroll: std::cell::Cell<u16>,
     pub service_models: BTreeMap<String, BTreeMap<String, hosts::ModelList>>,
     pub open_engine: Option<String>,
+    /// LiteLLM gateway routes, read once at start.
+    pub gateway_routes: Vec<crate::gateway::GatewayRoute>,
+    /// Text for the terminal clipboard; the run loop sends it as OSC 52.
+    pub clipboard: Option<String>,
     /// Engines top level groups by host (`v`) instead of by engine.
     pub engines_by_host: bool,
     /// The host opened in the by-host view: all its models, all engines.
@@ -602,6 +606,8 @@ impl App {
             serving_scroll: Default::default(),
             service_models: BTreeMap::new(),
             open_engine: None,
+            gateway_routes: Vec::new(),
+            clipboard: None,
             engines_by_host: false,
             open_host: None,
             engine_query: String::new(),
@@ -1522,6 +1528,18 @@ impl App {
                 } else {
                     self.modal = Some(Modal::Unload { attempt, host, workload, model, unload, plan });
                 }
+                Vec::new()
+            }
+            Some(m @ Modal::ModelInfo { .. }) if key.code == KeyCode::Char('c') => {
+                let Modal::ModelInfo { model, host, .. } = &m else { unreachable!() };
+                self.message = Some(match crate::gateway::route_for(&self.gateway_routes, host, model) {
+                    Some(r) => {
+                        self.clipboard = Some(crate::gateway::curl_line(&r.name));
+                        format!("copied a curl line for gateway model {}", r.name)
+                    }
+                    None => format!("no gateway route serves {model} on {host}; nothing copied"),
+                });
+                self.modal = Some(m);
                 Vec::new()
             }
             Some(m @ Modal::ModelInfo { .. }) => {

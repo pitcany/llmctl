@@ -14,6 +14,7 @@
 pub mod api;
 pub mod app;
 pub mod fleet;
+pub mod gateway;
 pub mod gguf_picker;
 pub mod search;
 pub mod ui;
@@ -112,7 +113,8 @@ impl<B: Backend> Runner<B> {
     pub fn new(targets: Vec<HostTarget>, opts: &Options, terminal: Terminal<B>) -> Self {
         let (tx, rx) = unbounded_channel();
         let worker = Worker::new(targets, opts.timeout, tx, tokio::runtime::Handle::current());
-        let app = App::new(worker.host_names(), opts.read_only);
+        let mut app = App::new(worker.host_names(), opts.read_only);
+        app.gateway_routes = gateway::load_routes();
         Self { app, worker, rx, terminal, sent: HashMap::new(), answer_times: Vec::new() }
     }
 
@@ -158,6 +160,12 @@ pub async fn run(targets: Vec<HostTarget>, opts: Options) -> io::Result<()> {
             let mut key = None;
             loop {
                 runner.step(key.take())?;
+                if let Some(text) = runner.app.clipboard.take() {
+                    use std::io::Write;
+                    let mut out = io::stdout();
+                    out.write_all(gateway::osc52(&text).as_bytes())?;
+                    out.flush()?;
+                }
                 if runner.app.quit {
                     return Ok(());
                 }

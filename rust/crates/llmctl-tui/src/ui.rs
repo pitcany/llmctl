@@ -68,6 +68,8 @@ pub fn draw(f: &mut Frame, app: &App) {
                 Modal::Confirm { .. } => "y confirm · Esc cancel",
                 Modal::Progress { state: Progress::Observed { .. }, .. } => "v execution details / summary · PgUp/PgDn scroll · Esc close",
                 Modal::AuditDetail { .. } => "PgUp/PgDn scroll · Esc back",
+                Modal::ModelInfo { model, host, .. } if crate::gateway::route_for(&app.gateway_routes, host, model).is_some() =>
+                    "c Copy curl line · Esc back",
                 _ => "Esc back",
             };
             f.render_widget(Paragraph::new(Line::styled(hint, DIM)), Rect { y: area.bottom().saturating_sub(1), height: 1, ..area });
@@ -1848,6 +1850,10 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                 Line::raw(format!("Host  {host}")),
                 Line::raw(format!("Service  {service}")),
                 Line::raw(format!("State  {state}")),
+                match crate::gateway::route_for(&app.gateway_routes, host, model) {
+                    Some(r) => Line::raw(format!("Gateway  {} · model {}", crate::gateway::GATEWAY, r.name)),
+                    None => Line::styled(format!("Gateway  no route serves this model · {} · ccl --list -v", crate::gateway::GATEWAY), DIM),
+                },
             ];
             let metrics = app.serving_metrics.as_ref().filter(|m| {
                 m.key.host == *host && m.key.service == *service && m.key.model == *model
