@@ -133,7 +133,22 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
 
 fn action_hints(app: &App) -> String {
     let rows = if app.screen == Screen::Hosts && !app.editing { app.host_rows() } else { Vec::new() };
-    let engines = rows.get(app.hosts_sel).map(|row| app.row_actions(row).footer());
+    let engines = match app.screen {
+        Screen::Serving if !app.editing => app.serving_model_row().map(|row| {
+            let mut parts = app.row_actions(&row).labels();
+            parts.extend(["/ Find a model", "d services", "r refresh"].map(String::from));
+            parts.join(" · ")
+        }),
+        Screen::Run if !app.editing => match &app.browse {
+            crate::search::Browse::Hosts(m) => app.variant_hosts(m).get(app.model_sel).and_then(|t| app.target_row(t)).map(|row| {
+                let mut parts = app.row_actions(&row).labels();
+                parts.extend(["↑↓ host", "Esc variants", "/ search"].map(String::from));
+                parts.join(" · ")
+            }),
+            _ => None,
+        },
+        _ => rows.get(app.hosts_sel).map(|row| app.row_actions(row).footer()),
+    };
     let hints = engines.as_deref().unwrap_or_else(|| screen_hints(app));
     if app.download_available() { format!("D Download model… · {hints}") } else { hints.to_owned() }
 }
@@ -160,11 +175,11 @@ fn screen_hints(app: &App) -> &'static str {
             "Enter preview switch · ↑↓ host · l service logs · Esc variants · / search"
         }
         Screen::Catalog if app.catalog_rows().is_empty() && !app.catalog_query.is_empty() =>
-            "/ new search or clear filter · s scan · r refresh",
-        Screen::Catalog if app.catalog_rows().get(app.catalog_sel).is_none() => "/ search · s scan · r refresh",
+            "/ new search or clear filter · F scan · r refresh",
+        Screen::Catalog if app.catalog_rows().get(app.catalog_sel).is_none() => "/ search · F scan · r refresh",
         Screen::Catalog if app.read_only && matches!(app.catalog_rows().get(app.catalog_sel), Some(CatalogRow::Found { .. })) =>
-            "/ search · s scan · ↑↓ select",
-        Screen::Catalog if app.read_only => "/ search · s scan · ↑↓ select",
+            "/ search · F scan · ↑↓ select",
+        Screen::Catalog if app.read_only => "/ search · F scan · ↑↓ select",
         Screen::Ops if app.ops.is_empty() => "r refresh · ? help",
         Screen::Ops if app.read_only => "↑↓ operation · l service logs · PgUp/PgDn details · r refresh",
         Screen::Hosts if app.editing => "Type to filter · Enter done · Esc cancel",
@@ -198,10 +213,10 @@ fn screen_hints(app: &App) -> &'static str {
         Screen::Catalog => match app.catalog_rows().get(app.catalog_sel) {
             Some(CatalogRow::Model {
                 model, stale: false, ..
-            }) if model.enabled => "/ search · D disable · s scan · ↑↓ select",
-            Some(CatalogRow::Model { stale: false, .. }) => "/ search · E enable · s scan · ↑↓ select",
-            Some(CatalogRow::Found { stale: false, .. }) => "/ search · R record weight · s scan",
-            _ => "/ search · s scan · r refresh",
+            }) if model.enabled => "Enter start/inspect · / search · D disable · F scan · ↑↓ select",
+            Some(CatalogRow::Model { stale: false, .. }) => "/ search · E enable · F scan · ↑↓ select",
+            Some(CatalogRow::Found { stale: false, .. }) => "/ search · R record weight · F scan",
+            _ => "/ search · F scan · r refresh",
         },
     }
 }
@@ -778,11 +793,14 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
                 app.variant_hosts(model)
                     .into_iter()
                     .filter_map(|t| {
-                        let service = t.workload?;
+                        let service = t.workload.clone()?;
                         let state = if t.stale { "STALE" } else { &t.state };
                         let mut row = format!("{} · service {service} · {state}", t.host);
-                        if t.inspect { row.push_str(" · Inspect"); }
-                        else if !t.stale && !app.read_only { row.push_str(" · Preview switch"); }
+                        match app.target_row(&t).map(|r| app.row_actions(&r).enter()) {
+                            Some(Ok(crate::app::hosts::RowAction::Inspect(..))) => row.push_str(" · Inspect"),
+                            Some(Ok(_)) => row.push_str(" · Start…"),
+                            _ => {}
+                        }
                         if t.preset {
                             row.push_str(&format!(" · preset {}", t.name));
                         }
@@ -1588,10 +1606,19 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
             let mut out = vec![
                 Line::styled(format!("{} · {}", host, model.name), BOLD),
                 match app.catalog_launch(host, model) {
-                    Some(RunRow::Workload(w)) => Line::raw(format!("Enter open in Run · service {}", w.workload.name)),
-                    Some(RunRow::Preset { preset, .. }) => {
-                        let service = preset.link.as_ref().map(|l| l.workload.as_str()).unwrap_or("unknown");
-                        Line::raw(format!("Enter open in Run · service {service} · preset {}", preset.alias))
+                    Some(launch) => {
+                        let enter = match app.catalog_action(&launch) {
+                            Some(Ok(crate::app::hosts::RowAction::Inspect(..))) => "Enter Inspect",
+                            Some(Ok(_)) => "Enter Start…",
+                            _ => "Enter open in Run",
+                        };
+                        match launch {
+                            RunRow::Preset { preset, .. } => {
+                                let service = preset.link.as_ref().map(|l| l.workload.as_str()).unwrap_or("unknown");
+                                Line::raw(format!("{enter} · service {service} · preset {}", preset.alias))
+                            }
+                            RunRow::Workload(w) => Line::raw(format!("{enter} · service {}", w.workload.name)),
+                        }
                     }
                     None if app.host_stale(host) => Line::styled("Host offline · launch availability unknown", STALE),
                     None if !app.presets.iter().any(|h| h.host == *host) =>

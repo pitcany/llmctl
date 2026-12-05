@@ -1,5 +1,6 @@
 //! Keyboard transitions between model search, host selection, logs and Catalog.
 use super::*;
+use crate::app::hosts::{HostRow, RowAction};
 
 impl App {
     pub(super) fn navigation_key(&mut self, key: KeyCode, now: Instant) -> Option<Vec<Request>> {
@@ -134,31 +135,35 @@ impl App {
                 }
                 Some(Vec::new())
             }
-            KeyCode::Enter | KeyCode::Char('l') if matches!(self.browse, Browse::Hosts(_)) => {
+            KeyCode::Enter | KeyCode::Char('l' | 's' | 'u' | 'S' | 'T') if matches!(self.browse, Browse::Hosts(_)) => {
                 let Browse::Hosts(model) = &self.browse else {
                     unreachable!()
                 };
                 let rows = self.variant_hosts(model);
-                let requests = match rows.get(self.model_sel) {
-                    None => Vec::new(),
-                    Some(t) if key == KeyCode::Char('l') => {
-                        self.logs_for_selection(t.workload.clone().map(|w| (t.host.clone(), w)), now)
+                let Some(t) = rows.get(self.model_sel) else { return Some(Vec::new()) };
+                let action = match self.target_row(t) {
+                    None => Err(format!("{} has no configured workload on {}", t.name, t.host)),
+                    Some(row) => {
+                        let acts = self.row_actions(&row);
+                        let swap_load = matches!(&row, HostRow::Model(m) if m.engine == "llama_swap" && m.state == "Available");
+                        match key {
+                            // shortcut: the lane preview is fetched on Engines only; load lanes there.
+                            KeyCode::Enter if swap_load && !self.read_only => Err("load a llama-swap lane on Engines: press 1".into()),
+                            KeyCode::Enter => acts.enter(),
+                            KeyCode::Char(c) => acts.for_key(c).expect("action key"),
+                            _ => unreachable!(),
+                        }
                     }
-                    Some(t) if t.workload.is_none() => {
-                        self.message = Some(format!("{} has no configured workload on {}", t.name, t.host));
+                };
+                Some(match action {
+                    // Inspect from Run returns to Run on Esc.
+                    Ok(RowAction::Inspect(h, s, m)) => self.open_model_info(h, s, m, now, false),
+                    Ok(a) => self.run_action(a, now),
+                    Err(reason) => {
+                        self.message = Some(reason);
                         Vec::new()
                     }
-                    Some(t) if t.inspect => self.open_model_info(
-                        t.host.clone(),
-                        t.workload.clone().expect("configured service"),
-                        t.model.clone(),
-                        now,
-                        false,
-                    ),
-                    Some(t) if t.preset => self.start_preset_preview(&t.host, &t.name, t.stale),
-                    Some(t) => self.start_preview(OpKind::Run, t.host.clone(), t.name.clone(), t.stale),
-                };
-                Some(requests)
+                })
             }
             KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') => {
                 let count = match &self.browse {
@@ -170,7 +175,7 @@ impl App {
                 self.message = None;
                 Some(Vec::new())
             }
-            KeyCode::Char('s' | 'S' | 'T') => Some(Vec::new()),
+            KeyCode::Char('s' | 'S' | 'T') if self.browse == Browse::Models => Some(Vec::new()),
             _ => None,
         }
     }
@@ -205,6 +210,18 @@ impl App {
         })
     }
 
+    /// The Enter action of a catalog record's one launch target, as on Engines.
+    pub(crate) fn catalog_action(&self, launch: &RunRow<'_>) -> Option<Result<RowAction, String>> {
+        let (host, preset, name) = run_key(launch);
+        let model = match launch {
+            RunRow::Workload(w) => w.workload.model.clone(),
+            RunRow::Preset { preset, .. } => preset.served_name.clone(),
+        };
+        let targets = self.variant_hosts(&model);
+        let t = targets.iter().find(|t| t.host == host && t.preset == preset && t.name == name)?;
+        self.target_row(t).map(|row| self.row_actions(&row).enter())
+    }
+
     fn catalog_target(&mut self, now: Instant) -> Vec<Request> {
         let rows = self.catalog_rows();
         let Some(CatalogRow::Model { host, model, .. }) = rows.get(self.catalog_sel) else {
@@ -213,19 +230,27 @@ impl App {
         let Some(target) = self.catalog_launch(host, model) else {
             return Vec::new();
         };
+        let action = self.catalog_action(&target);
         let (host, preset, name) = run_key(&target);
         let model = match target {
             RunRow::Workload(w) => w.workload.model.clone(),
             RunRow::Preset { preset, .. } => preset.served_name.clone(),
         };
+        drop(rows);
+        // Act here, as Engines would; Esc stays on Catalog. A refused action opens Run with the reason.
+        match action {
+            Some(Ok(RowAction::Inspect(h, s, m))) => return self.open_model_info(h, s, m, now, true),
+            Some(Ok(a)) => return self.run_action(a, now),
+            Some(Err(reason)) => self.message = Some(reason),
+            None => self.message = None,
+        }
+        let targets = self.variant_hosts(&model);
         self.query.clear();
         self.browse = Browse::Hosts(model.clone());
-        self.model_sel = self
-            .variant_hosts(&model)
+        self.model_sel = targets
             .iter()
             .position(|t| t.host == host && t.preset == preset && t.name == name)
             .unwrap_or(usize::MAX);
-        self.message = None;
         self.screen = Screen::Run;
         self.on_enter(now)
     }

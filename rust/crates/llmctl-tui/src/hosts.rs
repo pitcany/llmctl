@@ -1061,18 +1061,7 @@ impl App {
         let row = rows.get(selection);
         let action = match (key, row) {
             (KeyCode::Enter, Some(row)) => Some(self.row_actions(row).enter()),
-            (KeyCode::Char(c), Some(row)) => {
-                let acts = self.row_actions(row);
-                match c {
-                    'p' => Some(acts.start),
-                    's' | 'u' => Some(acts.stop),
-                    'S' => Some(acts.stop_service),
-                    'T' => Some(acts.restart),
-                    'i' => Some(acts.inspect),
-                    'l' => Some(acts.logs),
-                    _ => None,
-                }
-            }
+            (KeyCode::Char(c), Some(row)) => self.row_actions(row).for_key(c),
             _ => None,
         };
         drop(rows);
@@ -1087,7 +1076,15 @@ impl App {
         };
         self.hosts_sel = selection;
         match action {
-            Some(RowAction::OpenEngine(kind)) => {
+            Some(a) => self.run_action(a, now),
+            None => self.sync_lane_preview(false),
+        }
+    }
+
+    /// Do one row action: open a view, or open the preview or confirm box of a write.
+    pub(super) fn run_action(&mut self, action: RowAction, now: Instant) -> Vec<Request> {
+        match action {
+            RowAction::OpenEngine(kind) => {
                 self.clear_lane_preview();
                 self.open_engine = Some(kind);
                 self.hosts_sel = 0;
@@ -1096,7 +1093,7 @@ impl App {
                 self.engine_initial_selection = true;
                 self.request_engine_models(now)
             }
-            Some(RowAction::Logs(host, workload)) => self.open_logs(
+            RowAction::Logs(host, workload) => self.open_logs(
                 LogTarget {
                     host,
                     workload,
@@ -1104,25 +1101,25 @@ impl App {
                 },
                 now,
             ),
-            Some(RowAction::Inspect(host, service, model)) => {
+            RowAction::Inspect(host, service, model) => {
                 self.open_model_info(host, service, model, now, true)
             }
-            Some(RowAction::Stop(host, workload, stale)) => {
+            RowAction::Stop(host, workload, stale) => {
                 self.start_preview(OpKind::Stop, host, workload, stale)
             }
-            Some(RowAction::Restart(host, workload, stale)) => {
+            RowAction::Restart(host, workload, stale) => {
                 self.start_preview(OpKind::Restart, host, workload, stale)
             }
-            Some(RowAction::Run(host, workload, stale)) => {
+            RowAction::Run(host, workload, stale) => {
                 self.start_preview(OpKind::Run, host, workload, stale)
             }
-            Some(RowAction::PresetRun(host, alias, stale)) => {
+            RowAction::PresetRun(host, alias, stale) => {
                 self.start_preset_preview(&host, &alias, stale)
             }
-            Some(RowAction::Unload(host, service, model)) => self.preview_unload(host, service, model, true),
-            Some(RowAction::Load(host, service, model)) => self.preview_unload(host, service, model, false),
-            Some(RowAction::Confirm(host, write)) => self.confirm_engine_write(host, write),
-            Some(RowAction::OpenHost(host)) => {
+            RowAction::Unload(host, service, model) => self.preview_unload(host, service, model, true),
+            RowAction::Load(host, service, model) => self.preview_unload(host, service, model, false),
+            RowAction::Confirm(host, write) => self.confirm_engine_write(host, write),
+            RowAction::OpenHost(host) => {
                 self.clear_lane_preview();
                 self.open_host = Some(host);
                 self.hosts_sel = 0;
@@ -1131,7 +1128,6 @@ impl App {
                 self.engine_initial_selection = true;
                 self.request_engine_models(now)
             }
-            None => self.sync_lane_preview(false),
         }
     }
 }
@@ -1197,6 +1193,14 @@ impl RowActions {
 
     /// The footer: Enter first, then each available action.
     pub fn footer(&self) -> String {
+        let mut parts = self.labels();
+        parts.push("/ Filter".into());
+        parts.push(if self.open.is_some() { "v Change view · r Refresh · ? Help" } else { "Esc Back" }.into());
+        parts.join(" · ")
+    }
+
+    /// The key labels of the actions that work, without the screen's own keys.
+    pub fn labels(&self) -> Vec<String> {
         let mut parts = vec![self.enter_label()];
         if self.open.is_none() {
             let enter = self.enter().ok();
@@ -1222,9 +1226,20 @@ impl RowActions {
                 }
             }
         }
-        parts.push("/ Filter".into());
-        parts.push(if self.open.is_some() { "v Change view · r Refresh · ? Help" } else { "Esc Back" }.into());
-        parts.join(" · ")
+        parts
+    }
+
+    /// The action a letter key picks; `None` when the key is not an action key.
+    pub fn for_key(self, c: char) -> Option<Result<RowAction, String>> {
+        Some(match c {
+            'p' => self.start,
+            's' | 'u' => self.stop,
+            'S' => self.stop_service,
+            'T' => self.restart,
+            'i' => self.inspect,
+            'l' => self.logs,
+            _ => return None,
+        })
     }
 }
 

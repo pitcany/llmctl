@@ -288,7 +288,47 @@ impl App {
         })
     }
 
+    /// The selected Serving model as an Engines model row, so both screens share `row_actions`.
+    pub fn serving_model_row(&self) -> Option<hosts::HostRow<'_>> {
+        let rows = self.serving_rows();
+        let Some(ServingRow::Model { host, service, id, state }) =
+            rows.into_iter().filter(|r| r.key().is_some()).nth(self.serving_sel)
+        else {
+            return None;
+        };
+        let owner = self.workload_rows().into_iter().find(|w| w.host == host && w.workload.name == service)?;
+        let list = self.service_models.get(host).and_then(|m| m.get(service));
+        Some(hosts::HostRow::Model(hosts::EngineModelRow {
+            host,
+            id: id.to_string(),
+            variant: None,
+            state: if state == "loaded" { "Loaded" } else { "Serving" },
+            state_detail: None,
+            engine: hosts::engine_family(hosts::engine_kind(owner.workload)).to_string(),
+            owner: Some(owner),
+            preset: None,
+            evidence: hosts::ModelEvidence::Service,
+            lane_engine: None,
+            supports_load: list.is_some_and(|l| l.supports_load),
+            supports_unload: list.is_some_and(|l| l.supports_unload),
+        }))
+    }
+
     pub(super) fn serving_key(&mut self, key: KeyCode, now: Instant) -> Vec<Request> {
+        if let KeyCode::Char(c @ ('s' | 'u' | 'S' | 'T' | 'l')) = key {
+            let action = match self.serving_model_row() {
+                Some(row) => self.row_actions(&row).for_key(c),
+                None => Some(Err("select a model first".into())),
+            };
+            return match action {
+                Some(Ok(a)) => self.run_action(a, now),
+                Some(Err(reason)) => {
+                    self.message = Some(reason);
+                    Vec::new()
+                }
+                None => Vec::new(),
+            };
+        }
         let rows = self.serving_rows();
         let entries: Vec<_> = rows.iter().filter(|row| row.key().is_some()).collect();
         let count = entries.len();

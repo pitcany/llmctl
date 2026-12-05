@@ -608,3 +608,33 @@ fn digits_switch_screens_letters_still_work_and_filters_keep_digits() {
     let top: String = term.backend().buffer().content()[..80].iter().map(|c| c.symbol()).collect();
     assert!(top.contains("1-8 screens"), "narrow header: {top}");
 }
+
+/// M6: Enter on a catalog record with one launch target opens the start preview on Catalog.
+#[test]
+fn catalog_enter_previews_the_start_and_esc_stays_on_catalog() {
+    use llmctl_tui::app::Request;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::Instant;
+
+    let mut app = base_app();
+    app.read_only = false;
+    let llmctl_tui::fleet::HostObservation::Fresh(status) = &mut app.hosts[0].observation else { panic!("fresh") };
+    let w = &mut status.workloads[0];
+    w.process = "Stopped".into();
+    w.readiness = "NotReady".into();
+    w.served_model = None;
+    w.served_model_verified = false;
+    let configured = w.model.clone();
+    app.screen = Screen::Catalog;
+    app.catalog[0].result.as_mut().unwrap().models[1].name = configured;
+    app.catalog_sel = 1;
+    assert!(render(&app, 132, 42).contains("Enter Start… · service vllm-engine"), "{}", render(&app, 132, 42));
+    let now = Instant::now();
+    let reqs = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
+    // The record's launch target is the preset linked to vllm-engine.
+    assert!(matches!(reqs.as_slice(), [Request::PresetPlan { alias, .. }] if alias == "qwen38-unc"), "{reqs:?}");
+    assert!(app.modal.is_some());
+    app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
+    assert!(app.modal.is_none());
+    assert_eq!(app.screen, Screen::Catalog);
+}

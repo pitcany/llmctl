@@ -89,7 +89,7 @@ fn quality_is_searchable_and_the_host_picker_names_the_launch_service() {
     assert!(render(&app, 80, 25).contains(&format!("{id} · Quality")));
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.browse, Browse::Hosts(id.into()));
-    assert!(render(&app, 80, 25).contains("workstation · service flash · Available · service stopped · Preview switch"));
+    assert!(render(&app, 80, 25).contains("workstation · service flash · Available · service stopped · Start…"));
     assert!(matches!(press(&mut app, KeyCode::Enter).as_slice(),
         [Request::Plan { host, workload, .. }] if host == "workstation" && workload == "flash"));
 }

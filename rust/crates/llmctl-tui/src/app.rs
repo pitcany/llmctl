@@ -1037,7 +1037,7 @@ impl App {
                 Vec::new()
             }
             // On Engines `l` is the logs of the selected row.
-            KeyCode::Char(c) if Screen::from_key(c).is_some() && !(c == 'l' && self.screen == Screen::Hosts) => {
+            KeyCode::Char(c) if Screen::from_key(c).is_some() && !(c == 'l' && matches!(self.screen, Screen::Hosts | Screen::Serving)) => {
                 self.message = None;
                 self.screen = Screen::from_key(c).expect("checked");
                 // Show what is there at once; ask for fresh data on entry.
@@ -1250,16 +1250,16 @@ impl App {
                     (KeyCode::Char('D'), Picked::Model { .. }) => self.confirm_model_write(false),
                     // A scan with `add` false is a read: allowed even
                     // read-only (`R`, which records, stays off).
-                    (KeyCode::Char('s'), Picked::Model { host, .. })
-                    | (KeyCode::Char('s'), Picked::ReadOnly { host })
-                    | (KeyCode::Char('s'), Picked::Found { host, .. }) => {
+                    (KeyCode::Char('F'), Picked::Model { host, .. })
+                    | (KeyCode::Char('F'), Picked::ReadOnly { host })
+                    | (KeyCode::Char('F'), Picked::Found { host, .. }) => {
                         self.message = Some(format!("{host}: scanning the stores…"));
                         vec![Request::ModelScan { host }]
                     }
                     // No row to pick a host from (an empty catalog, no scan
                     // yet): scan every host that answers, or `R` could
                     // never be reached.
-                    (KeyCode::Char('s'), Picked::None) => {
+                    (KeyCode::Char('F'), Picked::None) => {
                         let live: Vec<String> = self
                             .hosts
                             .iter()
@@ -1277,7 +1277,7 @@ impl App {
                         self.confirm_model_add(&host, &found, stale)
                     }
                     (KeyCode::Char('R'), _) => {
-                        self.message = Some("R records a scanned weight; s scans first".into());
+                        self.message = Some("R records a scanned weight; F scans first".into());
                         Vec::new()
                     }
                     _ => Vec::new(),

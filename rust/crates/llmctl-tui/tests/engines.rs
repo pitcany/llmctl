@@ -125,7 +125,7 @@ fn fleet() -> Fleet {
     let mut mbp2_target = target(mbp2_fake.clone(), false);
     mbp2_target.cache_path = Some(cache);
 
-    let mut r = llmctl_tui::Runner::new(
+    let r = llmctl_tui::Runner::new(
         vec![target(ws_fake.clone(), true), target(m5_fake.clone(), false), mbp2_target],
         &llmctl_tui::Options { read_only: false, timeout: Duration::from_millis(250) },
         Terminal::new(TestBackend::new(132, 42)).unwrap(),

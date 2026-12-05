@@ -169,3 +169,84 @@ fn every_screen_uses_the_five_state_labels() {
         }
     }
 }
+
+/// Workstation with a serving vLLM and a running Ollama that has one model loaded.
+fn serving_app(read_only: bool) -> App {
+    let mut app = App::new(vec!["workstation".into()], read_only);
+    let mut status = workstation_status();
+    let mut vllm = workload("vllm-engine", "Running", "Ready", "running", Some("qwen3.8-27b"));
+    vllm.engine_kind = Some("vllm".into());
+    vllm.model = "qwen3.8-27b".into();
+    let mut ollama = workload("ollama-gpu1", "Running", "Ready", "running", None);
+    ollama.engine_kind = Some("ollama".into());
+    status.workloads = vec![vllm, ollama];
+    app.on_msg(Msg::Hosts(vec![snapshot("workstation", status, true)]), Instant::now());
+    app.screen = Screen::Serving; // the app keeps model lists only on Serving and Run
+    let list = llmctl_tui::app::hosts::ModelList {
+        available: vec!["llama3:8b".into(), "qwen3:4b".into()],
+        loaded: Some(vec!["llama3:8b".into()]),
+        supports_load: true,
+        supports_unload: true,
+        lane_engines: Default::default(),
+    };
+    app.on_msg(Msg::ServiceModels { host: "workstation".into(), models: [("ollama-gpu1".into(), list)].into() }, Instant::now());
+    app
+}
+
+fn select_serving(app: &mut App, id: &str) {
+    press(app, KeyCode::Char('2'));
+    for _ in 0..10 {
+        if matches!(app.serving_model_row(), Some(HostRow::Model(m)) if m.id == id) {
+            return;
+        }
+        press(app, KeyCode::Down);
+    }
+    panic!("no serving row {id}");
+}
+
+/// M6: s, S, T and l on Serving act as on the Engines row of the same model.
+#[test]
+fn serving_rows_stop_restart_and_show_logs_like_engines() {
+    let mut app = serving_app(false);
+    select_serving(&mut app, "qwen3.8-27b");
+    assert!(render(&app, 132, 30).contains("s Stop… · T Restart… · l Logs"), "{}", render(&app, 132, 30));
+    let reqs = press(&mut app, KeyCode::Char('s'));
+    assert!(matches!(reqs.as_slice(), [Request::Plan { kind: OpKind::Stop, workload, .. }] if workload == "vllm-engine"), "{reqs:?}");
+    app.modal = None;
+    let reqs = press(&mut app, KeyCode::Char('T'));
+    assert!(matches!(reqs.as_slice(), [Request::Plan { kind: OpKind::Restart, .. }]), "{reqs:?}");
+    app.modal = None;
+    press(&mut app, KeyCode::Char('l'));
+    assert_eq!(app.screen, Screen::Logs);
+
+    // Ollama: s unloads the one model behind a confirm box, S stops the service.
+    let mut app = serving_app(false);
+    select_serving(&mut app, "llama3:8b");
+    press(&mut app, KeyCode::Char('s'));
+    assert!(matches!(&app.modal, Some(Modal::Confirm { .. })), "{:?}", app.modal);
+    app.modal = None;
+    let reqs = press(&mut app, KeyCode::Char('S'));
+    assert!(matches!(reqs.as_slice(), [Request::Plan { kind: OpKind::Stop, workload, .. }] if workload == "ollama-gpu1"), "{reqs:?}");
+
+    // Read-only: no write, the reason is shown.
+    let mut app = serving_app(true);
+    select_serving(&mut app, "qwen3.8-27b");
+    assert!(press(&mut app, KeyCode::Char('s')).is_empty());
+    assert!(app.modal.is_none() && app.message.as_deref().is_some_and(|m| m.contains("read-only")));
+}
+
+/// M6: the Run host picker starts and stops through the same table.
+#[test]
+fn run_host_picker_loads_a_model_server_model() {
+    let mut app = serving_app(false);
+    press(&mut app, KeyCode::Char('3'));
+    app.browse = llmctl_tui::search::Browse::Hosts("qwen3:4b".into());
+    app.model_sel = 0;
+    assert!(render(&app, 132, 30).contains("Start…"), "{}", render(&app, 132, 30));
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(&app.modal, Some(Modal::Confirm { .. })), "{:?}", app.modal);
+    app.modal = None;
+    app.browse = llmctl_tui::search::Browse::Hosts("qwen3.8-27b".into());
+    let reqs = press(&mut app, KeyCode::Char('s'));
+    assert!(matches!(reqs.as_slice(), [Request::Plan { kind: OpKind::Stop, workload, .. }] if workload == "vllm-engine"), "{reqs:?}");
+}

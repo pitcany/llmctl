@@ -221,6 +221,34 @@ impl App {
         names
     }
 
+    /// A Run host-picker target as an Engines model row, so Run shares `row_actions`.
+    pub(crate) fn target_row<'a>(&'a self, t: &Target) -> Option<crate::app::hosts::HostRow<'a>> {
+        use crate::app::hosts;
+        let owner = self.workload_rows().into_iter().find(|w| w.host == t.host && Some(&w.workload.name) == t.workload.as_ref())?;
+        let list = self.service_models.get(&t.host).and_then(|m| m.get(&owner.workload.name));
+        let state = match t.state.split(" · ").next() {
+            Some("Serving") => "Serving",
+            Some("Loaded") => "Loaded",
+            Some("Available") => "Available",
+            Some("Needs setup") => "Needs setup",
+            _ => "Unknown",
+        };
+        Some(hosts::HostRow::Model(hosts::EngineModelRow {
+            host: owner.host,
+            id: t.model.clone(),
+            variant: None,
+            state,
+            state_detail: t.state.split_once(" · ").map(|(_, d)| d.to_string()),
+            engine: hosts::engine_family(engine_kind(owner.workload)).to_string(),
+            owner: Some(owner),
+            preset: t.preset.then(|| t.name.clone()),
+            evidence: hosts::ModelEvidence::Service,
+            lane_engine: None,
+            supports_load: list.is_some_and(|l| l.supports_load),
+            supports_unload: list.is_some_and(|l| l.supports_unload),
+        }))
+    }
+
     pub fn variant_hosts(&self, model: &str) -> Vec<Target> {
         self.targets()
             .into_iter()

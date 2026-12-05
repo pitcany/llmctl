@@ -637,7 +637,7 @@ async fn the_catalog_screen_lists_scans_and_writes_behind_confirmations() {
     settle(&mut r, T, "disabled", |r| r.app.message.as_deref().is_some_and(|m| m.contains("disabled"))).await;
     assert!(fake.calls().iter().any(|c| c == "model-enable m-qwen3-coder:30b false"));
 
-    // s scans (a read), the found weight becomes a row, a records it.
+    // F scans (a read), the found weight becomes a row, R records it.
     fake.scan_found.lock().unwrap().push(llmctl_client::catalog::ScanFound {
         store: "hf-cache".into(),
         engine: "vllm".into(),
@@ -645,7 +645,12 @@ async fn the_catalog_screen_lists_scans_and_writes_behind_confirmations() {
         path: "~/models/maya-m".into(),
         record: None,
     });
+    // s is no longer scan (M6): it sends nothing here.
+    let before = fake.calls().len();
     r.step(key('s')).unwrap();
+    for _ in 0..5 { r.step(None).unwrap(); tokio::time::sleep(Duration::from_millis(10)).await; }
+    assert!(fake.calls()[before..].iter().all(|c| !c.contains("scan")), "{:?}", fake.calls());
+    r.step(key('F')).unwrap();
     settle(&mut r, T, "rescan", |r| r.app.message.as_deref().is_some_and(|m| m.contains("1 not cataloged"))).await;
     let text = screen_text(&r);
     assert!(text.contains("Maya-M"), "{text}");
