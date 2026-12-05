@@ -174,6 +174,11 @@ impl Worker {
                     .await;
                 self.send(Msg::Audit(res));
             }
+            Request::TestPrompt { route } => {
+                // Long limit: a cold answer can take a while; the footer waits.
+                let result = crate::gateway::test_prompt(route.clone(), Duration::from_secs(120)).await;
+                self.send(Msg::TestPrompt { route, result });
+            }
             Request::RefreshVram { hosts } => {
                 let mut tasks = Vec::new();
                 for host in hosts {

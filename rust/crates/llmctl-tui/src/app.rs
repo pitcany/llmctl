@@ -195,6 +195,8 @@ pub enum Request {
     RefreshGpu { hosts: Vec<(String, Vec<String>)> },
     /// Free VRAM and measured use per host, for the Engines fit line.
     RefreshVram { hosts: Vec<String> },
+    /// One chat request to a gateway route (Inspect, `t`).
+    TestPrompt { route: String },
     Logs { gen: u64, target: LogTarget, cursor: Option<String> },
     /// The plan preview (read-only on the agent). `profile`: a preset's
     /// resolved router profile env, applied by the run.
@@ -311,6 +313,7 @@ pub enum Msg {
     Audit(Vec<HostResult<Vec<AuditFinding>>>),
     Gpu(Vec<HostGpu>),
     Vram(Vec<(String, Result<VramResponse, String>)>),
+    TestPrompt { route: String, result: Result<crate::gateway::TestReply, String> },
     Logs { gen: u64, target: LogTarget, result: Result<LogPage, ApiErr> },
     Planned { generation: u64, host: String, kind: OpKind, workload: String, result: Result<PlanResponse, ApiErr> },
     /// The admit landed (`replayed` = an earlier admit with the same key)
@@ -1558,6 +1561,33 @@ impl App {
                 self.modal = Some(m);
                 Vec::new()
             }
+            Some(m @ Modal::ModelInfo { .. }) if key.code == KeyCode::Char('t') => {
+                let Modal::ModelInfo { model, host, service } = &m else { unreachable!() };
+                let route = crate::gateway::route_for(&self.gateway_routes, host, model).map(|r| r.name.clone());
+                let state = self.inspected_state(host, service, model).unwrap_or_else(|| "unknown".into());
+                match route {
+                    None => {
+                        self.message = Some(format!("no gateway route serves {model} on {host}; nothing to test"));
+                        self.modal = Some(m);
+                    }
+                    // A request for a model that is not loaded makes the router load it.
+                    Some(_) if !(state.starts_with("Serving") || state.starts_with("Loaded")) => {
+                        self.message = Some(format!("test needs a running model ({state}): start it first"));
+                        self.modal = Some(m);
+                    }
+                    Some(route) => {
+                        let lines = vec![
+                            format!("Send one chat request to gateway model {route}?"),
+                            format!("It serves {model} on {host}."),
+                            format!("Question: {} · at most 64 tokens · no fallback", crate::gateway::TEST_QUESTION),
+                            "The answer and tok/s show in the footer.".into(),
+                        ];
+                        self.clear_serving_metrics();
+                        self.modal = Some(Modal::Confirm { title: "Test prompt".into(), lines, on_yes: Request::TestPrompt { route } });
+                    }
+                }
+                Vec::new()
+            }
             Some(m @ Modal::ModelInfo { .. }) => {
                 if no || key.code == KeyCode::Enter {
                     self.clear_serving_metrics();
@@ -2006,6 +2036,13 @@ impl App {
             Msg::Vram(per_host) => {
                 self.vram_pace.finish();
                 self.vram = per_host.into_iter().collect();
+                Vec::new()
+            }
+            Msg::TestPrompt { route, result } => {
+                self.message = Some(match result {
+                    Ok(r) => r.summary(&route),
+                    Err(e) => format!("test {route}: {e}"),
+                });
                 Vec::new()
             }
             Msg::Logs { gen, target, result } => {

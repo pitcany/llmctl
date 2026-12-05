@@ -276,6 +276,38 @@ fn inspect_shows_and_copies_the_gateway_route() {
     assert!(app.clipboard.is_none() && app.message.as_deref().is_some_and(|m| m.contains("nothing copied")));
 }
 
+/// Inspect `t`: a confirm box first, then one gateway request; the footer shows answer and tok/s.
+#[test]
+fn inspect_test_prompt_confirms_then_reports_tok_s() {
+    let mut app = serving_app(false);
+    app.gateway_routes = llmctl_tui::gateway::parse_routes(
+        "model_list:\n  - model_name: big\n    litellm_params: {model: openai/qwen3.8-27b}\n",
+    );
+    select_serving(&mut app, "qwen3.8-27b");
+    press(&mut app, KeyCode::Enter);
+    assert!(render(&app, 132, 30).contains("t Test prompt"));
+    assert!(press(&mut app, KeyCode::Char('t')).is_empty(), "nothing sent before the confirm");
+    let text = render(&app, 132, 30);
+    assert!(text.contains("Send one chat request to gateway model big?") && text.contains("no fallback"), "{text}");
+    let sent = press(&mut app, KeyCode::Char('y'));
+    assert!(matches!(sent.as_slice(), [Request::TestPrompt { route }] if route == "big"), "{sent:?}");
+    let reply = llmctl_tui::gateway::TestReply { answer: "OK".into(), tokens: Some(3), secs: 0.25 };
+    app.on_msg(Msg::TestPrompt { route: "big".into(), result: Ok(reply) }, Instant::now());
+    assert_eq!(app.message.as_deref(), Some("test big: “OK” · 3 tokens in 0.25 s · 12.0 tok/s end to end"));
+    app.on_msg(Msg::TestPrompt { route: "big".into(), result: Err("HTTP 401: no key".into()) }, Instant::now());
+    assert_eq!(app.message.as_deref(), Some("test big: HTTP 401: no key"));
+
+    // Esc on the confirm sends nothing; no route, no test.
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('t'));
+    assert!(press(&mut app, KeyCode::Esc).is_empty());
+    select_serving(&mut app, "llama3:8b");
+    press(&mut app, KeyCode::Enter);
+    assert!(press(&mut app, KeyCode::Char('t')).is_empty());
+    assert!(app.message.as_deref().is_some_and(|m| m.contains("nothing to test")), "{:?}", app.message);
+    assert!(matches!(app.modal, Some(Modal::ModelInfo { .. })));
+}
+
 /// The detail panel shows measured (or estimated) VRAM beside the free VRAM now.
 #[test]
 fn engines_detail_shows_the_vram_fit_line() {

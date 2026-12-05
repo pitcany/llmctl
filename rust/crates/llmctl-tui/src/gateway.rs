@@ -65,9 +65,112 @@ pub fn osc52(text: &str) -> String {
     format!("\x1b]52;c;{b64}\x07")
 }
 
+/// The question a test prompt sends: short, so the answer costs a few tokens.
+pub const TEST_QUESTION: &str = "Reply with just OK.";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestReply {
+    pub answer: String,
+    pub tokens: Option<u64>,
+    pub secs: f64,
+}
+
+impl TestReply {
+    /// One line for the footer: the answer, tokens and end-to-end speed.
+    pub fn summary(&self, route: &str) -> String {
+        let answer = if self.answer.trim().is_empty() { "(no text)".to_string() } else { format!("“{}”", self.answer.trim()) };
+        match self.tokens {
+            Some(n) if self.secs > 0.0 => format!(
+                "test {route}: {answer} · {n} tokens in {:.2} s · {:.1} tok/s end to end",
+                self.secs,
+                n as f64 / self.secs
+            ),
+            _ => format!("test {route}: {answer} · {:.2} s · no token count", self.secs),
+        }
+    }
+}
+
+pub fn test_body(route: &str) -> String {
+    serde_json::json!({
+        "model": route,
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": TEST_QUESTION}],
+        // A fallback would answer from another model and hide a failure.
+        "disable_fallbacks": true,
+    })
+    .to_string()
+}
+
+/// Read an OpenAI chat reply, or the gateway's error.
+pub fn parse_reply(status: u16, body: &[u8], secs: f64) -> Result<TestReply, String> {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    if status != 200 {
+        let why = v
+            .pointer("/error/message")
+            .and_then(|m| m.as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| String::from_utf8_lossy(body).chars().take(160).collect());
+        return Err(format!("HTTP {status}: {}", why.lines().next().unwrap_or("")));
+    }
+    let msg = v.pointer("/choices/0/message").ok_or("the reply has no choices[0].message")?;
+    let answer = msg.get("content").and_then(|c| c.as_str()).unwrap_or("").to_owned();
+    let tokens = v.pointer("/usage/completion_tokens").and_then(|n| n.as_u64());
+    Ok(TestReply { answer, tokens, secs })
+}
+
+/// Send one test prompt for `route` to the local gateway.
+// shortcut: plain HTTP to 127.0.0.1:4000 only; upgrade if GATEWAY ever moves or needs TLS.
+pub async fn test_prompt(route: String, limit: std::time::Duration) -> Result<TestReply, String> {
+    use http_body_util::{BodyExt, Full, Limited};
+    use hyper::body::Bytes;
+    let started = std::time::Instant::now();
+    let call = async {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", 4000))
+            .await
+            .map_err(|e| format!("gateway {GATEWAY} does not answer: {e}"))?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .map_err(|e| format!("gateway handshake failed: {e}"))?;
+        let conn = tokio::spawn(conn);
+        let mut req = hyper::Request::post("/v1/chat/completions")
+            .header(hyper::header::HOST, "127.0.0.1:4000")
+            .header(hyper::header::CONTENT_TYPE, "application/json");
+        if let Ok(key) = std::env::var("LLM_GATEWAY_KEY") {
+            req = req.header(hyper::header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+        let req = req.body(Full::new(Bytes::from(test_body(&route)))).map_err(|e| e.to_string())?;
+        let resp = sender.send_request(req).await.map_err(|e| format!("gateway request failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = Limited::new(resp.into_body(), 1 << 20)
+            .collect()
+            .await
+            .map_err(|e| format!("gateway reply unreadable: {e}"))?
+            .to_bytes();
+        conn.abort();
+        parse_reply(status, &body, started.elapsed().as_secs_f64())
+    };
+    tokio::time::timeout(limit, call)
+        .await
+        .unwrap_or_else(|_| Err(format!("no answer within {} s", limit.as_secs())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_reply_reads_answer_tokens_and_errors() {
+        let ok = br#"{"choices":[{"message":{"content":"OK"}}],"usage":{"completion_tokens":2}}"#;
+        let r = parse_reply(200, ok, 0.5).unwrap();
+        assert_eq!(r, TestReply { answer: "OK".into(), tokens: Some(2), secs: 0.5 });
+        assert_eq!(r.summary("fast"), "test fast: “OK” · 2 tokens in 0.50 s · 4.0 tok/s end to end");
+        let err = br#"{"error":{"message":"Invalid model name\nmore"}}"#;
+        assert_eq!(parse_reply(400, err, 0.1).unwrap_err(), "HTTP 400: Invalid model name");
+        assert_eq!(parse_reply(502, b"bad gateway", 0.1).unwrap_err(), "HTTP 502: bad gateway");
+        let thinking = br#"{"choices":[{"message":{"content":null}}],"usage":{"completion_tokens":64}}"#;
+        assert!(parse_reply(200, thinking, 1.0).unwrap().summary("x").starts_with("test x: (no text) · 64 tokens"));
+        assert!(test_body("fast").contains("\"disable_fallbacks\":true"));
+    }
 
     #[test]
     fn routes_match_by_host_and_upstream() {
@@ -85,5 +188,17 @@ mod tests {
         assert_eq!(osc52("Man"), "\x1b]52;c;TWFu\x07");
         assert_eq!(osc52("Ma"), "\x1b]52;c;TWE=\x07");
         assert_eq!(osc52("M"), "\x1b]52;c;TQ==\x07");
+    }
+}
+
+#[cfg(test)]
+mod live {
+    // Manual: cargo test -p llmctl-tui --lib live -- --ignored (sends one request to the local gateway).
+    #[tokio::test]
+    #[ignore]
+    async fn live_test_prompt() {
+        let r = super::test_prompt("local-loaded".into(), std::time::Duration::from_secs(60)).await;
+        println!("{r:?}");
+        assert!(r.is_ok(), "{r:?}");
     }
 }

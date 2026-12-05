@@ -69,7 +69,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 Modal::Progress { state: Progress::Observed { .. }, .. } => "v execution details / summary · PgUp/PgDn scroll · Esc close",
                 Modal::AuditDetail { .. } => "PgUp/PgDn scroll · Esc back",
                 Modal::ModelInfo { model, host, .. } if crate::gateway::route_for(&app.gateway_routes, host, model).is_some() =>
-                    "c Copy curl line · Esc back",
+                    "c Copy curl line · t Test prompt · Esc back",
                 _ => "Esc back",
             };
             f.render_widget(Paragraph::new(Line::styled(hint, DIM)), Rect { y: area.bottom().saturating_sub(1), height: 1, ..area });
