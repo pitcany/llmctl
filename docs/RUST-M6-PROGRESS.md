@@ -2,6 +2,47 @@
 
 Work log for [RUST-M6-PLAN.md](RUST-M6-PLAN.md). Newest status first.
 
+**Status 2026-12-05, 12:30:** **M6g exit record (assembled by Ramanujan at the
+owner's request; the daily one-line log of M6g step 1 was never started — this
+is the first in-window record entry).** Full `audit --all --unexplained` run
+today on all three hosts:
+
+- **mbp2: 0 unexplained foreign writes** — clean for the whole window.
+- **m5: 8 total, 2 in-window** — both 2026-12-03 00:09:54 (ollama pid change;
+  llama-swap lane set `flash-m5` → `mimo9b-m5,qwen35b-m5`). Pre-window rows
+  (11-22, 11-23) don't count.
+- **workstation: 29 total, 4 in-window** — 2026-11-29 14:02:16 (flash pid
+  change, restart); 2026-12-03 01:18:28 ×3 (flash stopped, ollama pid change,
+  vllm-engine started). The 2026-11-28 19:31 `m6f-drill` row is the documented
+  planned M6f drill finding. Pre-window rows (≤11-26) don't count.
+
+Attribution (inference from timing + vault records, flagged as such): the
+2026-12-03 cluster on m5 and workstation is the Qwen4 lane-adoption evening
+(fleet lane changes: M5 llama-swap lanes, desktop flash→vllm), executed
+through legacy/direct paths rather than llmctl-next. Notably the 2026-12-04
+qwen4-35b adoption work itself (`cd10008` lane-switch proof) left **zero**
+foreign writes — real operations went through llmctl-next cleanly. The
+2026-11-29 flash restart is unattributed.
+
+**Verdict by the plan's rule (decision 12: a day counts only with zero
+unexplained foreign writes on all hosts; a bad day restarts the count after
+the cause is fixed): the 2026-11-28 → 2026-12-05 window did NOT pass.** Bad
+days: 2026-11-29 (workstation) and 2026-12-03 (workstation + m5). Days since
+the last bad day: 2026-12-04 and 2026-12-05 so far are clean. Options for the
+owner at the exit-checklist walkthrough:
+
+1. **Restart the count from 2026-12-04** (cause = lane maintenance through
+   legacy tooling; "fixed" = the 12-04 work already demonstrating the
+   llmctl-next path). New window matures ~2026-12-11.
+2. Accept 2026-12-03 as explained owner action (still a foreign write by the
+   audit's definition) and restart from 2026-12-04 anyway — same date, since
+   11-29 remains unexplained.
+3. Investigate the 2026-11-29 flash restart first if it matters.
+
+M7 (rename `llmctl-next-m4a` → `llmctl-next`, 5 files + alias) stays gated on
+the owner's exit decision. No config, units or engines were touched to
+produce this record; audits are read-only.
+
 **Status 2026-11-28, night:** **M6f done** (owner: "Do M6f"). The cutover
 state is on, in the order mbp2, m5, workstation. Per host: signature
 "before" = "after" = the agent record (mbp2 `sha256:882624d7…`, m5
