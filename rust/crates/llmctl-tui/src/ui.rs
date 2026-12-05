@@ -308,6 +308,15 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
             )
         }
         (Some(kind), _) => format!(" Engines · {} · Models ", engine_label(kind)),
+        (None, _) if app.open_host.is_some() => {
+            let host = app.open_host.as_deref().unwrap_or("");
+            if app.engine_query.is_empty() && !app.editing {
+                format!(" Engines · {host} · All models ")
+            } else {
+                format!(" Engines · {host} · filter: {}{} ", app.engine_query, if app.editing { "█" } else { "" })
+            }
+        }
+        (None, _) if app.engines_by_host => " Engines · By host ".into(),
         (None, Some(HostRow::Engine { kind, .. })) => {
             format!(" Engines · {} · Selected engine ", engine_label(kind))
         }
@@ -317,8 +326,21 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
     let mut highlight = None;
     if app.hosts.is_empty() {
         items.push(ListItem::new("asking the agents…"));
-    } else if app.open_engine.is_none() {
+    } else if app.open_engine.is_none() && app.open_host.is_none() {
         for (n, row) in rows.iter().enumerate() {
+            if let HostRow::Host { name, stale, engines, services, running } = row {
+                if n == app.hosts_sel {
+                    highlight = Some(items.len());
+                }
+                let marker = if n == app.hosts_sel { "→ ▸" } else { "  ▸" };
+                let text = if *stale {
+                    format!("{marker} {name}   does not answer · live models unknown")
+                } else {
+                    format!("{marker} {name}   {engines} engines · {services} services · {running} running")
+                };
+                items.push(ListItem::new(Line::styled(text, if *stale { STALE } else { Style::default() })));
+                continue;
+            }
             if n == app.hosts_sel {
                 highlight = Some(items.len());
             }
@@ -378,7 +400,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                 highlight = Some(items.len());
             }
             match row {
-                HostRow::Engine { .. } => {}
+                HostRow::Engine { .. } | HostRow::Host { .. } => {}
                 HostRow::Model(m) => {
                     let is_router = m
                         .owner
@@ -401,6 +423,8 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                         Some(d) => format!("{} ({d})", m.state),
                         None => m.state.to_string(),
                     };
+                    // By host the host is in the title; name the engine instead.
+                    let place = if app.open_host.is_some() { engine_label(&m.engine) } else { m.host };
                     let svc_suffix = match &m.owner {
                         Some(w) if is_swap => match &m.lane_engine {
                             Some(eng) => format!(" · manager {} ({})", w.workload.name, engine_label(eng)),
@@ -412,13 +436,13 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                     if is_router {
                         items.push(ListItem::new(format!(
                             "    {} · {} · {}",
-                            title_line, m.host, state_text
+                            title_line, place, state_text
                         )));
                     } else {
                         items.push(ListItem::new(vec![
                             Line::raw(format!("  {title_line}")),
                             Line::styled(
-                                format!("    {} · {state_text}{svc_suffix}", m.host),
+                                format!("    {place} · {state_text}{svc_suffix}"),
                                 if m.state == "Unknown" { STALE } else { DIM },
                             ),
                         ]));
@@ -485,10 +509,14 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
             }
         }
         // Surface offline hosts and unavailable catalogs for this engine without hiding reachable hosts.
-        for host_name in app.engine_hosts(open_kind) {
+        let note_hosts = match &app.open_host {
+            Some(h) => vec![h.as_str()],
+            None => app.engine_hosts(open_kind),
+        };
+        for host_name in note_hosts {
             if app.host_stale(host_name) {
                 items.push(ListItem::new(Line::styled(
-                    format!("  {host_name} STALE · offline — live models unknown"),
+                    format!("  {host_name} does not answer · live models unknown"),
                     STALE,
                 )));
             } else if app

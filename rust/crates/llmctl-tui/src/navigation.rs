@@ -30,7 +30,7 @@ impl App {
             });
         }
         match key {
-            KeyCode::Char('/') if self.screen == Screen::Hosts && self.open_engine.is_some() => {
+            KeyCode::Char('/') if self.screen == Screen::Hosts && (self.open_engine.is_some() || self.open_host.is_some()) => {
                 self.engine_query.clear();
                 self.hosts_sel = 0;
                 self.message = None;

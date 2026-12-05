@@ -141,11 +141,15 @@ pub struct EngineModelRow<'a> {
     pub preset: Option<String>,
     pub evidence: ModelEvidence,
     pub lane_engine: Option<String>,
+    /// Engine family this row was listed under.
+    pub engine: String,
     pub supports_load: bool,
     pub supports_unload: bool,
 }
 
 #[derive(Debug)]
+// Rows are rebuilt per frame and never stored; boxing buys nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum HostRow<'a> {
     Engine {
         kind: &'a str,
@@ -156,12 +160,15 @@ pub enum HostRow<'a> {
     },
     Service(WorkloadRow<'a>),
     Model(EngineModelRow<'a>),
+    /// By-host top level: one enrolled host.
+    Host { name: &'a str, stale: bool, engines: usize, services: usize, running: usize },
 }
 
 impl<'a> HostRow<'a> {
     pub fn key(&self) -> (String, u8, String, Option<String>, Option<String>) {
         match self {
             Self::Engine { kind, .. } => (String::new(), 0, (*kind).to_string(), None, None),
+            Self::Host { name, .. } => ((*name).to_string(), 0, String::new(), None, None),
             Self::Service(row) => (row.host.to_owned(), 1, row.workload.name.clone(), None, None),
             Self::Model(m) => {
                 let discriminator = match &m.evidence {
@@ -229,6 +236,12 @@ impl App {
         if let Some(kind) = &self.open_engine {
             return self.engine_model_rows(kind);
         }
+        if let Some(host) = &self.open_host {
+            return self.host_model_rows(host);
+        }
+        if self.engines_by_host {
+            return self.host_summary_rows();
+        }
         let mut rows: Vec<HostRow<'_>> = Vec::new();
         let mut groups: BTreeMap<&str, usize> = BTreeMap::new();
         for row in self.workload_rows() {
@@ -271,6 +284,57 @@ impl App {
                 }
             }
         }
+        rows
+    }
+
+    /// Engine families with a workload on `host`, in fleet order.
+    pub fn host_kinds(&self, host: &str) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for row in self.workload_rows().into_iter().filter(|r| r.host == host) {
+            let kind = engine_family(engine_kind(row.workload));
+            if !out.contains(&kind) {
+                out.push(kind);
+            }
+        }
+        out
+    }
+
+    fn host_summary_rows(&self) -> Vec<HostRow<'_>> {
+        self.hosts
+            .iter()
+            .map(|h| {
+                let rows: Vec<_> = self.workload_rows().into_iter().filter(|r| r.host == h.name).collect();
+                HostRow::Host {
+                    name: &h.name,
+                    stale: self.host_stale(&h.name),
+                    engines: self.host_kinds(&h.name).len(),
+                    services: rows.len(),
+                    running: rows.iter().filter(|r| r.workload.process.eq_ignore_ascii_case("running")).count(),
+                }
+            })
+            .collect()
+    }
+
+    /// Every model of one host across its engines: running first, then startable, then the rest.
+    fn host_model_rows<'a>(&'a self, host: &str) -> Vec<HostRow<'a>> {
+        let mut rows: Vec<HostRow<'a>> = Vec::new();
+        for kind in self.host_kinds(host) {
+            rows.extend(self.engine_model_rows(kind).into_iter().filter(|r| match r {
+                HostRow::Model(m) => m.host == host,
+                HostRow::Service(w) => w.host == host,
+                _ => false,
+            }));
+        }
+        let rank = |r: &HostRow| match r {
+            HostRow::Model(m) => match m.state {
+                "Serving" | "Loaded" => 0,
+                "Available" => 1,
+                "Needs setup" => 2,
+                _ => 3,
+            },
+            _ => 4,
+        };
+        rows.sort_by_key(rank);
         rows
     }
 
@@ -489,6 +553,7 @@ impl App {
                         preset: None,
                         evidence: ModelEvidence::Service,
                         lane_engine: None,
+                        engine: kind.to_string(),
                         supports_load: false,
                         supports_unload: false,
                     }));
@@ -547,6 +612,7 @@ impl App {
                         preset: None,
                         evidence: ModelEvidence::Service,
                         lane_engine,
+                        engine: kind.to_string(),
                         supports_load: models.supports_load || service_kind == "llama_swap",
                         supports_unload: models.supports_unload,
                     }));
@@ -625,6 +691,7 @@ impl App {
                             workloads: v.workloads.clone(),
                         },
                         lane_engine: None,
+                        engine: kind.to_string(),
                         supports_load: false,
                         supports_unload: false,
                     }));
@@ -683,6 +750,7 @@ impl App {
                         missing,
                     },
                     lane_engine: None,
+                    engine: kind.to_string(),
                     supports_load: false,
                     supports_unload: false,
                 }));
@@ -729,6 +797,7 @@ impl App {
                         store: m.store.clone(),
                     },
                     lane_engine: None,
+                    engine: kind.to_string(),
                     supports_load: false,
                     supports_unload: false,
                 }));
@@ -741,7 +810,7 @@ impl App {
         let query = self.engine_query.trim().to_lowercase();
         if !query.is_empty() {
             rows.retain(|row| match row {
-                HostRow::Engine { .. } => true,
+                HostRow::Engine { .. } | HostRow::Host { .. } => true,
                 HostRow::Service(w) => [
                     w.host,
                     w.workload.name.as_str(),
@@ -796,6 +865,23 @@ impl App {
     }
 
     pub(super) fn request_engine_models(&mut self, now: Instant) -> Vec<Request> {
+        if let Some(host) = self.open_host.clone() {
+            // One request per engine family on this host; an offline host gets none.
+            if self.host_stale(&host) {
+                return Vec::new();
+            }
+            self.engine_requested = Some(now);
+            self.engine_generation += 1;
+            let kinds: Vec<String> = self.host_kinds(&host).into_iter().map(str::to_owned).collect();
+            return kinds
+                .into_iter()
+                .map(|kind| Request::EngineModels {
+                    generation: self.engine_generation,
+                    hosts: vec![(host.clone(), self.model_services(&host, &kind))],
+                    kind,
+                })
+                .collect();
+        }
         let Some(kind) = self.open_engine.clone() else {
             return Vec::new();
         };
@@ -806,20 +892,7 @@ impl App {
             if self.host_stale(host) {
                 continue;
             }
-            let services = self
-                .workload_rows()
-                .into_iter()
-                .filter(|w| {
-                    let service_kind = engine_kind(w.workload);
-                    w.host == host
-                        && engine_family(service_kind) == kind
-                        && model_server(service_kind)
-                        && (kind == "llama_swap"
-                            || w.workload.process.eq_ignore_ascii_case("running"))
-                })
-                .map(|w| (w.workload.name.clone(), engine_kind(w.workload).to_string()))
-                .collect();
-            hosts.push((host.to_string(), services));
+            hosts.push((host.to_string(), self.model_services(host, &kind)));
         }
         if hosts.is_empty() {
             return Vec::new();
@@ -831,6 +904,21 @@ impl App {
         }]
     }
 
+    /// Model servers of family `kind` on `host` whose model lists can be read.
+    fn model_services(&self, host: &str, kind: &str) -> Vec<(String, String)> {
+        self.workload_rows()
+            .into_iter()
+            .filter(|w| {
+                let service_kind = engine_kind(w.workload);
+                w.host == host
+                    && engine_family(service_kind) == kind
+                    && model_server(service_kind)
+                    && (kind == "llama_swap" || w.workload.process.eq_ignore_ascii_case("running"))
+            })
+            .map(|w| (w.workload.name.clone(), engine_kind(w.workload).to_string()))
+            .collect()
+    }
+
     pub(super) fn clear_lane_preview(&mut self) {
         if self.lane_preview.take().is_some() {
             self.lane_preview_generation += 1;
@@ -838,7 +926,7 @@ impl App {
     }
 
     pub(super) fn sync_lane_preview(&mut self, force: bool) -> Vec<Request> {
-        if self.screen != Screen::Hosts || self.open_engine.is_none() {
+        if self.screen != Screen::Hosts || (self.open_engine.is_none() && self.open_host.is_none()) {
             self.clear_lane_preview();
             return Vec::new();
         }
@@ -935,6 +1023,15 @@ impl App {
                 return self.sync_lane_preview(false);
             }
             self.clear_lane_preview();
+            if let Some(host) = self.open_host.take() {
+                self.engine_inventory = None;
+                self.engine_query.clear();
+                self.hosts_sel = self
+                    .host_rows()
+                    .iter()
+                    .position(|row| matches!(row, HostRow::Host { name, .. } if **name == host))
+                    .unwrap_or(usize::MAX);
+            }
             if let Some(kind) = self.open_engine.take() {
                 self.engine_inventory = None;
                 self.engine_query.clear();
@@ -944,6 +1041,12 @@ impl App {
                     .position(|row| matches!(row, HostRow::Engine { kind: k, .. } if *k == kind))
                     .unwrap_or(usize::MAX);
             }
+            self.message = None;
+            return Vec::new();
+        }
+        if key == KeyCode::Char('v') && self.open_engine.is_none() && self.open_host.is_none() {
+            self.engines_by_host = !self.engines_by_host;
+            self.hosts_sel = 0;
             self.message = None;
             return Vec::new();
         }
@@ -1019,6 +1122,15 @@ impl App {
             Some(RowAction::Unload(host, service, model)) => self.preview_unload(host, service, model, true),
             Some(RowAction::Load(host, service, model)) => self.preview_unload(host, service, model, false),
             Some(RowAction::Confirm(host, write)) => self.confirm_engine_write(host, write),
+            Some(RowAction::OpenHost(host)) => {
+                self.clear_lane_preview();
+                self.open_host = Some(host);
+                self.hosts_sel = 0;
+                self.engine_inventory = None;
+                self.engine_query.clear();
+                self.engine_initial_selection = true;
+                self.request_engine_models(now)
+            }
             None => self.sync_lane_preview(false),
         }
     }
@@ -1028,6 +1140,7 @@ impl App {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowAction {
     OpenEngine(String),
+    OpenHost(String),
     Logs(String, String),
     Inspect(String, String, String),
     Stop(String, String, bool),
@@ -1070,7 +1183,7 @@ impl RowActions {
 
     pub fn enter_label(&self) -> String {
         match self.enter() {
-            Ok(RowAction::OpenEngine(_)) => "Enter Open".into(),
+            Ok(RowAction::OpenEngine(_) | RowAction::OpenHost(_)) => "Enter Open".into(),
             Ok(RowAction::Inspect(..)) => "Enter Inspect".into(),
             Ok(RowAction::Logs(..)) => "Enter Logs".into(),
             Ok(_) => "Enter Start…".into(),
@@ -1110,7 +1223,7 @@ impl RowActions {
             }
         }
         parts.push("/ Filter".into());
-        parts.push(if self.open.is_some() { "r Refresh · ? Help" } else { "Esc Back" }.into());
+        parts.push(if self.open.is_some() { "v Change view · r Refresh · ? Help" } else { "Esc Back" }.into());
         parts.join(" · ")
     }
 }
@@ -1142,10 +1255,15 @@ impl App {
             )
         };
         match row {
-            HostRow::Engine { kind, .. } => {
-                let none = || Err("open the engine first".to_string());
+            HostRow::Engine { .. } | HostRow::Host { .. } => {
+                let none = || Err("open the engine or host first".to_string());
+                let open = match row {
+                    HostRow::Host { name, .. } => RowAction::OpenHost((*name).to_string()),
+                    HostRow::Engine { kind, .. } => RowAction::OpenEngine((*kind).to_string()),
+                    _ => unreachable!(),
+                };
                 RowActions {
-                    open: Some(RowAction::OpenEngine((*kind).to_string())),
+                    open: Some(open),
                     start: none(),
                     stop: none(),
                     stop_service: none(),

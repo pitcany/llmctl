@@ -527,6 +527,10 @@ pub struct App {
     pub serving_scroll: std::cell::Cell<u16>,
     pub service_models: BTreeMap<String, BTreeMap<String, hosts::ModelList>>,
     pub open_engine: Option<String>,
+    /// Engines top level groups by host (`v`) instead of by engine.
+    pub engines_by_host: bool,
+    /// The host opened in the by-host view: all its models, all engines.
+    pub open_host: Option<String>,
     pub engine_query: String,
     engine_generation: u64,
     engine_initial_selection: bool,
@@ -598,6 +602,8 @@ impl App {
             serving_scroll: Default::default(),
             service_models: BTreeMap::new(),
             open_engine: None,
+            engines_by_host: false,
+            open_host: None,
             engine_query: String::new(),
             engine_generation: 0,
             engine_initial_selection: false,
@@ -854,7 +860,7 @@ impl App {
             out.push(req);
         }
         match self.screen {
-            Screen::Hosts if self.open_engine.is_some() && self.engine_requested.is_none_or(|t| now.duration_since(t) >= CATALOG_EVERY) => {
+            Screen::Hosts if (self.open_engine.is_some() || self.open_host.is_some()) && self.engine_requested.is_none_or(|t| now.duration_since(t) >= CATALOG_EVERY) => {
                 out.extend(self.request_engine_models(now));
             }
             Screen::Ops => {
@@ -1717,7 +1723,7 @@ impl App {
         let old = (hosts(self), runs(self), cats(self), models(self));
         let sels = (self.hosts_sel, self.run_sel, self.catalog_sel, self.model_sel);
         let initial_models = self.engine_initial_selection
-            && matches!(&msg, Msg::EngineModels { generation, kind, .. } if *generation == self.engine_generation && self.open_engine.as_deref() == Some(kind.as_str()));
+            && matches!(&msg, Msg::EngineModels { generation, kind, .. } if *generation == self.engine_generation && (self.open_host.is_some() || self.open_engine.as_deref() == Some(kind.as_str())));
         let mut requests = self.apply_msg(msg, now);
         let new_serving = serving(self);
         let selected_was_notice = old_serving.get(self.serving_sel).is_some_and(|k| k.2.is_none());
@@ -1766,6 +1772,17 @@ impl App {
                     && generation == self.engine_generation
                 {
                     self.engine_inventory = Some(inventory);
+                } else if self.open_host.is_some() && generation == self.engine_generation {
+                    // By host: one reply per engine family, merged per host.
+                    let merged = self.engine_inventory.get_or_insert_with(Default::default);
+                    for (host, inv) in inventory.hosts {
+                        let into = merged.hosts.entry(host).or_default();
+                        into.services.extend(inv.services);
+                        into.catalog.extend(inv.catalog);
+                        into.strata.extend(inv.strata);
+                        if !inv.presets.is_empty() { into.presets = inv.presets; }
+                        into.catalog_unavailable |= inv.catalog_unavailable;
+                    }
                 }
                 Vec::new()
             }

@@ -54,8 +54,10 @@ fn screen_text(r: &llmctl_tui::Runner<TestBackend>) -> String {
     out
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fresh_launch_starts_on_engines_and_discovers_across_hosts_without_writes() {
+type Fleet = (llmctl_tui::Runner<TestBackend>, Arc<Fake>, Arc<Fake>, Arc<Fake>, tempfile::TempDir);
+
+/// Workstation (router, stopped vLLM, Strata), m5 (stopped llama.cpp, llama-swap), mbp2 offline.
+fn fleet() -> Fleet {
     // Workstation: running llama.cpp router + stopped vLLM + Strata (2 weight variants sharing one ID)
     let mut ws_status = workstation_status();
     let mut router = workload("llama-router", "Running", "Ready", "running", None);
@@ -128,6 +130,12 @@ async fn fresh_launch_starts_on_engines_and_discovers_across_hosts_without_write
         &llmctl_tui::Options { read_only: false, timeout: Duration::from_millis(250) },
         Terminal::new(TestBackend::new(132, 42)).unwrap(),
     );
+    (r, ws_fake, m5_fake, mbp2_fake, dir)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_launch_starts_on_engines_and_discovers_across_hosts_without_writes() {
+    let (mut r, ws_fake, m5_fake, mbp2_fake, _dir) = fleet();
 
     // 1. Fresh launch opens on Engines (Screen::Hosts).
     assert_eq!(r.app.screen, Screen::Hosts);
@@ -149,7 +157,7 @@ async fn fresh_launch_starts_on_engines_and_discovers_across_hosts_without_write
     assert!(frame_132.contains("m5-local-model") && frame_132.contains("Available (service stopped)"), "{frame_132}");
     assert!(frame_132.contains("setup-only-gguf") && frame_132.contains("Needs setup"), "{frame_132}");
     // Offline host does not hide workstation or m5 models and is explicitly marked.
-    assert!(frame_132.contains("mbp2 STALE"), "{frame_132}");
+    assert!(frame_132.contains("mbp2 does not answer"), "{frame_132}");
     // Offline host was not queried for engine models.
     assert!(mbp2_fake.calls().iter().all(|c| !c.starts_with("engine") && !c.starts_with("catalog")));
 
@@ -434,4 +442,54 @@ fn download_guards_read_only_offline_and_cancelled_requests() {
     let frame = render(&app, 80, 25);
     assert!(frame.contains("Upgrade this host's agent") && frame.contains("org/demo"), "{frame}");
     assert!(press(&mut app, KeyCode::Char('y')).is_empty()); // An older agent cannot fall back to whole-repo acquisition.
+}
+
+/// M5: `v` groups Engines by host; Enter on a host lists every model of that host only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn by_host_view_lists_all_models_of_one_host() {
+    let (mut r, ws_fake, m5_fake, mbp2_fake, _dir) = fleet();
+    settle(&mut r, T, "all three hosts observed", |r| r.app.hosts.len() == 3).await;
+    r.step(key('v')).unwrap();
+    let text = screen_text(&r);
+    assert!(text.contains("Engines · By host"), "{text}");
+    assert!(text.contains("workstation   3 engines · 3 services · 2 running"), "{text}");
+    assert!(text.contains("mbp2   does not answer"), "{text}");
+
+    // Enter on workstation: models of all its engines, none of m5, running first, engine named.
+    r.step(code(KeyCode::Enter)).unwrap();
+    settle(&mut r, T, "workstation models", |r| screen_text(r).contains("setup-only-gguf")).await;
+    let text = screen_text(&r);
+    assert!(text.contains("Engines · workstation · All models"), "{text}");
+    for want in ["qwen-loaded", "shared-exact-model", "setup-only-gguf", "llama.cpp", "vLLM"] {
+        assert!(text.contains(want), "missing {want}:\n{text}");
+    }
+    assert!(!text.contains("m5-local-model") && !text.contains("mbp2-model"), "{text}");
+    let first = text.find("qwen-loaded").unwrap();
+    assert!(first < text.find("setup-only-gguf").unwrap(), "running first:\n{text}");
+    assert!(m5_fake.calls().iter().all(|c| !c.starts_with("engine") && !c.starts_with("catalog")));
+    assert!(ws_fake.calls().iter().any(|c| c.starts_with("catalog")));
+
+    // Selection stays on the same model across a refresh.
+    while !matches!(r.app.host_rows().get(r.app.hosts_sel), Some(llmctl_tui::app::hosts::HostRow::Model(m)) if m.id == "setup-only-gguf") {
+        r.step(code(KeyCode::Down)).unwrap();
+    }
+    r.step(key('r')).unwrap();
+    for _ in 0..20 { r.step(None).unwrap(); tokio::time::sleep(Duration::from_millis(10)).await; }
+    assert!(matches!(r.app.host_rows().get(r.app.hosts_sel), Some(llmctl_tui::app::hosts::HostRow::Model(m)) if m.id == "setup-only-gguf"));
+
+    // Esc returns to the host list on workstation; Enter on offline mbp2 sends no model request.
+    r.step(code(KeyCode::Esc)).unwrap();
+    assert!(screen_text(&r).contains("→ ▸ workstation"), "{}", screen_text(&r));
+    r.step(code(KeyCode::Down)).unwrap();
+    r.step(code(KeyCode::Down)).unwrap();
+    r.step(code(KeyCode::Enter)).unwrap();
+    for _ in 0..20 { r.step(None).unwrap(); tokio::time::sleep(Duration::from_millis(10)).await; }
+    let text = screen_text(&r);
+    assert!(text.contains("mbp2 does not answer"), "{text}");
+    assert!(mbp2_fake.calls().iter().all(|c| !c.starts_with("engine") && !c.starts_with("catalog")));
+
+    // v toggles back to engines.
+    r.step(code(KeyCode::Esc)).unwrap();
+    r.step(key('v')).unwrap();
+    assert!(!screen_text(&r).contains("By host"), "{}", screen_text(&r));
 }
