@@ -412,6 +412,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                 DIM,
             )));
         }
+        let recent = app.recent_starts();
         for (n, row) in rows.iter().enumerate() {
             if n == app.hosts_sel {
                 highlight = Some(items.len());
@@ -436,6 +437,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                         None if is_dedicated_llama => format!("Dedicated · {}", m.id),
                         None => m.id.clone(),
                     };
+                    let title_line = if recent.iter().any(|s| s.matches(m)) { format!("{title_line}  · recent") } else { title_line };
                     let state_text = match &m.state_detail {
                         Some(d) => format!("{} ({d})", m.state),
                         None => m.state.to_string(),

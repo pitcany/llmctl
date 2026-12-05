@@ -312,3 +312,50 @@ fn engines_detail_shows_the_vram_fit_line() {
     let text = render(&app, 132, 40);
     assert!(text.contains("needs ~18.5 GiB (catalog estimate) · free now unknown"), "{text}");
 }
+
+fn op(kind: OpKind, workload: &str, status: llmctl_client::wire::OpStatus, mins_ago: i64, result: serde_json::Value) -> llmctl_client::wire::OperationView {
+    llmctl_client::wire::OperationView {
+        id: format!("op-{workload}-{mins_ago}"),
+        idempotency_key: format!("k-{mins_ago}"),
+        kind,
+        workload: workload.into(),
+        status,
+        phases: vec![],
+        created_at: t0() - chrono::Duration::minutes(mins_ago),
+        updated_at: t0() - chrono::Duration::minutes(mins_ago),
+        result: Some(result),
+        recovery: None,
+        acknowledged: false,
+    }
+}
+
+/// The last started models come first on Engines and say "recent"; failures do not count.
+#[test]
+fn recently_started_models_are_marked_and_listed_first() {
+    use llmctl_client::wire::OpStatus;
+    let mut app = app(false, false);
+    open(&mut app, "vllm");
+    assert!(app.tick(Instant::now() + std::time::Duration::from_secs(60)).iter().any(|r| matches!(r, Request::RefreshOps { .. })));
+    let first = |app: &App| match &app.host_rows()[0] {
+        HostRow::Model(m) => m.variant.clone().unwrap_or(m.id.clone()),
+        other => format!("{other:?}"),
+    };
+    let before = first(&app);
+    assert_ne!(before, "preset ready27", "pick a row that is not already first");
+
+    let ok_run = op(OpKind::Run, "vllm-engine", OpStatus::Succeeded, 5, serde_json::json!({
+        "audit_observations": [{"workload": "vllm-engine", "state": {"model": "qwen-ready27", "process": "running"}}]
+    }));
+    let failed = op(OpKind::Run, "vllm-engine", OpStatus::Failed, 1, serde_json::json!({}));
+    app.on_msg(Msg::Ops(vec![llmctl_tui::app::HostResult { host: "workstation".into(), result: Ok(vec![failed, ok_run]) }]), Instant::now());
+    let recent = app.recent_starts();
+    assert_eq!(recent.len(), 1, "{recent:?}");
+    assert_eq!(recent[0].model.as_deref(), Some("qwen-ready27"));
+    assert_eq!(first(&app), "preset ready27", "was {before}");
+    assert!(render(&app, 132, 40).contains("(preset ready27)  · recent"), "{}", render(&app, 132, 40));
+
+    // A lane load names its lane in the effects.
+    let lane = op(OpKind::LaneSwap, "llama-swap", OpStatus::Succeeded, 0, serde_json::json!({"effects": ["lane-load:llama-swap:qwen35b-m1"]}));
+    app.on_msg(Msg::Ops(vec![llmctl_tui::app::HostResult { host: "workstation".into(), result: Ok(vec![lane]) }]), Instant::now());
+    assert_eq!(app.recent_starts()[0].model.as_deref(), Some("qwen35b-m1"));
+}

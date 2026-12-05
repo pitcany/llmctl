@@ -911,6 +911,10 @@ impl App {
             }
             _ => {}
         }
+        // Recent starts come from the operations list.
+        if self.screen == Screen::Hosts && (self.open_engine.is_some() || self.open_host.is_some()) && self.ops_pace.due(now, CATALOG_EVERY) {
+            out.push(self.ops_request(now));
+        }
         if self.screen == Screen::Hosts && (self.open_engine.is_some() || self.open_host.is_some()) && self.vram_pace.due(now, GPU_EVERY) {
             self.vram_pace.start(now);
             out.push(Request::RefreshVram { hosts: self.reachable_hosts() });

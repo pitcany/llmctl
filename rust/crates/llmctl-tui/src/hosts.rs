@@ -233,15 +233,58 @@ impl App {
     }
 
     pub fn host_rows(&self) -> Vec<HostRow<'_>> {
-        if let Some(kind) = &self.open_engine {
-            return self.engine_model_rows(kind);
+        let mut rows = match (&self.open_engine, &self.open_host) {
+            (Some(kind), _) => self.engine_model_rows(kind),
+            (None, Some(host)) => self.host_model_rows(host),
+            _ if self.engines_by_host => return self.host_summary_rows(),
+            _ => return self.engine_summary_rows(),
+        };
+        // The last five started models first, newest first; the rest keep their order.
+        let recent = self.recent_starts();
+        rows.sort_by_key(|r| match r {
+            HostRow::Model(m) => recent.iter().position(|s| s.matches(m)).unwrap_or(usize::MAX),
+            _ => usize::MAX,
+        });
+        rows
+    }
+
+    /// The last five models started by a successful operation, newest first.
+    /// Read from the operations list: no storage of its own.
+    pub fn recent_starts(&self) -> Vec<RecentStart> {
+        let mut ops: Vec<_> = self.ops.iter().filter(|(_, o)| o.status == llmctl_client::wire::OpStatus::Succeeded).collect();
+        ops.sort_by_key(|(_, o)| std::cmp::Reverse(o.created_at));
+        let mut out: Vec<RecentStart> = Vec::new();
+        for (host, o) in ops {
+            let result = o.result.as_ref();
+            let effects = result.and_then(|r| r.get("effects")).and_then(|e| e.as_array()).into_iter().flatten().filter_map(|e| e.as_str());
+            // Loads name the model: vendor-load / router-load / lane-load:WORKLOAD:MODEL.
+            let loaded = effects
+                .filter_map(|e| e.split_once(':').filter(|(k, _)| matches!(*k, "vendor-load" | "router-load" | "lane-load")))
+                .find_map(|(_, rest)| rest.split_once(':'))
+                .map(|(w, m)| (w.to_string(), Some(m.to_string())));
+            let start = loaded.or_else(|| {
+                (o.kind == OpKind::Run).then(|| {
+                    // A run names its model in the audit observation of its workload (not on the Macs).
+                    let model = result.and_then(|r| r.get("audit_observations")).and_then(|a| a.as_array()).into_iter().flatten()
+                        .find(|a| a.get("workload").and_then(|w| w.as_str()) == Some(o.workload.as_str()))
+                        .and_then(|a| a.get("state")?.get("model")?.as_str().map(str::to_owned));
+                    (o.workload.clone(), model)
+                })
+            });
+            if let Some((workload, model)) = start {
+                let s = RecentStart { host: host.clone(), workload, model };
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+            if out.len() == 5 {
+                break;
+            }
         }
-        if let Some(host) = &self.open_host {
-            return self.host_model_rows(host);
-        }
-        if self.engines_by_host {
-            return self.host_summary_rows();
-        }
+        out
+    }
+
+    fn engine_summary_rows(&self) -> Vec<HostRow<'_>> {
         let mut rows: Vec<HostRow<'_>> = Vec::new();
         let mut groups: BTreeMap<&str, usize> = BTreeMap::new();
         for row in self.workload_rows() {
@@ -1129,6 +1172,28 @@ impl App {
                 self.request_engine_models(now)
             }
         }
+    }
+}
+
+/// One recently started model, from a successful operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentStart {
+    pub host: String,
+    pub workload: String,
+    /// `None` when the operation did not name it: the workload's own model.
+    pub model: Option<String>,
+}
+
+impl RecentStart {
+    pub fn matches(&self, m: &EngineModelRow<'_>) -> bool {
+        let Some(o) = &m.owner else { return false };
+        o.host == self.host
+            && o.workload.name == self.workload
+            && match &self.model {
+                Some(model) => m.id == *model,
+                // Starting a model server is not starting one of its models.
+                None => !model_server(engine_kind(o.workload)) && m.preset.is_none(),
+            }
     }
 }
 
