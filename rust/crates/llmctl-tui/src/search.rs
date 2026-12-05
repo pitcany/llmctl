@@ -63,11 +63,11 @@ impl App {
                             inspect: serving,
                             stale,
                             state: if serving {
-                                "Verified ready"
+                                "Serving"
                             } else if preset.link.is_some() {
-                                "Launch configuration"
+                                "Available · preset"
                             } else {
-                                "Unlinked configuration"
+                                "Needs setup · no linked service"
                             }
                             .into(),
                         },
@@ -125,7 +125,7 @@ impl App {
             }
             if !workload.process.eq_ignore_ascii_case("running") {
                 return Some(if workload.process.eq_ignore_ascii_case("stopped") {
-                    "Configured · service stopped".into()
+                    "Available · service stopped".into()
                 } else {
                     "Unknown · service state unknown".into()
                 });
@@ -140,7 +140,7 @@ impl App {
                     return Some(match &list.loaded {
                         Some(loaded) if loaded.iter().any(|id| id == model) => "Loaded".into(),
                         Some(_) if list.supports_load || engine_kind(workload) == "llama_swap" => {
-                            "Available to load".into()
+                            "Available".into()
                         }
                         Some(_) => "Available · not loaded".into(),
                         None => "Unknown · load state unknown".into(),
@@ -179,7 +179,7 @@ impl App {
                         let state = match &list.loaded {
                             Some(loaded) if loaded.contains(id) => "Loaded",
                             Some(_) => "Available · not loaded",
-                            None => "Available · load state unknown",
+                            None => "Unknown · load state unknown",
                         };
                         target(id, state, true)
                     })
@@ -188,26 +188,28 @@ impl App {
         }
         let observed = verified_model(w);
         let state = if w.observation_unknown {
-            "Observation unavailable".into()
+            "Unknown · observation unavailable".into()
         } else if w.process.eq_ignore_ascii_case("stopped") {
             if w.recovery_state == "manager_retrying" {
-                "Stopped · restarting".into()
+                "Unknown · restarting".into()
             } else {
-                "Stopped".into()
+                "Available · service stopped".into()
             }
-        } else if w.readiness.eq_ignore_ascii_case("ready") && observed != Some(w.model.as_str()) {
+        } else if w.readiness.eq_ignore_ascii_case("ready") && observed == Some(w.model.as_str()) {
+            "Serving".into()
+        } else if w.readiness.eq_ignore_ascii_case("ready") {
             match observed {
-                Some(other) => format!("Serving {other}"),
-                None => "Service ready · model unverified".into(),
+                Some(other) => format!("Available · service serves {other}"),
+                None => "Unknown · model unverified".into(),
             }
         } else if w.readiness.eq_ignore_ascii_case("NotReady") {
-            format!("{} · endpoint not ready", w.process)
+            format!("Unknown · {}, endpoint not ready", w.process.to_lowercase())
         } else {
-            format!("{} · {}", w.process, w.readiness)
+            format!("Unknown · {} {}", w.process.to_lowercase(), w.readiness.to_lowercase())
         };
         let mut targets = vec![target(&w.model, &state, observed == Some(w.model.as_str()))];
         if let Some(id) = observed.filter(|id| **id != w.model) {
-            targets.push(target(id, "Running · Ready", true));
+            targets.push(target(id, "Serving", true));
         }
         targets
     }

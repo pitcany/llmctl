@@ -473,9 +473,9 @@ impl App {
                         active_workload_models.insert((w.name.clone(), id.clone()));
                         ("Serving", Some("verified ready".into()))
                     } else if w.process.eq_ignore_ascii_case("stopped") {
-                        ("Configured", Some("service stopped".into()))
+                        ("Available", Some("service stopped".into()))
                     } else if w.process.eq_ignore_ascii_case("running") {
-                        ("Configured", Some(format!("{} · unverified", w.readiness)))
+                        ("Unknown", Some(format!("running · {} · model unverified", w.readiness)))
                     } else {
                         ("Unknown", Some("service state unknown".into()))
                     };
@@ -515,7 +515,7 @@ impl App {
                     } else if w.observation_unknown {
                         ("Unknown", Some("observation unavailable".into()))
                     } else if w.process.eq_ignore_ascii_case("stopped") {
-                        ("Configured", Some("service stopped".into()))
+                        ("Available", Some("service stopped".into()))
                     } else if !w.process.eq_ignore_ascii_case("running") {
                         ("Unknown", Some("service state unknown".into()))
                     } else {
@@ -523,7 +523,7 @@ impl App {
                             None => ("Unknown", Some("load state unknown".into())),
                             Some(loaded) if loaded.contains(id) => ("Loaded", None),
                             Some(_) if models.supports_load || service_kind == "llama_swap" => {
-                                ("Available to load", None)
+                                ("Available", None)
                             }
                             Some(_) => ("Available", Some("not loaded".into())),
                         }
@@ -604,7 +604,7 @@ impl App {
                     } else if serving_owner.is_some() {
                         ("Serving", Some("verified ready".into()))
                     } else if configured_owner.is_some() {
-                        ("Configured", Some("service stopped".into()))
+                        ("Available", Some("service stopped".into()))
                     } else if !v.configs.is_empty() {
                         ("Needs setup", Some("config found · no launch service".into()))
                     } else {
@@ -657,7 +657,7 @@ impl App {
                     ("Unknown", Some("host offline".into()), linked_row.is_some(), None)
                 } else if linked_row.is_some() {
                     (
-                        "Configured",
+                        "Available",
                         Some(format!("preset {}", p.alias)),
                         true,
                         None,
@@ -1189,7 +1189,7 @@ impl App {
                     if active {
                         return Err(format!("{} already runs on {}", m.id, m.host));
                     }
-                    if m.state == "Configured" {
+                    if m.state == "Available" {
                         if let Some(alias) = &m.preset {
                             return Ok(RowAction::PresetRun(m.host.to_string(), alias.clone(), stale));
                         }
@@ -1197,10 +1197,10 @@ impl App {
                             return Ok(RowAction::Run(o.host.to_owned(), o.workload.name.clone(), o.stale));
                         }
                     }
-                    if let Some(o) = owner.filter(|_| kind == "llama_cpp_router" && m.state == "Available to load") {
+                    if let Some(o) = owner.filter(|_| kind == "llama_cpp_router" && m.state == "Available" && m.supports_load) {
                         return Ok(RowAction::Load(o.host.to_owned(), o.workload.name.clone(), m.id.clone()));
                     }
-                    let available = matches!(m.state, "Available to load" | "Available");
+                    let available = m.state == "Available";
                     if let Some(o) = owner.filter(|_| kind == "llama_swap" && available) {
                         return match self.lane_preview.as_ref().filter(|p| p.key.host == m.host && p.key.workload == o.workload.name && p.key.lane == m.id).map(|p| &p.state) {
                             Some(LanePreviewState::Ready(r)) if r.already_loaded => Err(format!("{} is already loaded", m.id)),

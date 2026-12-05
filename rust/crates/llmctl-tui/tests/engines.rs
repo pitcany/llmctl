@@ -144,9 +144,9 @@ async fn fresh_launch_starts_on_engines_and_discovers_across_hosts_without_write
     settle(&mut r, T, "llama.cpp models loaded", |r| r.app.engine_inventory.is_some()).await;
     let frame_132 = screen_text(&r);
     assert!(frame_132.contains("shared-exact-model"), "{frame_132}");
-    assert!(frame_132.contains("Available to load"), "{frame_132}");
+    assert!(frame_132.contains("Available"), "{frame_132}");
     assert!(frame_132.contains("qwen-loaded") && frame_132.contains("Loaded"), "{frame_132}");
-    assert!(frame_132.contains("m5-local-model") && frame_132.contains("Configured"), "{frame_132}");
+    assert!(frame_132.contains("m5-local-model") && frame_132.contains("Available (service stopped)"), "{frame_132}");
     assert!(frame_132.contains("setup-only-gguf") && frame_132.contains("Needs setup"), "{frame_132}");
     // Offline host does not hide workstation or m5 models and is explicitly marked.
     assert!(frame_132.contains("mbp2 STALE"), "{frame_132}");
@@ -183,7 +183,7 @@ async fn fresh_launch_starts_on_engines_and_discovers_across_hosts_without_write
     assert_eq!(r.app.host_rows().len(), 1);
     let filtered = screen_text(&r);
     assert!(filtered.contains("m5-local-model") && !filtered.contains("setup-only-gguf"), "{filtered}");
-    // 'p' on Configured stopped dedicated workload opens preview modal, never auto-admits.
+    // 'p' on an Available stopped dedicated workload opens preview modal, never auto-admits.
     r.step(key('p')).unwrap();
     settle(&mut r, T, "run preview modal", |r| matches!(r.app.modal, Some(Modal::Preview { .. }))).await;
     r.step(key('n')).unwrap();

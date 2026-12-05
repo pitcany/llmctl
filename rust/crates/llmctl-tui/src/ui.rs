@@ -255,7 +255,7 @@ fn workload_item(app: &App, w: &WorkloadView, stale: bool, indent: &str) -> List
     ]);
     let mut lines = vec![observed];
     if !w.model.is_empty() && w.model != "-" && w.served_model.as_ref() != Some(&w.model) {
-        lines.push(Line::styled(format!("{indent}  Configured model  {}", w.model), DIM));
+        lines.push(Line::styled(format!("{indent}  Starts model  {}", w.model), DIM));
     }
     ListItem::new(lines)
 }
@@ -632,7 +632,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
             };
             let model_label = match m.state {
                 "Serving" => "Verified model  ",
-                "Configured" => "Configured model  ",
+                "Available" => "Starts model  ",
                 _ => "Model    ",
             };
             let mut detail_lines = vec![
@@ -833,7 +833,7 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
                         _ => "",
                     };
                     items.push(ListItem::new(Line::styled(
-                        format!(" Launch configurations · presets on {host}{note}"),
+                        format!(" Presets on {host}{note}"),
                         BOLD,
                     )));
                     last = Some((host, true));

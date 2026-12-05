@@ -1,6 +1,6 @@
  llmctl  1 Engines  2 Serving  3 Run  4 Operations  5 Logs  6 GPUs/memory  7 Catalog  8 Audit  WRITABLE
 ┌ Service controls by host · b models · p launch configurations · l logs ──────────────────────────────────────────────────────────┐
-│ Launch configurations · presets on workstation                                                                                   │
+│ Presets on workstation                                                                                                           │
 │  qwen27b                qwen-qwen27b           tp 2  ctx 262144 serving                                                          │
 │  qwen38-unc             qwen3.8-27b            tp 2  ctx 262144 drift                                                            │
 │ workloads on workstation                                                                                                         │

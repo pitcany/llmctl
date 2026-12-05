@@ -191,7 +191,7 @@ fn stopped_workload_shows_its_configured_model_at_80_columns() {
     for screen in [Screen::Hosts, Screen::Run] {
         app.screen = screen;
         let text = render(&app, 80, 24);
-        assert!(text.contains("Configured model  qwen3.8-flash-next-strata"), "{text}");
+        assert!(text.contains("Starts model  qwen3.8-flash-next-strata"), "{text}");
         assert!(!text.contains("qwen3.8-flash-next-strata ✓"), "{text}");
     }
 }
@@ -568,7 +568,7 @@ fn strata_catalog_at_80x25_distinguishes_weights_behind_one_served_id() {
         variant("never-run", false, false),
     ];
     let frame = render(&app, 80, 25);
-    for expected in ["Serving     unsloth-ud-q4_k_xl", "Configured  atomic-ad427", "Needs setup never-run", id] {
+    for expected in ["Serving     unsloth-ud-q4_k_xl", "Available   atomic-ad427", "Needs setup never-run", id] {
         assert!(frame.contains(expected), "{frame}");
     }
     app.catalog_query = "atomic".into();

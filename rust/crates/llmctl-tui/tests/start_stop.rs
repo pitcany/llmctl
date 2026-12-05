@@ -143,3 +143,29 @@ fn the_footer_lists_exactly_the_actions_whose_keys_act() {
         }
     }
 }
+
+/// M3: one vocabulary. No screen shows an old state word; `available` finds startable rows.
+#[test]
+fn every_screen_uses_the_five_state_labels() {
+    let mut app = app(false, false);
+    open(&mut app, "vllm");
+    app.engine_query = "available".into();
+    let ids: Vec<String> = app.host_rows().iter().filter_map(|r| match r {
+        HostRow::Model(m) => Some(m.variant.clone().unwrap_or(m.id.clone())),
+        _ => None,
+    }).collect();
+    assert!(ids.contains(&"qwen3.8-27b".to_string()) && ids.contains(&"preset ready27".to_string()), "{ids:?}");
+    app.engine_query.clear();
+    for screen in [Screen::Hosts, Screen::Serving, Screen::Run, Screen::Catalog] {
+        app.screen = screen;
+        for i in 0..6 {
+            app.hosts_sel = i;
+            app.run_sel = i;
+            let text = render(&app, 132, 40);
+            for old in ["Configured", "Available to load", "Verified ready", "Launch configuration", "Unlinked configuration",
+                        "Observation unavailable", "Running · Ready"] {
+                assert!(!text.contains(old), "{screen:?} shows {old:?}:\n{text}");
+            }
+        }
+    }
+}

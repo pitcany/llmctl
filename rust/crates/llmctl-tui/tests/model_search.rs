@@ -89,7 +89,7 @@ fn quality_is_searchable_and_the_host_picker_names_the_launch_service() {
     assert!(render(&app, 80, 25).contains(&format!("{id} · Quality")));
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.browse, Browse::Hosts(id.into()));
-    assert!(render(&app, 80, 25).contains("workstation · service flash · Stopped · Preview switch"));
+    assert!(render(&app, 80, 25).contains("workstation · service flash · Available · service stopped · Preview switch"));
     assert!(matches!(press(&mut app, KeyCode::Enter).as_slice(),
         [Request::Plan { host, workload, .. }] if host == "workstation" && workload == "flash"));
 }
@@ -186,7 +186,7 @@ fn hosts_engine_drilldown_preserves_service_identity_and_escape_returns_to_the_g
     assert!(matches!(press(&mut app, KeyCode::Enter).as_slice(), [Request::EngineModels { .. }]));
     for (w, h) in [(80, 25), (132, 42)] {
         let frame = render(&app, w, h);
-        for label in ["Verified model  qwen3.8-flash-next-strata", "deepseek-v4.1-flash", "Configured (service stopped) · service dsv41"] {
+        for label in ["Verified model  qwen3.8-flash-next-strata", "deepseek-v4.1-flash", "Available (service stopped) · service dsv41"] {
             assert!(frame.contains(label), "{frame}");
         }
     }
@@ -340,7 +340,7 @@ fn serving_inspection_tracks_the_exact_service_across_refreshes() {
     assert!(render(&app, 80, 25).contains("→ Shared/Chat · verified ready · second"));
     assert!(press(&mut app, KeyCode::Enter).is_empty());
     let info = render(&app, 80, 25);
-    for text in ["Model information · read only", "Service  second", "State  Running · Ready"] {
+    for text in ["Model information · read only", "Service  second", "State  Serving"] {
         assert!(info.contains(text), "{info}");
     }
     app.on_msg(update(&["first"]), Instant::now());

@@ -691,7 +691,7 @@ impl App {
                             .and_then(crate::search::verified_model)
                             .is_some_and(|id| Some(id) == variant.served_name.as_deref())
                     });
-                    let state = if serving { "Serving" } else if variant.configs.is_empty() { "Needs setup" } else { "Configured" };
+                    let state = if serving { "Serving" } else if variant.configs.is_empty() { "Needs setup" } else { "Available" };
                     variants.push((!serving, CatalogRow::Strata { host: &h.host, variant, state }));
                 }
                 variants.sort_by_key(|(inactive, _)| *inactive);

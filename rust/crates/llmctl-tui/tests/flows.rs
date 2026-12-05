@@ -362,7 +362,7 @@ async fn gpu_screen_gathers_lanes_and_engine_models_and_hosts_show_them_as_rows(
     assert!(!screen_text(&r).contains("gpt-oss-120b"), "overview contains only engines");
     for (engine, available, avail_state, loaded) in [
         ("llama_cpp", "another-model", "Available", "gpt-oss-120b"),
-        ("llama_swap", "gemma-27b", "Available to load", "qwen3-30b"),
+        ("llama_swap", "gemma-27b", "Available", "qwen3-30b"),
     ] {
         r.app.hosts_sel = r.app.host_rows().iter().position(|row| matches!(row,
             llmctl_tui::app::hosts::HostRow::Engine { kind, .. } if *kind == engine)).unwrap();
@@ -769,7 +769,7 @@ async fn llama_cpp_service_and_model_controls_have_distinct_scopes_at_80x25() {
     assert_eq!(fake.ops.lock().unwrap().len(), 1);
     assert_eq!(fake.engines.lock().unwrap()[0].loaded.as_deref().unwrap(), &["b"]);
     r.step(code(KeyCode::Esc)).unwrap();
-    settle(&mut r, T, "refreshed model state", |r| screen_text(r).contains("Available to load")).await;
+    settle(&mut r, T, "refreshed model state", |r| screen_text(r).contains("Available")).await;
     r.step(key('u')).unwrap();
     assert!(r.app.modal.is_none());
 }
@@ -791,7 +791,7 @@ async fn enter_loads_an_available_router_model_after_a_dry_run_preview() {
     r.step(key('1')).unwrap();
     r.step(code(KeyCode::Enter)).unwrap();
     settle(&mut r, T, "router models", |r| r.app.host_rows().iter().any(|row|
-        matches!(row, llmctl_tui::app::hosts::HostRow::Model(m) if m.id == "c" && m.state == "Available to load"))).await;
+        matches!(row, llmctl_tui::app::hosts::HostRow::Model(m) if m.id == "c" && m.state == "Available"))).await;
     r.app.hosts_sel = r.app.host_rows().iter().position(|row|
         matches!(row, llmctl_tui::app::hosts::HostRow::Model(m) if m.id == "c")).unwrap();
     r.step(None).unwrap();
