@@ -115,6 +115,32 @@ impl Screen {
     }
 }
 
+/// A keyed write on one model or lane of a running service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineWrite {
+    LaneSwap { workload: String, lane: String, unload: bool },
+    Load { workload: String, model: String },
+    Unload { workload: String, model: String },
+}
+
+impl EngineWrite {
+    pub fn kind(&self) -> OpKind {
+        match self {
+            EngineWrite::LaneSwap { .. } => OpKind::LaneSwap,
+            EngineWrite::Load { .. } => OpKind::Load,
+            EngineWrite::Unload { .. } => OpKind::Unload,
+        }
+    }
+    pub fn workload(&self) -> &str {
+        match self {
+            EngineWrite::LaneSwap { workload, .. } | EngineWrite::Load { workload, .. } | EngineWrite::Unload { workload, .. } => workload,
+        }
+    }
+    pub fn unloads(&self) -> bool {
+        matches!(self, EngineWrite::Unload { .. } | EngineWrite::LaneSwap { unload: true, .. })
+    }
+}
+
 /// What the logs pane reads: a workload's service log, or one lane's
 /// output on a llama-swap workload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +163,8 @@ impl LogTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
     Download { attempt: u64, host: String, action: download::DownloadRequest },
+    /// One keyed engine write confirmed in a y/n box: lane swap/stop, Ollama load, unload.
+    EngineWrite { attempt: u64, host: String, write: EngineWrite },
     /// A router model operation: load (`unload: false`) or unload one model.
     Unload { attempt: u64, host: String, workload: String, model: String, unload: bool, dry_run: bool },
     EngineModels {
@@ -1504,6 +1532,15 @@ impl App {
                     self.modal = Some(m);
                 }
                 Vec::new()
+            }
+            Some(Modal::Confirm { on_yes: Request::EngineWrite { ref host, .. }, .. }) if yes && (self.read_only || self.host_stale(host)) => {
+                self.message = Some(format!("{host}: read-only or offline; nothing was sent"));
+                Vec::new()
+            }
+            Some(Modal::Confirm { on_yes: Request::EngineWrite { attempt, host, write }, .. }) if yes => {
+                self.modal = Some(Modal::Progress { attempt, host: host.clone(), kind: write.kind(),
+                    workload: write.workload().to_owned(), alias: None, profile: None, state: Progress::Admitting });
+                vec![Request::EngineWrite { attempt, host, write }]
             }
             Some(Modal::Confirm { title, lines, on_yes }) => {
                 if yes {

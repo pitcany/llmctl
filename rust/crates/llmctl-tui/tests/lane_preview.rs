@@ -293,3 +293,75 @@ async fn lane_preview_covers_empty_old_agent_refusals_and_rapid_superseded_moves
     // Still zero admitted operations.
     assert!(mac.ops.lock().unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enter_loads_a_lane_after_a_confirm_showing_the_checked_eviction_and_s_stops_a_loaded_lane() {
+    let cfg = llmctl_core::swap::import(M5_FIXTURE).unwrap();
+    let running = vec!["mimo9b-m5".to_string(), "qwen35b-m5".to_string(), "qwen4b-m5".to_string(), "qwen35b-m1".to_string()];
+    let mac = make_m5_fake(running.clone());
+    let mut r = llmctl_tui::Runner::new(
+        vec![target(mac.clone(), false)],
+        &llmctl_tui::Options { read_only: false, timeout: T },
+        Terminal::new(TestBackend::new(100, 30)).unwrap(),
+    );
+    settle(&mut r, T, "m5 observed", |r| !r.app.hosts.is_empty()).await;
+    select_engine(&mut r, "llama_swap");
+    settle(&mut r, T, "lanes loaded", |r| r.app.engine_inventory.is_some()).await;
+    select_lane(&mut r, "qwen27b-m5");
+    settle(&mut r, T, "preview", |r| matches!(&r.app.lane_preview, Some(p) if p.key.lane == "qwen27b-m5"
+        && matches!(p.state, llmctl_tui::app::hosts::LanePreviewState::Ready(_)))).await;
+    let expected = llmctl_core::swap::predict_swap(&cfg, "qwen27b-m5", &running).unwrap();
+    let writes = |f: &Fake| f.calls().iter().filter(|c| c.contains("dry_run=false")).count();
+
+    // Enter opens the confirm box with the checked eviction; nothing is sent.
+    r.step(code(KeyCode::Enter)).unwrap();
+    let frame = screen_text(&r);
+    assert!(frame.contains("Load lane qwen27b-m5 on llama-swap (m5)?"), "{frame}");
+    assert!(frame.contains(&format!("Would unload: {}", expected.evicts.join(", "))), "{frame}");
+    assert_eq!(writes(&mac), 0);
+    r.step(code(KeyCode::Esc)).unwrap();
+    assert_eq!(writes(&mac), 0);
+
+    // y sends exactly one keyed, non-dry swap.
+    r.step(code(KeyCode::Enter)).unwrap();
+    r.step(Some(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))).unwrap();
+    let ops = mac.clone();
+    settle(&mut r, T, "swap admitted", move |_| !ops.ops.lock().unwrap().is_empty()).await;
+    assert_eq!(mac.calls().iter().filter(|c| *c == "lanes-swap llama-swap qwen27b-m5 dry_run=false key=true").count(), 1);
+    r.step(code(KeyCode::Esc)).unwrap();
+
+    // s on a loaded lane stops only that lane.
+    mac.ops.lock().unwrap().clear();
+    select_lane(&mut r, "mimo9b-m5");
+    let state = r.app.host_rows().iter().find_map(|row| match row { HostRow::Model(m) if m.id == "mimo9b-m5" => Some(m.state), _ => None });
+    assert_eq!(state, Some("Loaded"));
+    r.step(Some(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))).unwrap();
+    assert!(screen_text(&r).contains("Stop lane mimo9b-m5 on llama-swap (m5)?"), "{}", screen_text(&r));
+    r.step(Some(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))).unwrap();
+    let ops = mac.clone();
+    settle(&mut r, T, "stop admitted", move |_| !ops.ops.lock().unwrap().is_empty()).await;
+    assert!(mac.calls().iter().any(|c| c == "lanes-stop llama-swap mimo9b-m5 dry_run=false key=true"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_only_lane_rows_send_no_write() {
+    let mac = make_m5_fake(vec!["mimo9b-m5".to_string()]);
+    let mut r = llmctl_tui::Runner::new(
+        vec![target(mac.clone(), false)],
+        &llmctl_tui::Options { read_only: true, timeout: T },
+        Terminal::new(TestBackend::new(100, 30)).unwrap(),
+    );
+    settle(&mut r, T, "m5 observed", |r| !r.app.hosts.is_empty()).await;
+    select_engine(&mut r, "llama_swap");
+    settle(&mut r, T, "lanes loaded", |r| r.app.engine_inventory.is_some()).await;
+    for lane in ["qwen27b-m5", "mimo9b-m5"] {
+        select_lane(&mut r, lane);
+        for key in [KeyCode::Enter, KeyCode::Char('s')] {
+            r.step(code(key)).unwrap();
+            assert!(!matches!(r.app.modal, Some(llmctl_tui::app::Modal::Confirm { .. })), "{lane} {key:?}");
+            r.app.modal = None;
+        }
+    }
+    assert!(!mac.calls().iter().any(|c| c.contains("dry_run=false")));
+    assert!(mac.ops.lock().unwrap().is_empty());
+}

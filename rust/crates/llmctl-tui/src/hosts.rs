@@ -1018,6 +1018,7 @@ impl App {
             }
             Some(RowAction::Unload(host, service, model)) => self.preview_unload(host, service, model, true),
             Some(RowAction::Load(host, service, model)) => self.preview_unload(host, service, model, false),
+            Some(RowAction::Confirm(host, write)) => self.confirm_engine_write(host, write),
             None => self.sync_lane_preview(false),
         }
     }
@@ -1035,6 +1036,8 @@ pub enum RowAction {
     PresetRun(String, String, bool),
     Unload(String, String, String),
     Load(String, String, String),
+    /// A y/n box, then one keyed engine write.
+    Confirm(String, EngineWrite),
 }
 
 /// Every action of one Engines row: the action, or why it is not available.
@@ -1086,6 +1089,7 @@ impl RowActions {
             let enter = self.enter().ok();
             let stop = match &self.stop {
                 Ok(RowAction::Unload(..)) => Some("s Unload…"),
+                Ok(RowAction::Confirm(_, w)) if w.unloads() => Some("s Unload…"),
                 Ok(_) => Some("s Stop…"),
                 Err(_) => None,
             };
@@ -1196,6 +1200,22 @@ impl App {
                     if let Some(o) = owner.filter(|_| kind == "llama_cpp_router" && m.state == "Available to load") {
                         return Ok(RowAction::Load(o.host.to_owned(), o.workload.name.clone(), m.id.clone()));
                     }
+                    let available = matches!(m.state, "Available to load" | "Available");
+                    if let Some(o) = owner.filter(|_| kind == "llama_swap" && available) {
+                        return match self.lane_preview.as_ref().filter(|p| p.key.host == m.host && p.key.workload == o.workload.name && p.key.lane == m.id).map(|p| &p.state) {
+                            Some(LanePreviewState::Ready(r)) if r.already_loaded => Err(format!("{} is already loaded", m.id)),
+                            Some(LanePreviewState::Ready(_)) => Ok(RowAction::Confirm(m.host.to_string(), EngineWrite::LaneSwap {
+                                workload: o.workload.name.clone(), lane: m.id.clone(), unload: false })),
+                            Some(LanePreviewState::Unavailable(why)) => Err(format!("swap preview unavailable: {why}")),
+                            _ => Err("checking which lanes would unload…".into()),
+                        };
+                    }
+                    if let Some(o) = owner.filter(|_| kind == "ollama" && available && m.supports_load) {
+                        return Ok(RowAction::Confirm(m.host.to_string(), EngineWrite::Load { workload: o.workload.name.clone(), model: m.id.clone() }));
+                    }
+                    if kind == "lm_studio" && available {
+                        return Err("llmctl cannot load a model on LM Studio; LM Studio loads it on the first request".into());
+                    }
                     Err(match (&m.evidence, m.state) {
                         (ModelEvidence::Preset { alias, missing: Some(why), .. }, _) => format!("preset {alias}: {why}"),
                         (_, "Unknown") => format!("{}; press r", m.state_detail.as_deref().unwrap_or("state unknown")),
@@ -1217,6 +1237,17 @@ impl App {
                             Err(not_running(&m.id, m.host))
                         }
                     }),
+                    Some(o) if kind == "llama_swap" || (matches!(kind, "ollama" | "lm_studio") && m.supports_unload) => write_guard(m.host, o.stale).and_then(|()| {
+                        if m.state != "Loaded" {
+                            return Err(not_running(&m.id, m.host));
+                        }
+                        let (workload, id) = (o.workload.name.clone(), m.id.clone());
+                        Ok(RowAction::Confirm(m.host.to_string(), if kind == "llama_swap" {
+                            EngineWrite::LaneSwap { workload, lane: id, unload: true }
+                        } else {
+                            EngineWrite::Unload { workload, model: id }
+                        }))
+                    }),
                     Some(o) if on_server => write_guard(m.host, o.stale).and_then(|()| {
                         Err(format!("{} cannot unload one model yet; S stops the whole service", engine_label(kind)))
                     }),
@@ -1237,5 +1268,49 @@ impl App {
                 RowActions { open: None, start, stop, stop_service, restart, inspect, logs }
             }
         }
+    }
+
+    /// Open the y/n box for one engine write. Lane loads show the checked preview.
+    fn confirm_engine_write(&mut self, host: String, write: EngineWrite) -> Vec<Request> {
+        let preview = self.lane_preview.as_ref().and_then(|p| match &p.state {
+            LanePreviewState::Ready(r) => Some(r.clone()),
+            _ => None,
+        });
+        let (title, lines) = match &write {
+            EngineWrite::LaneSwap { workload, lane, unload: false } => {
+                let mut lines = vec![format!("Load lane {lane} on {workload} ({host})?")];
+                if let Some(r) = preview.filter(|r| &r.lane == lane && &r.workload == workload) {
+                    let stays: Vec<_> = r.running.iter().filter(|id| !r.evicts.contains(id)).cloned().collect();
+                    lines.push(if r.evicts.is_empty() { "Nothing unloads.".into() } else { format!("Would unload: {}", r.evicts.join(", ")) });
+                    if !stays.is_empty() {
+                        lines.push(format!("Would stay: {}", stays.join(", ")));
+                    }
+                    if !r.set.is_empty() {
+                        lines.push(format!("Set {} · cost {}", r.set, r.cost));
+                    }
+                }
+                ("Load lane", lines)
+            }
+            EngineWrite::LaneSwap { workload, lane, unload: true } => (
+                "Stop lane",
+                vec![format!("Stop lane {lane} on {workload} ({host})?"), "Other lanes keep running.".into()],
+            ),
+            EngineWrite::Load { workload, model } => (
+                "Load model",
+                vec![format!("Load {model} on {workload} ({host})?"), "The agent checks the VRAM fit and can refuse.".into()],
+            ),
+            EngineWrite::Unload { workload, model } => (
+                "Unload model",
+                vec![format!("Unload {model} from {workload} ({host})?"), "The service keeps running.".into()],
+            ),
+        };
+        self.last_admit_attempt += 1;
+        let attempt = self.last_admit_attempt;
+        self.modal = Some(Modal::Confirm {
+            title: title.into(),
+            lines,
+            on_yes: Request::EngineWrite { attempt, host, write },
+        });
+        Vec::new()
     }
 }

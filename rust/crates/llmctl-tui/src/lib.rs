@@ -61,6 +61,7 @@ fn kind_of_req(r: &Request) -> &'static str {
         Request::RefreshAudit { .. } => "audit",
         Request::RefreshGpu { .. } => "gpu",
         Request::Logs { .. } => "logs",
+        Request::EngineWrite { .. } => "engine write",
         Request::Unload { unload: true, .. } => "unload model",
         Request::Unload { .. } => "load model",
         Request::Plan { .. } => "plan",

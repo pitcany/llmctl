@@ -17,7 +17,7 @@ use llmctl_client::wire::{
     AcquireSelectedRequest, AcquireSelectedResponse, HfGgufListResponse, StoresResponse, StoreView,
     AdmitRequest, AdmitResponse, AuditFinding, AuditResponse, EngineReport, GpuOccupantView,
     GpuView, HealthResponse, LaneLogsRequest, LaneLogsResponse, LaneMemoryResponse,
-    LaneStatusResponse, LaneSummary, LaneSwapResponse, LogEntry, LogSource, LogsRequest,
+    LaneStatusResponse, LaneSummary, LaneSwapRequest, LaneSwapResponse, LoadRequest, UnloadRequest, LogEntry, LogSource, LogsRequest,
     LogsResponse, OpStatus, OperationListResponse, OperationView, PhaseStatus, PhaseView,
     PlanRequest, PlanResponse, StatusResponse, VramRecordView, VramResponse,
     WorkloadMetricsResponse, WorkloadView,
@@ -210,6 +210,8 @@ pub struct Fake {
     pub scan_found: Mutex<Vec<ScanFound>>,
     /// Optional real SwapConfig used by `lanes_swap_preview` (calls `predict_swap`).
     pub lane_preview_config: Mutex<Option<llmctl_core::swap::SwapConfig>>,
+    /// Force `load` to refuse with this error.
+    pub load_error: Mutex<Option<ApiErr>>,
     /// Force `lanes_swap_preview` to return this error.
     pub lane_preview_error: Mutex<Option<ApiErr>>,
     /// Value for `LaneSwapResponse::running_checked` (`None` simulates an older agent).
@@ -258,6 +260,7 @@ impl Fake {
             scan_found: Mutex::new(Vec::new()),
             lane_preview_config: Mutex::new(None),
             lane_preview_error: Mutex::new(None),
+            load_error: Mutex::new(None),
             lane_preview_checked: Mutex::new(Some(true)),
             lane_preview_delays: Mutex::new(BTreeMap::new()),
             metrics: Mutex::new(BTreeMap::new()),
@@ -473,6 +476,35 @@ impl AgentApi for Fake {
     fn lanes_running(&self, workload: String, lane: String) -> BoxFut<'_, Vec<String>> {
         fake!(self, format!("lanes-running {workload} {lane}"), {
             Ok(self.lanes.lock().unwrap().clone().map(|l| l.running).unwrap_or_default())
+        })
+    }
+    fn lanes_swap(&self, req: LaneSwapRequest) -> BoxFut<'_, LaneSwapResponse> {
+        let verb = if req.unload { "lanes-stop" } else { "lanes-swap" };
+        fake!(self, format!("{verb} {} {} dry_run={} key={}", req.workload, req.lane, req.dry_run, req.idempotency_key.is_some()), {
+            assert!(!req.dry_run && !req.force && req.idempotency_key.is_some());
+            let running = self.lanes.lock().unwrap().clone().map(|l| l.running).unwrap_or_default();
+            let phase = format!("{verb} {}", req.lane);
+            let op = op("lane-1", OpKind::LaneSwap, &req.workload, OpStatus::Executing, &[(phase.as_str(), PhaseStatus::Pending)]);
+            self.ops.lock().unwrap().push(op.clone());
+            Ok(LaneSwapResponse { workload: req.workload, lane: req.lane, running, evicts: vec![], set: String::new(), cost: 0,
+                already_loaded: false, operation: Some(op), replayed: false, unload: req.unload, running_checked: Some(true) })
+        })
+    }
+    fn load(&self, req: LoadRequest) -> BoxFut<'_, AdmitResponse> {
+        fake!(self, format!("load {} {}", req.workload, req.model), {
+            if let Some(e) = self.load_error.lock().unwrap().clone() {
+                return Err(e);
+            }
+            let op = op("load-1", OpKind::Load, &req.workload, OpStatus::Executing, &[("load", PhaseStatus::Pending)]);
+            self.ops.lock().unwrap().push(op.clone());
+            Ok(AdmitResponse { operation: op, replayed: false })
+        })
+    }
+    fn unload(&self, req: UnloadRequest) -> BoxFut<'_, AdmitResponse> {
+        fake!(self, format!("engine-unload {} {}", req.workload, req.model), {
+            let op = op("unload-1", OpKind::Unload, &req.workload, OpStatus::Executing, &[("unload", PhaseStatus::Pending)]);
+            self.ops.lock().unwrap().push(op.clone());
+            Ok(AdmitResponse { operation: op, replayed: false })
         })
     }
     fn lanes_swap_preview(&self, workload: String, lane: String) -> BoxFut<'_, LaneSwapResponse> {

@@ -16,7 +16,7 @@ use llmctl_client::wire::{
     AcquireSelectedRequest, AcquireSelectedResponse, HfGgufListRequest, HfGgufListResponse, StoresResponse,
     AdmitRequest, AdmitResponse, AuditResponse, EngineReport, HealthResponse, LaneLogsRequest,
     LaneLogsResponse, LaneMemoryRequest, LaneMemoryResponse, LaneStatusResponse,
-    LaneSwapRequest, LaneSwapResponse, LogsRequest, LogsResponse, OperationListResponse,
+    LaneSwapRequest, LaneSwapResponse, LoadRequest, UnloadRequest, LogsRequest, LogsResponse, OperationListResponse,
     OperationView, PlanRequest, PlanResponse, StatusResponse, VramResponse,
     WorkloadMetricsResponse, PROTOCOL_VERSION,
 };
@@ -131,6 +131,12 @@ pub trait AgentApi: Send + Sync {
     /// Preview loading `lane` on a llama-swap workload (`dry_run=true`,
     /// `unload=false`, `force=false`). Read-only; admits nothing.
     fn lanes_swap_preview(&self, workload: String, lane: String) -> BoxFut<'_, LaneSwapResponse>;
+    /// Load or stop one llama-swap lane for real (`dry_run=false`, keyed).
+    fn lanes_swap(&self, req: LaneSwapRequest) -> BoxFut<'_, LaneSwapResponse>;
+    /// Engine-level load of one model (`/v1/loads`): Ollama.
+    fn load(&self, req: LoadRequest) -> BoxFut<'_, AdmitResponse>;
+    /// Engine-level unload of one model (`/v1/unloads`): Ollama, LM Studio.
+    fn unload(&self, req: UnloadRequest) -> BoxFut<'_, AdmitResponse>;
     fn engine_report(&self, workload: String) -> BoxFut<'_, EngineReport>;
     /// Read-only llama.cpp `/metrics` snapshot for an inspected model in Serving.
     fn workload_metrics(&self, workload: String, model: String) -> BoxFut<'_, WorkloadMetricsResponse>;
@@ -254,6 +260,15 @@ impl AgentApi for ClientApi {
     fn engine_report(&self, workload: String) -> BoxFut<'_, EngineReport> {
         Box::pin(async move { self.0.engine_report(&workload).await.map_err(ApiErr::from) })
     }
+    fn lanes_swap(&self, req: LaneSwapRequest) -> BoxFut<'_, LaneSwapResponse> {
+        Box::pin(async move { self.0.lanes_swap(&req).await.map_err(ApiErr::from) })
+    }
+    fn load(&self, req: LoadRequest) -> BoxFut<'_, AdmitResponse> {
+        Box::pin(async move { self.0.load(&req).await.map_err(ApiErr::from) })
+    }
+    fn unload(&self, req: UnloadRequest) -> BoxFut<'_, AdmitResponse> {
+        Box::pin(async move { self.0.unload(&req).await.map_err(ApiErr::from) })
+    }
     fn workload_metrics(&self, workload: String, model: String) -> BoxFut<'_, WorkloadMetricsResponse> {
         Box::pin(async move { self.0.workload_metrics(&workload, &model).await.map_err(ApiErr::from) })
     }
@@ -336,6 +351,9 @@ impl AgentApi for Unreachable {
         lanes_memory(workload: String) -> LaneMemoryResponse;
         lanes_running(workload: String, lane: String) -> Vec<String>;
         lanes_swap_preview(workload: String, lane: String) -> LaneSwapResponse;
+        lanes_swap(req: LaneSwapRequest) -> LaneSwapResponse;
+        load(req: LoadRequest) -> AdmitResponse;
+        unload(req: UnloadRequest) -> AdmitResponse;
         engine_report(workload: String) -> EngineReport;
         workload_metrics(workload: String, model: String) -> WorkloadMetricsResponse;
         router_models(workload: String) -> llmctl_client::llamacpp::RouterModelsResponse;

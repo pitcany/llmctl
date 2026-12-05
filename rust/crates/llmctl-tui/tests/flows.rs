@@ -815,3 +815,88 @@ async fn enter_loads_an_available_router_model_after_a_dry_run_preview() {
     assert!(calls.iter().any(|c| c == "load llama-router c dry_run=true"), "{calls:?}");
     assert!(calls.iter().any(|c| c == "load llama-router c dry_run=false"), "{calls:?}");
 }
+
+fn ollama_fake(kind: &str) -> Arc<Fake> {
+    let mut status = workstation_status();
+    let mut w = workload("ollama-gpu1", "Running", "Ready", "running", None);
+    w.engine_kind = Some(kind.into());
+    status.workloads = vec![w];
+    let fake = Arc::new(Fake::new("workstation", status));
+    fake.engines.lock().unwrap().push(llmctl_client::wire::EngineReport {
+        workload: "ollama-gpu1".into(), engine_kind: kind.into(), protocol: kind.into(),
+        state: "ready".into(), servable: vec!["m1".into(), "m2".into()], loaded: Some(vec!["m1".into()]),
+        supports_unload: true, supports_load: kind == "ollama",
+    });
+    fake
+}
+
+async fn open_model(r: &mut Runner<TestBackend>, engine: &str, id: &str) {
+    settle(r, T, "host inventory", |r| !r.app.hosts.is_empty()).await;
+    r.step(key('1')).unwrap();
+    r.app.hosts_sel = r.app.host_rows().iter().position(|row|
+        matches!(row, llmctl_tui::app::hosts::HostRow::Engine { kind, .. } if *kind == engine)).unwrap();
+    r.step(code(KeyCode::Enter)).unwrap();
+    settle(r, T, "models", |r| r.app.host_rows().iter().any(|row|
+        matches!(row, llmctl_tui::app::hosts::HostRow::Model(m) if m.id == "m2"))).await;
+    r.app.hosts_sel = r.app.host_rows().iter().position(|row|
+        matches!(row, llmctl_tui::app::hosts::HostRow::Model(m) if m.id == id)).unwrap();
+    r.step(None).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ollama_load_and_unload_go_through_a_confirm_box_and_one_call_each() {
+    let fake = ollama_fake("ollama");
+    let mut r = runner(vec![target(fake.clone(), true)], false, T);
+    open_model(&mut r, "ollama", "m2").await;
+    r.step(code(KeyCode::Enter)).unwrap();
+    let frame = screen_text(&r);
+    assert!(frame.contains("Load m2 on ollama-gpu1 (workstation)?") && frame.contains("VRAM fit"), "{frame}");
+    assert!(!fake.calls().iter().any(|c| c.starts_with("load ")));
+    r.step(key('y')).unwrap();
+    let ops = fake.clone();
+    settle(&mut r, T, "load admitted", move |_| !ops.ops.lock().unwrap().is_empty()).await;
+    assert_eq!(fake.calls().iter().filter(|c| *c == "load ollama-gpu1 m2").count(), 1);
+    r.step(code(KeyCode::Esc)).unwrap();
+
+    fake.ops.lock().unwrap().clear();
+    r.app.hosts_sel = r.app.host_rows().iter().position(|row|
+        matches!(row, llmctl_tui::app::hosts::HostRow::Model(m) if m.id == "m1")).unwrap();
+    r.step(key('s')).unwrap();
+    assert!(screen_text(&r).contains("Unload m1 from ollama-gpu1 (workstation)?"), "{}", screen_text(&r));
+    r.step(key('y')).unwrap();
+    let ops = fake.clone();
+    settle(&mut r, T, "unload admitted", move |_| !ops.ops.lock().unwrap().is_empty()).await;
+    assert!(fake.calls().iter().any(|c| c == "engine-unload ollama-gpu1 m1"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ollama_refusal_shows_its_text_and_sends_no_second_call() {
+    let fake = ollama_fake("ollama");
+    *fake.load_error.lock().unwrap() = Some(llmctl_tui::api::ApiErr::api("vram_does_not_fit", "m2 needs 40 GiB; 12 GiB free"));
+    let mut r = runner(vec![target(fake.clone(), true)], false, T);
+    open_model(&mut r, "ollama", "m2").await;
+    r.step(code(KeyCode::Enter)).unwrap();
+    r.step(key('y')).unwrap();
+    settle(&mut r, T, "refusal shown", |r| screen_text(r).contains("m2 needs 40 GiB; 12 GiB free")).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.step(None).unwrap();
+    assert_eq!(fake.calls().iter().filter(|c| c.starts_with("load ")).count(), 1);
+    assert!(fake.ops.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lm_studio_explains_load_and_unloads_through_a_confirm_box() {
+    let fake = ollama_fake("lm_studio");
+    let mut r = runner(vec![target(fake.clone(), true)], false, T);
+    open_model(&mut r, "lm_studio", "m2").await;
+    r.step(code(KeyCode::Enter)).unwrap();
+    assert!(r.app.modal.is_none());
+    assert!(r.app.message.as_deref().unwrap_or("").contains("LM Studio loads it on the first request"), "{:?}", r.app.message);
+    r.app.hosts_sel = r.app.host_rows().iter().position(|row|
+        matches!(row, llmctl_tui::app::hosts::HostRow::Model(m) if m.id == "m1")).unwrap();
+    r.step(key('s')).unwrap();
+    r.step(key('y')).unwrap();
+    let ops = fake.clone();
+    settle(&mut r, T, "unload admitted", move |_| !ops.ops.lock().unwrap().is_empty()).await;
+    assert!(fake.calls().iter().any(|c| c == "engine-unload ollama-gpu1 m1"));
+}
