@@ -193,6 +193,8 @@ pub enum Request {
     /// Per host: its workload names (lane records and engine reports are
     /// asked per workload).
     RefreshGpu { hosts: Vec<(String, Vec<String>)> },
+    /// Free VRAM and measured use per host, for the Engines fit line.
+    RefreshVram { hosts: Vec<String> },
     Logs { gen: u64, target: LogTarget, cursor: Option<String> },
     /// The plan preview (read-only on the agent). `profile`: a preset's
     /// resolved router profile env, applied by the run.
@@ -308,6 +310,7 @@ pub enum Msg {
     Ops(Vec<HostResult<Vec<OperationView>>>),
     Audit(Vec<HostResult<Vec<AuditFinding>>>),
     Gpu(Vec<HostGpu>),
+    Vram(Vec<(String, Result<VramResponse, String>)>),
     Logs { gen: u64, target: LogTarget, result: Result<LogPage, ApiErr> },
     Planned { generation: u64, host: String, kind: OpKind, workload: String, result: Result<PlanResponse, ApiErr> },
     /// The admit landed (`replayed` = an earlier admit with the same key)
@@ -564,6 +567,8 @@ pub struct App {
     pub audit: Vec<HostResult<Vec<AuditFinding>>>,
     pub audit_sel: usize,
     pub gpu: Vec<HostGpu>,
+    /// The last `vram` answer per host (Engines fit line).
+    pub vram: BTreeMap<String, Result<VramResponse, String>>,
     pub logs: LogsView,
     pub modal: Option<Modal>,
     pub preview_details: bool,
@@ -587,6 +592,7 @@ pub struct App {
     ops_pace: Pace,
     audit_pace: Pace,
     gpu_pace: Pace,
+    vram_pace: Pace,
     presets_pace: Pace,
     catalog_pace: Pace,
 }
@@ -639,6 +645,7 @@ impl App {
             audit: Vec::new(),
             audit_sel: 0,
             gpu: Vec::new(),
+            vram: BTreeMap::new(),
             logs: LogsView { follow: true, ..LogsView::default() },
             modal: None,
             preview_details: false,
@@ -657,6 +664,7 @@ impl App {
             ops_pace: Pace::default(),
             audit_pace: Pace::default(),
             gpu_pace: Pace::default(),
+            vram_pace: Pace::default(),
             presets_pace: Pace::default(),
             catalog_pace: Pace::default(),
         }
@@ -902,6 +910,10 @@ impl App {
                 }
             }
             _ => {}
+        }
+        if self.screen == Screen::Hosts && (self.open_engine.is_some() || self.open_host.is_some()) && self.vram_pace.due(now, GPU_EVERY) {
+            self.vram_pace.start(now);
+            out.push(Request::RefreshVram { hosts: self.reachable_hosts() });
         }
         out
     }
@@ -1985,6 +1997,11 @@ impl App {
             Msg::Gpu(per_host) => {
                 self.gpu_pace.finish();
                 self.gpu = per_host;
+                Vec::new()
+            }
+            Msg::Vram(per_host) => {
+                self.vram_pace.finish();
+                self.vram = per_host.into_iter().collect();
                 Vec::new()
             }
             Msg::Logs { gen, target, result } => {

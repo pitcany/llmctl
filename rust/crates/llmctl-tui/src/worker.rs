@@ -174,6 +174,23 @@ impl Worker {
                     .await;
                 self.send(Msg::Audit(res));
             }
+            Request::RefreshVram { hosts } => {
+                let mut tasks = Vec::new();
+                for host in hosts {
+                    let Some(api) = self.api(&host) else { continue };
+                    let limit = self.timeout;
+                    tasks.push(tokio::spawn(async move {
+                        (host, bounded(limit, api.vram()).await.map_err(|e| e.to_string()))
+                    }));
+                }
+                let mut out = Vec::new();
+                for t in tasks {
+                    if let Ok(r) = t.await {
+                        out.push(r);
+                    }
+                }
+                self.send(Msg::Vram(out));
+            }
             Request::RefreshGpu { hosts } => {
                 let mut tasks = Vec::new();
                 for (host, workloads) in hosts {

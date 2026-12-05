@@ -648,6 +648,9 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                     .collect();
                 detail_lines.push(Line::styled(format!("Also on         {}", formatted.join(", ")), DIM));
             }
+            if let Some(fit) = app.vram_fit(m) {
+                detail_lines.push(Line::raw(fit));
+            }
             let detail = Paragraph::new(detail_lines)
                 .wrap(Wrap { trim: false })
                 .block(Block::default().borders(Borders::TOP));
@@ -734,6 +737,9 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                     .map(|(eng, host, _svc)| format!("{eng} ({host})"))
                     .collect();
                 detail_lines.push(Line::styled(format!("Also on  {}", formatted.join(", ")), DIM));
+            }
+            if let Some(fit) = app.vram_fit(m) {
+                detail_lines.push(Line::raw(fit));
             }
             let detail = Paragraph::new(detail_lines)
                 .wrap(Wrap { trim: false })

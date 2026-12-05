@@ -1403,6 +1403,43 @@ impl App {
         }
     }
 
+    /// `VRAM  needs … · free now …`: the measured use of this model (or the catalog
+    /// estimate) beside the free memory now. Display only; the agent decides.
+    pub fn vram_fit(&self, m: &EngineModelRow<'_>) -> Option<String> {
+        let gib = |mib: u64| format!("{:.1} GiB", mib as f64 / 1024.0);
+        let cards = |per: &std::collections::BTreeMap<u32, u64>| {
+            per.iter().map(|(card, mib)| format!("{} on gpu {card}", gib(*mib))).collect::<Vec<_>>().join(", ")
+        };
+        let vram = self.vram.get(m.host);
+        let records = vram.and_then(|v| v.as_ref().ok()).map(|v| v.records.as_slice()).unwrap_or_default();
+        let workload = m.owner.as_ref().map(|o| o.workload.name.as_str());
+        // This service's record first, else the newest record of the model on this host.
+        let record = records
+            .iter()
+            .filter(|r| r.model == m.id)
+            .max_by_key(|r| (Some(r.workload.as_str()) == workload, r.measured_at));
+        let estimate = || {
+            self.engine_inventory.as_ref()?.hosts.get(m.host)?.catalog.iter()
+                .find(|c| c.name == m.id || c.id == m.id)?
+                .extra.get("estimated_vram_gb")?.as_f64()
+        };
+        let verb = if matches!(m.state, "Serving" | "Loaded") { "uses" } else { "needs" };
+        let need = match (record, estimate()) {
+            (Some(r), _) => format!("{verb} {} (measured {})", cards(&r.per_card_mib), r.measured_at.format("%Y-%m-%d")),
+            (None, Some(gb)) => format!("{verb} ~{gb:.1} GiB (catalog estimate)"),
+            (None, None) => return None,
+        };
+        let free = match vram {
+            None => "free now: checking…".to_string(),
+            Some(Err(_)) => "free now unknown".to_string(),
+            Some(Ok(v)) => match &v.free_mib {
+                Some(per) => format!("free now {}", cards(per)),
+                None => "free now unknown (the cards cannot be read)".to_string(),
+            },
+        };
+        Some(format!("VRAM     {need} · {free}"))
+    }
+
     /// Open the y/n box for one engine write. Lane loads show the checked preview.
     fn confirm_engine_write(&mut self, host: String, write: EngineWrite) -> Vec<Request> {
         let preview = self.lane_preview.as_ref().and_then(|p| match &p.state {

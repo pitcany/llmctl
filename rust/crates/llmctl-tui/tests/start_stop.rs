@@ -275,3 +275,40 @@ fn inspect_shows_and_copies_the_gateway_route() {
     press(&mut app, KeyCode::Char('c'));
     assert!(app.clipboard.is_none() && app.message.as_deref().is_some_and(|m| m.contains("nothing copied")));
 }
+
+/// The detail panel shows measured (or estimated) VRAM beside the free VRAM now.
+#[test]
+fn engines_detail_shows_the_vram_fit_line() {
+    use llmctl_client::wire::{VramRecordView, VramResponse};
+    let mut app = app(false, false);
+    // Engines with an open engine asks for VRAM on its own.
+    open(&mut app, "vllm");
+    assert!(app.tick(Instant::now() + std::time::Duration::from_secs(60)).iter().any(|r| matches!(r, Request::RefreshVram { .. })));
+    select(&mut app, model("qwen3.8-27b"));
+    assert!(!render(&app, 132, 40).contains("VRAM "), "no data, no line");
+
+    let record = |workload: &str, gib: u64| VramRecordView {
+        workload: workload.into(),
+        model: "qwen3.8-27b".into(),
+        per_card_mib: [(0, gib * 1024), (1, gib * 1024)].into(),
+        measured_at: t0(),
+    };
+    let vram = VramResponse {
+        free_mib: Some([(0, 1638), (1, 2048)].into()),
+        records: vec![record("other", 9), record("vllm-engine", 25)],
+        measured: None,
+    };
+    app.on_msg(Msg::Vram(vec![("workstation".into(), Ok(vram))]), Instant::now());
+    let text = render(&app, 132, 40);
+    assert!(text.contains("VRAM     needs 25.0 GiB on gpu 0, 25.0 GiB on gpu 1 (measured"), "{text}");
+    assert!(text.contains("free now 1.6 GiB on gpu 0, 2.0 GiB on gpu 1"), "{text}");
+
+    // No record: the catalog estimate; cards that cannot be read say so.
+    let mut est = catalog_record("qwen3.8-27b", "vllm", None);
+    est.extra.insert("estimated_vram_gb".into(), serde_json::json!(18.5));
+    app.engine_inventory.as_mut().unwrap().hosts.get_mut("workstation").unwrap().catalog.push(est);
+    let blind = VramResponse { free_mib: None, records: vec![], measured: None };
+    app.on_msg(Msg::Vram(vec![("workstation".into(), Ok(blind))]), Instant::now());
+    let text = render(&app, 132, 40);
+    assert!(text.contains("needs ~18.5 GiB (catalog estimate) · free now unknown"), "{text}");
+}
