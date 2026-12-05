@@ -13,6 +13,7 @@
 
 pub mod api;
 pub mod app;
+pub mod favorites;
 pub mod fleet;
 pub mod gateway;
 pub mod gguf_picker;
@@ -160,10 +161,21 @@ pub async fn run(targets: Vec<HostTarget>, opts: Options) -> io::Result<()> {
         let _guard = handle.enter();
         let terminal = ratatui::init();
         let mut runner = Runner::new(targets, &opts, terminal);
+        let favorites_path = favorites::path();
+        if let Some(p) = &favorites_path {
+            runner.app.favorites = favorites::load(p);
+        }
         let res = (|| -> io::Result<()> {
             let mut key = None;
             loop {
                 runner.step(key.take())?;
+                if std::mem::take(&mut runner.app.favorites_changed) {
+                    if let Some(p) = &favorites_path {
+                        if let Err(e) = favorites::save(p, &runner.app.favorites) {
+                            runner.app.message = Some(format!("favorites not saved to {}: {e}", p.display()));
+                        }
+                    }
+                }
                 if let Some(text) = runner.app.clipboard.take() {
                     use std::io::Write;
                     let mut out = io::stdout();

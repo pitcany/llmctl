@@ -239,13 +239,17 @@ impl App {
             _ if self.engines_by_host => return self.host_summary_rows(),
             _ => return self.engine_summary_rows(),
         };
-        // The last five started models first, newest first; the rest keep their order.
+        // Favorites first, then the last five started models (newest first); the rest keep their order.
         let recent = self.recent_starts();
         rows.sort_by_key(|r| match r {
-            HostRow::Model(m) => recent.iter().position(|s| s.matches(m)).unwrap_or(usize::MAX),
-            _ => usize::MAX,
+            HostRow::Model(m) => (!self.is_favorite(m), recent.iter().position(|s| s.matches(m)).unwrap_or(usize::MAX)),
+            _ => (true, usize::MAX),
         });
         rows
+    }
+
+    pub fn is_favorite(&self, m: &EngineModelRow<'_>) -> bool {
+        self.favorites.contains(&(m.host.to_owned(), m.id.clone()))
     }
 
     /// The last five models started by a successful operation, newest first.
@@ -1085,6 +1089,28 @@ impl App {
                     .unwrap_or(usize::MAX);
             }
             self.message = None;
+            return Vec::new();
+        }
+        if key == KeyCode::Char('*') {
+            let pick = match self.host_rows().get(self.hosts_sel) {
+                Some(HostRow::Model(m)) => Some((m.host.to_owned(), m.id.clone())),
+                _ => None,
+            };
+            let Some(fav) = pick else {
+                self.message = Some("* marks a model: open an engine or a host first".into());
+                return Vec::new();
+            };
+            self.message = Some(if self.favorites.remove(&fav) {
+                format!("{} on {} is no longer a favorite", fav.1, fav.0)
+            } else {
+                self.favorites.insert(fav.clone());
+                format!("{} on {} is a favorite: listed first", fav.1, fav.0)
+            });
+            self.favorites_changed = true;
+            // The rows re-sort: keep the cursor on the same model.
+            if let Some(n) = self.host_rows().iter().position(|r| matches!(r, HostRow::Model(m) if m.host == fav.0 && m.id == fav.1)) {
+                self.hosts_sel = n;
+            }
             return Vec::new();
         }
         if key == KeyCode::Char('v') && self.open_engine.is_none() && self.open_host.is_none() {

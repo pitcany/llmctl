@@ -434,6 +434,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                         None => m.id.clone(),
                     };
                     let title_line = if recent.iter().any(|s| s.matches(m)) { format!("{title_line}  · recent") } else { title_line };
+                    let title_line = if app.is_favorite(m) { format!("{title_line}  · favorite") } else { title_line };
                     let state_text = match &m.state_detail {
                         Some(d) => format!("{} ({d})", m.state),
                         None => m.state.to_string(),
@@ -1935,6 +1936,8 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                 None => vec![Line::raw(action_hints(app))],
             })
             .chain(app.download_available().then(|| Line::raw("D     Download model…")))
+            .chain((app.screen == Screen::Hosts && matches!(app.host_rows().get(app.hosts_sel), Some(crate::app::hosts::HostRow::Model(_))))
+                .then(|| Line::raw("*     Favorite / not favorite: favorites are listed first")))
             .chain((app.screen == Screen::Hosts && app.open_engine.is_none() && app.open_host.is_none())
                 .then(|| Line::raw("v     Change view: by engine / by host")))
             .collect(),

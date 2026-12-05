@@ -537,6 +537,9 @@ pub struct App {
     pub gateway_routes: Vec<crate::gateway::GatewayRoute>,
     /// Text for the terminal clipboard; the run loop sends it as OSC 52.
     pub clipboard: Option<String>,
+    /// `(host, model)` pairs marked with `*`; the run loop saves them when changed.
+    pub favorites: crate::favorites::Favorites,
+    pub favorites_changed: bool,
     /// Engines top level groups by host (`v`) instead of by engine.
     pub engines_by_host: bool,
     /// The host opened in the by-host view: all its models, all engines.
@@ -617,6 +620,8 @@ impl App {
             open_engine: None,
             gateway_routes: Vec::new(),
             clipboard: None,
+            favorites: Default::default(),
+            favorites_changed: false,
             engines_by_host: false,
             open_host: None,
             engine_query: String::new(),

@@ -392,6 +392,40 @@ fn recently_started_models_are_marked_and_listed_first() {
     assert_eq!(app.recent_starts()[0].model.as_deref(), Some("qwen35b-m1"));
 }
 
+/// `*` marks a model a favorite: listed first, marked, cursor kept; `*` again removes it.
+#[test]
+fn star_marks_a_favorite_listed_first() {
+    let mut app = app(false, false);
+    open(&mut app, "vllm");
+    let ids = |app: &App| app.host_rows().iter().map(|r| match r {
+        HostRow::Model(m) => m.id.clone(),
+        other => format!("{other:?}"),
+    }).collect::<Vec<_>>();
+    let before = ids(&app);
+    assert!(before.len() > 1, "{before:?}");
+    let last = before.last().unwrap().clone();
+    app.hosts_sel = before.len() - 1;
+    press(&mut app, KeyCode::Char('*'));
+    assert!(app.favorites_changed && app.favorites.contains(&("workstation".to_string(), last.clone())));
+    assert_eq!(ids(&app)[0], last, "favorite first");
+    assert_eq!(app.hosts_sel, 0, "cursor follows the model");
+    assert!(render(&app, 132, 40).contains("  · favorite"));
+    press(&mut app, KeyCode::Char('?'));
+    assert!(render(&app, 132, 40).contains("*     Favorite / not favorite"));
+    press(&mut app, KeyCode::Esc);
+
+    press(&mut app, KeyCode::Char('*'));
+    assert!(app.favorites.is_empty());
+    assert_eq!(ids(&app), before, "order back as it was");
+    assert!(app.message.as_deref().is_some_and(|m| m.contains("no longer a favorite")));
+
+    // Not on a model row: nothing changes.
+    press(&mut app, KeyCode::Esc);
+    app.favorites_changed = false;
+    press(&mut app, KeyCode::Char('*'));
+    assert!(!app.favorites_changed && app.favorites.is_empty());
+}
+
 /// Help's key table is the action table: each key does what it lists, or shows the listed reason.
 #[test]
 fn help_key_table_matches_what_each_key_does() {
