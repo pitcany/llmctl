@@ -32,7 +32,7 @@ async fn slow_and_silent_agents_never_stall_a_frame() {
     let term = Terminal::new(TestBackend::new(132, 40)).unwrap();
     let mut r = Runner::new(targets, &Options { read_only: false, timeout: Duration::from_secs(10) }, term);
 
-    let keys = ['o', 'g', 'a', 'l', 'w', 'd', 'm'];
+    let keys = ['4', '6', '8', '5', '3', '1', '7'];
     let mut steps = Vec::new();
     let mut key_frames = Vec::new();
     let start = Instant::now();

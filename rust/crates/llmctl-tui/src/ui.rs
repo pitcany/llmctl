@@ -105,7 +105,7 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
         let mode = if app.read_only { "READ-ONLY" } else { "WRITABLE" };
         f.render_widget(
             Paragraph::new(format!(
-                " {}  ·  {mode}     Tab/←/→ screens   ? help",
+                " {}  ·  {mode}     1-8 screens   ? help",
                 app.screen.title()
             )),
             area,
@@ -1895,11 +1895,10 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
         Modal::Help => (
             format!(" Help · {} ", app.screen.title()),
             vec![
-                Line::raw("d Engines · h Serving · w Run · o Operations · l Logs"),
-                Line::raw("g GPUs/memory · m Catalog · a Audit · / Filter models"),
+                Line::raw(Screen::ALL.iter().map(|s| format!("{} {}", s.key(), s.title())).collect::<Vec<_>>().join(" · ")),
+                Line::raw("Tab/←/→ next screen · / filter · r refresh · q quit"),
                 Line::styled("Available here", BOLD),
                 Line::raw(action_hints(app)),
-                Line::raw("r refresh · q quit · any key closes help"),
             ],
         ),
         Modal::Unload { host, workload, model, plan, .. } => {

@@ -582,3 +582,29 @@ fn strata_catalog_at_80x25_distinguishes_weights_behind_one_served_id() {
     app.hosts[0] = snapshot("workstation", status, true);
     assert!(!render(&app, 80, 25).contains("Serving     unsloth"));
 }
+
+#[test]
+fn digits_switch_screens_letters_still_work_and_filters_keep_digits() {
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    let mut app = base_app();
+    let now = std::time::Instant::now();
+    let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    app.on_key(key('3'), now);
+    assert_eq!(app.screen, Screen::Run);
+    app.on_key(key('1'), now);
+    assert_eq!(app.screen, Screen::Hosts);
+    app.on_key(key('w'), now);
+    assert_eq!(app.screen, Screen::Run, "letter alias kept for one release");
+    app.on_key(key('/'), now);
+    assert!(app.editing);
+    app.on_key(key('2'), now);
+    assert_eq!((app.screen, app.query.as_str()), (Screen::Run, "2"), "a digit in a filter is text");
+
+    app.editing = false;
+    let mut term = Terminal::new(TestBackend::new(80, 25)).unwrap();
+    term.draw(|f| llmctl_tui::ui::draw(f, &app)).unwrap();
+    let top: String = term.backend().buffer().content()[..80].iter().map(|c| c.symbol()).collect();
+    assert!(top.contains("1-8 screens"), "narrow header: {top}");
+}

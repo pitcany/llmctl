@@ -77,7 +77,14 @@ impl Screen {
         Screen::Audit,
     ];
 
+    /// The screen's digit key: its position in the tab bar.
     pub fn key(self) -> char {
+        let i = Screen::ALL.iter().position(|s| *s == self).expect("listed");
+        char::from(b'1' + i as u8)
+    }
+
+    /// The old letter key. shortcut: hidden alias kept for one release after digits (2026-12), then remove.
+    fn alias(self) -> char {
         match self {
             Screen::Serving => 'h',
             Screen::Hosts => 'd',
@@ -104,7 +111,7 @@ impl Screen {
     }
 
     fn from_key(c: char) -> Option<Screen> {
-        Screen::ALL.into_iter().find(|s| s.key() == c)
+        Screen::ALL.into_iter().find(|s| s.key() == c || s.alias() == c)
     }
 }
 

@@ -1,4 +1,4 @@
- llmctl  d Engines  h Serving  w Run  o Operations  l Logs  g GPUs/memory  m Catalog  a Audit  WRITABLE
+ llmctl  1 Engines  2 Serving  3 Run  4 Operations  5 Logs  6 GPUs/memory  7 Catalog  8 Audit  WRITABLE
 ┌ Engines · Unspecified engine · Selected engine ──────────────────────────────────────────────────────────────────────────────────┐
 │→ ▸ Unspecified engine   workstation   3 services · 2 running                                                                     │
 │  ▸ llama-swap   m5, mbp2 [STALE]   2 services · 1 running · 1 last seen running                                                  │
