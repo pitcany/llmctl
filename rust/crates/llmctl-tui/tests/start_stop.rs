@@ -359,3 +359,42 @@ fn recently_started_models_are_marked_and_listed_first() {
     app.on_msg(Msg::Ops(vec![llmctl_tui::app::HostResult { host: "workstation".into(), result: Ok(vec![lane]) }]), Instant::now());
     assert_eq!(app.recent_starts()[0].model.as_deref(), Some("qwen35b-m1"));
 }
+
+/// Help's key table is the action table: each key does what it lists, or shows the listed reason.
+#[test]
+fn help_key_table_matches_what_each_key_does() {
+    for (read_only, stale) in [(false, false), (true, false), (false, true)] {
+        for engine in ["vllm", "ollama"] {
+            let mut app = app(read_only, stale);
+            open(&mut app, engine);
+            for i in 0..app.host_rows().len() {
+                app.hosts_sel = i;
+                let table = app.selected_actions().expect("row").key_table();
+                press(&mut app, KeyCode::Char('?'));
+                let help = render(&app, 132, 50);
+                press(&mut app, KeyCode::Esc);
+                for (key, what) in table {
+                    match &what {
+                        Ok(does) => assert!(help.contains(&format!("{key:<6}{does}")), "{key} {does}:\n{help}"),
+                        Err(why) => assert!(help.contains(&format!("{key:<6}— {}", &why[..why.len().min(40)])), "{key} {why}:\n{help}"),
+                    }
+                    app.hosts_sel = i;
+                    app.message = None;
+                    let code = if key == "Enter" { KeyCode::Enter } else { KeyCode::Char(key.chars().next().unwrap()) };
+                    let reqs = press(&mut app, code);
+                    let acted = !reqs.is_empty() || app.modal.is_some() || app.screen != Screen::Hosts || app.hosts_sel != i || app.open_engine.as_deref() != Some(engine);
+                    match what {
+                        Ok(does) => assert!(acted, "{key} lists {does:?} but did nothing"),
+                        Err(why) => {
+                            assert!(!acted || app.modal.is_none(), "{key} lists a reason but opened a box");
+                            assert_eq!(app.message.as_deref(), Some(why.as_str()), "{key}");
+                        }
+                    }
+                    app.modal = None;
+                    app.screen = Screen::Hosts;
+                    if app.open_engine.as_deref() != Some(engine) { open(&mut app, engine); }
+                }
+            }
+        }
+    }
+}

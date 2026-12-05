@@ -1294,6 +1294,31 @@ impl RowActions {
         parts
     }
 
+    /// Every action key with what it does on this row, or why it does nothing.
+    /// Help draws this table, so Help cannot disagree with the keys.
+    pub fn key_table(&self) -> Vec<(&'static str, Result<&'static str, String>)> {
+        let name = |a: RowAction| match a {
+            RowAction::OpenEngine(_) | RowAction::OpenHost(_) => "Open",
+            RowAction::Inspect(..) => "Inspect",
+            RowAction::Logs(..) => "Logs",
+            RowAction::Stop(..) => "Stop…",
+            RowAction::Restart(..) => "Restart…",
+            RowAction::Unload(..) => "Unload…",
+            RowAction::Confirm(_, w) if w.unloads() => "Unload…",
+            RowAction::Run(..) | RowAction::PresetRun(..) | RowAction::Load(..) | RowAction::Confirm(..) => "Start…",
+        };
+        let stop_service = |r: Result<RowAction, String>| r.map(|a| if matches!(a, RowAction::Stop(..)) { "Stop service…" } else { name(a) });
+        vec![
+            ("Enter", self.enter().map(name)),
+            ("p", self.start.clone().map(name)),
+            ("s", self.stop.clone().map(name)),
+            ("S", stop_service(self.stop_service.clone())),
+            ("T", self.restart.clone().map(name)),
+            ("i", self.inspect.clone().map(name)),
+            ("l", self.logs.clone().map(name)),
+        ]
+    }
+
     /// The action a letter key picks; `None` when the key is not an action key.
     pub fn for_key(self, c: char) -> Option<Result<RowAction, String>> {
         Some(match c {

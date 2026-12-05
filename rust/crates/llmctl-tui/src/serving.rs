@@ -288,6 +288,24 @@ impl App {
         })
     }
 
+    /// The action table of the selected row on Engines, Serving or Run; `None` elsewhere.
+    pub fn selected_actions(&self) -> Option<hosts::RowActions> {
+        if self.editing {
+            return None;
+        }
+        match self.screen {
+            super::Screen::Hosts => self.host_rows().get(self.hosts_sel).map(|r| self.row_actions(r)),
+            super::Screen::Serving => self.serving_model_row().map(|r| self.row_actions(&r)),
+            super::Screen::Run => match &self.browse {
+                crate::search::Browse::Hosts(m) => {
+                    self.variant_hosts(m).get(self.model_sel).and_then(|t| self.target_row(t)).map(|r| self.row_actions(&r))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The selected Serving model as an Engines model row, so both screens share `row_actions`.
     pub fn serving_model_row(&self) -> Option<hosts::HostRow<'_>> {
         let rows = self.serving_rows();

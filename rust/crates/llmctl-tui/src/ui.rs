@@ -134,23 +134,19 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn action_hints(app: &App) -> String {
-    let rows = if app.screen == Screen::Hosts && !app.editing { app.host_rows() } else { Vec::new() };
-    let engines = match app.screen {
-        Screen::Serving if !app.editing => app.serving_model_row().map(|row| {
-            let mut parts = app.row_actions(&row).labels();
-            parts.extend(["/ Find a model", "d services", "r refresh"].map(String::from));
+    let engines = app.selected_actions().map(|acts| match app.screen {
+        Screen::Hosts => acts.footer(),
+        screen => {
+            let mut parts = acts.labels();
+            let tail: &[&str] = if screen == Screen::Serving {
+                &["/ Find a model", "d services", "r refresh"]
+            } else {
+                &["↑↓ host", "Esc variants", "/ search"]
+            };
+            parts.extend(tail.iter().map(|s| s.to_string()));
             parts.join(" · ")
-        }),
-        Screen::Run if !app.editing => match &app.browse {
-            crate::search::Browse::Hosts(m) => app.variant_hosts(m).get(app.model_sel).and_then(|t| app.target_row(t)).map(|row| {
-                let mut parts = app.row_actions(&row).labels();
-                parts.extend(["↑↓ host", "Esc variants", "/ search"].map(String::from));
-                parts.join(" · ")
-            }),
-            _ => None,
-        },
-        _ => rows.get(app.hosts_sel).map(|row| app.row_actions(row).footer()),
-    };
+        }
+    });
     let hints = engines.as_deref().unwrap_or_else(|| screen_hints(app));
     if app.download_available() { format!("D Download model… · {hints}") } else { hints.to_owned() }
 }
@@ -1924,9 +1920,24 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
             vec![
                 Line::raw(Screen::ALL.iter().map(|s| format!("{} {}", s.key(), s.title())).collect::<Vec<_>>().join(" · ")),
                 Line::raw("Tab/←/→ next screen · / filter · r refresh · q quit"),
-                Line::styled("Available here", BOLD),
-                Line::raw(action_hints(app)),
-            ],
+                Line::styled("Keys on the selected row", BOLD),
+            ]
+            .into_iter()
+            .chain(match app.selected_actions() {
+                Some(acts) => acts
+                    .key_table()
+                    .into_iter()
+                    .map(|(key, what)| match what {
+                        Ok(does) => Line::raw(format!("{key:<6}{does}")),
+                        Err(why) => Line::styled(format!("{key:<6}— {why}"), DIM),
+                    })
+                    .collect(),
+                None => vec![Line::raw(action_hints(app))],
+            })
+            .chain(app.download_available().then(|| Line::raw("D     Download model…")))
+            .chain((app.screen == Screen::Hosts && app.open_engine.is_none() && app.open_host.is_none())
+                .then(|| Line::raw("v     Change view: by engine / by host")))
+            .collect(),
         ),
         Modal::Unload { host, workload, model, unload, plan, .. } => {
             let (verb, title) = if *unload { ("unload", "Unload") } else { ("load", "Load") };
