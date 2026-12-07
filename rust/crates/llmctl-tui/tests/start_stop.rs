@@ -29,6 +29,14 @@ fn app(read_only: bool, stale: bool) -> App {
 }
 
 fn open(app: &mut App, engine: &str) {
+    // Up to the engines of the one device, opening the device first.
+    if app.open_engine.is_some() {
+        press(app, KeyCode::Esc);
+    }
+    if app.open_host.is_none() {
+        app.hosts_sel = 0;
+        press(app, KeyCode::Enter);
+    }
     app.hosts_sel = app
         .host_rows()
         .iter()
@@ -65,6 +73,30 @@ fn enter_starts_a_stopped_service_or_a_preset_through_a_preview() {
     select(&mut app, model("preset ready27"));
     let reqs = press(&mut app, KeyCode::Enter);
     assert!(matches!(reqs.as_slice(), [Request::PresetPlan { alias, .. }] if alias == "ready27"), "{reqs:?}");
+}
+
+/// M1: the footer and the keys follow the level: devices, engines of a device, models.
+#[test]
+fn devices_footer_and_keys_follow_the_level() {
+    let mut app = app(false, false);
+    let top = render(&app, 100, 25);
+    assert!(top.contains("Enter Open · r Refresh · ? Help") && !top.contains("Esc Back") && !top.contains("Change view"), "{top}");
+    // `v` was the engine-first view; it does nothing now. `*` and `/` need a model list.
+    press(&mut app, KeyCode::Char('v'));
+    assert!(matches!(app.host_rows().as_slice(), [HostRow::Host { .. }]));
+    press(&mut app, KeyCode::Char('*'));
+    assert_eq!(app.message.as_deref(), Some("* marks a model: open a device and an engine first"));
+    press(&mut app, KeyCode::Enter);
+    let engines = render(&app, 100, 25);
+    assert!(engines.contains("Devices · workstation ") && engines.contains("Enter Open · r Refresh · ? Help · Esc Back"), "{engines}");
+    assert!(engines.contains("vLLM   1 model · 0 running"), "{engines}");
+    press(&mut app, KeyCode::Char('/'));
+    assert!(!app.editing);
+    assert_eq!(press(&mut app, KeyCode::Char('s')), vec![]);
+    assert_eq!(app.message.as_deref(), Some("open the device or engine first"));
+    open(&mut app, "vllm");
+    let models = render(&app, 100, 25);
+    assert!(models.contains("Devices · workstation › vLLM › ") && models.contains("/ Filter · Esc Back"), "{models}");
 }
 
 #[test]

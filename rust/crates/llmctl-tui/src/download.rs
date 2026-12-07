@@ -1,4 +1,4 @@
-//! Engines download dialog. The CLI and this dialog share the GGUF variant picker.
+//! Devices download dialog. The CLI and this dialog share the GGUF variant picker.
 use super::*;
 use crate::api::ApiResult;
 use crate::gguf_picker::{draw_picker, PickOutcome, PickerAction, PickerState};

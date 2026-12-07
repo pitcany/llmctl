@@ -39,6 +39,8 @@ fn all_host_arrival_orders_preserve_the_first_target_and_removal_disarms_it() {
         let mut app = App::new(["a", "b", "c"].map(String::from).to_vec(), false);
         assert_eq!(app.screen, Screen::Hosts);
         reply(&mut app, order[0], &[("flash", "Flash/Next")]);
+        // Device, then its one engine.
+        press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Enter);
         for host in &order[1..] {
             reply(&mut app, host, &[("flash", "Flash/Next")]);
@@ -50,11 +52,9 @@ fn all_host_arrival_orders_preserve_the_first_target_and_removal_disarms_it() {
         reply(&mut app, order[0], &[]);
         assert!(press(&mut app, KeyCode::Enter).is_empty());
         assert!(app.modal.is_none());
+        // The other devices' models are not in this list: nothing else can be armed here.
         press(&mut app, KeyCode::Down);
-        // The workloads are stopped: Enter starts the one on the remaining host.
-        assert!(
-            matches!(press(&mut app,KeyCode::Enter).as_slice(),[Request::Plan{host,kind:OpKind::Run,..}] if host!=order[0])
-        );
+        assert!(press(&mut app, KeyCode::Enter).is_empty());
     }
 }
 
@@ -180,10 +180,14 @@ fn hosts_engine_drilldown_preserves_service_identity_and_escape_returns_to_the_g
     assert!(render(&app, 80, 25).contains("qwen3.8-flash-next-strata · verified ready"));
     press(&mut app, KeyCode::Char('d'));
     let overview = render(&app, 80, 25);
-    assert!(overview.contains("Strata") && overview.contains("workstation") && overview.contains("2 services · 1 running"), "{overview}");
+    assert!(overview.contains("workstation") && overview.contains("2 services · 1 running"), "{overview}");
     assert!(press(&mut app, KeyCode::Char('s')).is_empty());
     assert!(app.modal.is_none());
     assert!(matches!(press(&mut app, KeyCode::Enter).as_slice(), [Request::EngineModels { .. }]));
+    let engines = render(&app, 80, 25);
+    assert!(engines.contains("Devices · workstation ") && engines.contains("Strata   2 models · 1 running"), "{engines}");
+    assert!(matches!(press(&mut app, KeyCode::Enter).as_slice(), [Request::EngineModels { .. }]));
+    assert!(render(&app, 80, 25).contains("Devices · workstation › Strata › qwen3.8-flash-next-strata "));
     for (w, h) in [(80, 25), (132, 42)] {
         let frame = render(&app, w, h);
         for label in ["Verified model  qwen3.8-flash-next-strata", "deepseek-v4.1-flash", "Available (service stopped) · service dsv41"] {
@@ -195,9 +199,14 @@ fn hosts_engine_drilldown_preserves_service_identity_and_escape_returns_to_the_g
     assert!(matches!(press(&mut app, KeyCode::Char('s')).as_slice(),
         [Request::Plan { host, workload, kind: OpKind::Stop, .. }] if host == "workstation" && workload == "flash"));
     press(&mut app, KeyCode::Esc);
+    // The first Esc closed the preview; each further Esc goes up exactly one level.
     press(&mut app, KeyCode::Esc);
-    assert!(app.open_engine.is_none());
-    assert!(render(&app, 80, 25).contains("Engines · Strata"));
+    assert!(app.open_engine.is_none() && app.open_host.as_deref() == Some("workstation"));
+    let engines = render(&app, 80, 25);
+    assert!(engines.contains("Devices · workstation ") && engines.contains("→ ▸ Strata"), "{engines}");
+    press(&mut app, KeyCode::Esc);
+    assert!(app.open_host.is_none());
+    assert!(render(&app, 80, 25).contains("→ ▸ workstation"));
 }
 
 #[test]
@@ -241,6 +250,7 @@ fn engine_inventory_is_scoped_and_catalog_only_models_cannot_stop_a_service() {
     status.workloads = vec![server];
     app.on_msg(Msg::Hosts(vec![snapshot("workstation", status, true)]), Instant::now());
     press(&mut app, KeyCode::Char('d'));
+    press(&mut app, KeyCode::Enter);
     let open = press(&mut app, KeyCode::Enter);
     let [Request::EngineModels { generation, kind, hosts }] = open.as_slice() else { panic!("expected inventory") };
     assert_eq!(kind, "ollama");
@@ -274,6 +284,8 @@ fn engine_inventory_is_scoped_and_catalog_only_models_cannot_stop_a_service() {
     assert!(app.modal.is_none());
     let detail = render(&app, 80, 25);
     assert!(detail.contains("Model    c") && detail.contains("Evidence catalog record only"), "{detail}");
+    // Back at the devices the inventory is dropped; an old reply cannot bring it back.
+    press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Enter);
     app.on_msg(Msg::EngineModels { generation: *generation, kind: kind.clone(), inventory: EngineInventory::default() }, Instant::now());

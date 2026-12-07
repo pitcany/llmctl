@@ -1,4 +1,4 @@
-//! Acceptance tests for engine-first model discovery ("Start on Engines").
+//! Acceptance tests for the Devices screen: device › engine › model.
 mod common;
 
 use std::sync::Arc;
@@ -134,32 +134,30 @@ fn fleet() -> Fleet {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fresh_launch_starts_on_engines_and_discovers_across_hosts_without_writes() {
+async fn fresh_launch_starts_on_devices_and_drills_down_without_writes() {
     let (mut r, ws_fake, m5_fake, mbp2_fake, _dir) = fleet();
 
-    // 1. Fresh launch opens on Engines (Screen::Hosts).
+    // 1. Fresh launch opens on Devices (Screen::Hosts): one row per device, mbp2 stale.
     assert_eq!(r.app.screen, Screen::Hosts);
     settle(&mut r, T, "all three hosts observed", |r| r.app.hosts.len() == 3).await;
     let overview = screen_text(&r);
-    // One row per engine family with hosts beside the engine, including stopped vLLM and stale mbp2.
-    assert!(overview.contains("llama.cpp") && overview.contains("workstation, m5, mbp2 [STALE]"), "{overview}");
-    assert!(overview.contains("vLLM") && overview.contains("workstation") && overview.contains("0 running"), "{overview}");
-    assert!(overview.contains("Strata") && overview.contains("workstation"), "{overview}");
-    assert!(overview.contains("llama-swap") && overview.contains("m5"), "{overview}");
+    assert!(overview.contains("workstation   3 engines · 3 services · 2 running"), "{overview}");
+    assert!(overview.contains("m5   2 engines · 2 services · 1 running"), "{overview}");
+    assert!(overview.contains("mbp2   does not answer"), "{overview}");
 
-    // 2. Open llama.cpp (first row): fetches only reachable hosts reporting llama.cpp.
-    r.step(code(KeyCode::Enter)).unwrap();
-    settle(&mut r, T, "llama.cpp models loaded", |r| r.app.engine_inventory.is_some()).await;
+    // 2. workstation › llama.cpp: only this device is asked, and only its models are listed.
+    open_engine(&mut r, "workstation", "llama_cpp").await;
+    settle(&mut r, T, "llama.cpp models loaded", |r| screen_text(r).contains("setup-only-gguf")).await;
     let frame_132 = screen_text(&r);
+    assert!(frame_132.contains("Devices · workstation › llama.cpp "), "{frame_132}");
     assert!(frame_132.contains("shared-exact-model"), "{frame_132}");
     assert!(frame_132.contains("Available"), "{frame_132}");
     assert!(frame_132.contains("qwen-loaded") && frame_132.contains("Loaded"), "{frame_132}");
-    assert!(frame_132.contains("m5-local-model") && frame_132.contains("Available (service stopped)"), "{frame_132}");
     assert!(frame_132.contains("setup-only-gguf") && frame_132.contains("Needs setup"), "{frame_132}");
-    // Offline host does not hide workstation or m5 models and is explicitly marked.
-    assert!(frame_132.contains("mbp2 does not answer"), "{frame_132}");
-    // Offline host was not queried for engine models.
-    assert!(mbp2_fake.calls().iter().all(|c| !c.starts_with("engine") && !c.starts_with("catalog")));
+    assert!(!frame_132.contains("m5-local-model") && !frame_132.contains("mbp2-model"), "{frame_132}");
+    for other in [&m5_fake, &mbp2_fake] {
+        assert!(other.calls().iter().all(|c| !c.starts_with("engine") && !c.starts_with("catalog")));
+    }
 
     // 3. Select shared-exact-model -> shows cross-engine verified target on vLLM (workstation).
     let shared_idx = r.app.host_rows().iter().position(|row| {
@@ -168,6 +166,7 @@ async fn fresh_launch_starts_on_engines_and_discovers_across_hosts_without_write
     r.app.hosts_sel = shared_idx;
     let detail = render(&r.app, 80, 25);
     assert!(detail.contains("Also on  vLLM (workstation)"), "{detail}");
+    assert!(detail.contains("Devices · workstation › llama.cpp › shared-exact-model "), "{detail}");
 
     // 4. Select setup-only-gguf -> identifies catalog-only evidence and missing launch service; no write action.
     let setup_idx = r.app.host_rows().iter().position(|row| {
@@ -184,24 +183,43 @@ async fn fresh_launch_starts_on_engines_and_discovers_across_hosts_without_write
 
     // 5. Filter within the selected engine using '/'.
     r.step(key('/')).unwrap();
-    for c in "m5-local".chars() {
+    for c in "setup-only".chars() {
         r.step(key(c)).unwrap();
     }
     r.step(code(KeyCode::Enter)).unwrap();
     assert_eq!(r.app.host_rows().len(), 1);
     let filtered = screen_text(&r);
-    assert!(filtered.contains("m5-local-model") && !filtered.contains("setup-only-gguf"), "{filtered}");
-    // 'p' on an Available stopped dedicated workload opens preview modal, never auto-admits.
+    assert!(filtered.contains("setup-only-gguf") && !filtered.contains("qwen-loaded"), "{filtered}");
+    assert!(filtered.contains("› setup-only-gguf · filter: setup-only "), "{filtered}");
+
+    // Esc clears the filter first; each further Esc goes up exactly one level.
+    r.step(code(KeyCode::Esc)).unwrap();
+    assert!(r.app.engine_query.is_empty() && r.app.open_engine.as_deref() == Some("llama_cpp"));
+    r.step(code(KeyCode::Esc)).unwrap();
+    assert!(r.app.open_engine.is_none() && r.app.open_host.as_deref() == Some("workstation"));
+    assert!(screen_text(&r).contains("→ ▸ llama.cpp"), "{}", screen_text(&r));
+    r.step(code(KeyCode::Esc)).unwrap();
+    assert!(r.app.open_host.is_none());
+    assert!(screen_text(&r).contains("→ ▸ workstation"), "{}", screen_text(&r));
+
+    // 6. m5 › llama.cpp: 'p' on an Available stopped dedicated workload opens the preview, never auto-admits.
+    open_engine(&mut r, "m5", "llama_cpp").await;
+    let m5_frame = screen_text(&r);
+    assert!(m5_frame.contains("m5-local-model") && m5_frame.contains("Available (service stopped)"), "{m5_frame}");
     r.step(key('p')).unwrap();
     settle(&mut r, T, "run preview modal", |r| matches!(r.app.modal, Some(Modal::Preview { .. }))).await;
     r.step(key('n')).unwrap();
     assert!(r.app.modal.is_none());
 
-    // Esc clears filter first, second Esc returns to engine list on llama.cpp.
+    // Offline device: its last-known engines, marked, and no request.
     r.step(code(KeyCode::Esc)).unwrap();
-    assert!(r.app.engine_query.is_empty() && r.app.open_engine.as_deref() == Some("llama_cpp"));
     r.step(code(KeyCode::Esc)).unwrap();
-    assert!(r.app.open_engine.is_none());
+    r.step(code(KeyCode::Down)).unwrap();
+    r.step(code(KeyCode::Enter)).unwrap();
+    for _ in 0..20 { r.step(None).unwrap(); tokio::time::sleep(Duration::from_millis(10)).await; }
+    let text = screen_text(&r);
+    assert!(text.contains("Devices · mbp2 ") && text.contains("mbp2 does not answer"), "{text}");
+    assert!(mbp2_fake.calls().iter().all(|c| !c.starts_with("engine") && !c.starts_with("catalog")));
 
     // Browsing created zero operations on every host.
     assert!(ws_fake.ops.lock().unwrap().is_empty());
@@ -219,7 +237,8 @@ fn strata_preserves_two_weight_variants_sharing_an_id_and_stable_selection_on_re
     status.workloads = vec![flash];
     app.on_msg(Msg::Hosts(vec![snapshot("workstation", status.clone(), true)]), Instant::now());
 
-    // Open Strata engine.
+    // Open the device, then its Strata engine.
+    press(&mut app, KeyCode::Enter);
     let reqs = press(&mut app, KeyCode::Enter);
     let [Request::EngineModels { generation, kind, .. }] = reqs.as_slice() else {
         panic!("expected EngineModels request, got {reqs:?}");
@@ -253,6 +272,9 @@ fn strata_preserves_two_weight_variants_sharing_an_id_and_stable_selection_on_re
         )]
         .into(),
     };
+    app.on_msg(Msg::EngineModels { generation: *generation, kind: "strata".into(), inventory: inv.clone() }, Instant::now());
+
+    // A repeated reply (the next poll) replaces the engine's part: no duplicate rows.
     app.on_msg(Msg::EngineModels { generation: *generation, kind: "strata".into(), inventory: inv.clone() }, Instant::now());
 
     // Both weight variants sharing the served ID are preserved as distinct rows.
@@ -294,6 +316,7 @@ fn strata_preserves_two_weight_variants_sharing_an_id_and_stable_selection_on_re
 fn llama_swap_displays_manager_without_guessing_unknown_backend() {
     let mut app = App::new(vec!["m5".into()], false);
     app.on_msg(Msg::Hosts(vec![snapshot("m5", mac_status("m5"), false)]), Instant::now());
+    press(&mut app, KeyCode::Enter);
     let reqs = press(&mut app, KeyCode::Enter);
     let [Request::EngineModels { generation, kind, .. }] = reqs.as_slice() else {
         panic!("expected EngineModels");
@@ -352,7 +375,10 @@ async fn download_from_engines_reviews_then_submits_one_pinned_manifest_on_the_c
         Terminal::new(TestBackend::new(80, 25)).unwrap(),
     );
     settle(&mut r, T, "both hosts", |r| r.app.reachable_hosts().len() == 2).await;
+    // D is offered on the llama.cpp engine of a device.
     r.step(code(KeyCode::Home)).unwrap();
+    assert!(!screen_text(&r).contains("D Download model"));
+    r.step(code(KeyCode::Enter)).unwrap();
     assert!(screen_text(&r).contains("D Download model"));
     r.step(key('D')).unwrap();
     if !screen_text(&r).contains("Host    m5") { r.step(code(KeyCode::Down)).unwrap(); }
@@ -402,6 +428,7 @@ fn download_guards_read_only_offline_and_cancelled_requests() {
     status.workloads[0].engine_kind = Some("llama_cpp".into());
     let mut app = App::new(vec!["m5".into()], true);
     app.hosts = vec![snapshot("m5", status.clone(), false)];
+    app.open_host = Some("m5".into());
     assert!(!render(&app, 80, 25).contains("D Download model"));
     assert!(press(&mut app, KeyCode::Char('D')).is_empty() && app.modal.is_none());
 
@@ -444,52 +471,18 @@ fn download_guards_read_only_offline_and_cancelled_requests() {
     assert!(press(&mut app, KeyCode::Char('y')).is_empty()); // An older agent cannot fall back to whole-repo acquisition.
 }
 
-/// M5: `v` groups Engines by host; Enter on a host lists every model of that host only.
+/// The selected model stays selected across a refresh of an open engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn by_host_view_lists_all_models_of_one_host() {
-    let (mut r, ws_fake, m5_fake, mbp2_fake, _dir) = fleet();
+async fn selection_stays_on_the_model_across_a_refresh() {
+    let (mut r, _ws_fake, _m5_fake, _mbp2_fake, _dir) = fleet();
     settle(&mut r, T, "all three hosts observed", |r| r.app.hosts.len() == 3).await;
-    r.step(key('v')).unwrap();
-    let text = screen_text(&r);
-    assert!(text.contains("Engines · By host"), "{text}");
-    assert!(text.contains("workstation   3 engines · 3 services · 2 running"), "{text}");
-    assert!(text.contains("mbp2   does not answer"), "{text}");
-
-    // Enter on workstation: models of all its engines, none of m5, running first, engine named.
-    r.step(code(KeyCode::Enter)).unwrap();
+    open_engine(&mut r, "workstation", "llama_cpp").await;
     settle(&mut r, T, "workstation models", |r| screen_text(r).contains("setup-only-gguf")).await;
-    let text = screen_text(&r);
-    assert!(text.contains("Engines · workstation · All models"), "{text}");
-    for want in ["qwen-loaded", "shared-exact-model", "setup-only-gguf", "llama.cpp", "vLLM"] {
-        assert!(text.contains(want), "missing {want}:\n{text}");
-    }
-    assert!(!text.contains("m5-local-model") && !text.contains("mbp2-model"), "{text}");
-    let first = text.find("qwen-loaded").unwrap();
-    assert!(first < text.find("setup-only-gguf").unwrap(), "running first:\n{text}");
-    assert!(m5_fake.calls().iter().all(|c| !c.starts_with("engine") && !c.starts_with("catalog")));
-    assert!(ws_fake.calls().iter().any(|c| c.starts_with("catalog")));
-
-    // Selection stays on the same model across a refresh.
-    while !matches!(r.app.host_rows().get(r.app.hosts_sel), Some(llmctl_tui::app::hosts::HostRow::Model(m)) if m.id == "setup-only-gguf") {
+    let on_setup = |r: &llmctl_tui::Runner<TestBackend>| matches!(r.app.host_rows().get(r.app.hosts_sel), Some(llmctl_tui::app::hosts::HostRow::Model(m)) if m.id == "setup-only-gguf");
+    while !on_setup(&r) {
         r.step(code(KeyCode::Down)).unwrap();
     }
     r.step(key('r')).unwrap();
     for _ in 0..20 { r.step(None).unwrap(); tokio::time::sleep(Duration::from_millis(10)).await; }
-    assert!(matches!(r.app.host_rows().get(r.app.hosts_sel), Some(llmctl_tui::app::hosts::HostRow::Model(m)) if m.id == "setup-only-gguf"));
-
-    // Esc returns to the host list on workstation; Enter on offline mbp2 sends no model request.
-    r.step(code(KeyCode::Esc)).unwrap();
-    assert!(screen_text(&r).contains("→ ▸ workstation"), "{}", screen_text(&r));
-    r.step(code(KeyCode::Down)).unwrap();
-    r.step(code(KeyCode::Down)).unwrap();
-    r.step(code(KeyCode::Enter)).unwrap();
-    for _ in 0..20 { r.step(None).unwrap(); tokio::time::sleep(Duration::from_millis(10)).await; }
-    let text = screen_text(&r);
-    assert!(text.contains("mbp2 does not answer"), "{text}");
-    assert!(mbp2_fake.calls().iter().all(|c| !c.starts_with("engine") && !c.starts_with("catalog")));
-
-    // v toggles back to engines.
-    r.step(code(KeyCode::Esc)).unwrap();
-    r.step(key('v')).unwrap();
-    assert!(!screen_text(&r).contains("By host"), "{}", screen_text(&r));
+    assert!(on_setup(&r));
 }

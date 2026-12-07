@@ -1,4 +1,4 @@
-//! Acceptance tests for Mac llama-swap lane swap preview in Engines.
+//! Acceptance tests for Mac llama-swap lane swap preview on Devices.
 mod common;
 
 use std::collections::BTreeMap;
@@ -66,17 +66,6 @@ fn make_m5_fake(running: Vec<String>) -> Arc<Fake> {
     fake
 }
 
-fn select_engine(r: &mut llmctl_tui::Runner<TestBackend>, engine: &str) {
-    let idx = r
-        .app
-        .host_rows()
-        .iter()
-        .position(|row| matches!(row, HostRow::Engine { kind, .. } if *kind == engine))
-        .unwrap_or_else(|| panic!("engine {engine} not found"));
-    r.app.hosts_sel = idx;
-    r.step(code(KeyCode::Enter)).unwrap();
-}
-
 fn select_lane(r: &mut llmctl_tui::Runner<TestBackend>, lane: &str) {
     let target_idx = r
         .app
@@ -114,7 +103,7 @@ async fn m5_fixture_lane_preview_matches_predictor_at_80x25_and_workstation_send
     settle(&mut r, T, "hosts observed", |r| r.app.hosts.len() == 2).await;
 
     // 1. Open workstation's engine first: offers NO lane preview and sends ZERO lane calls.
-    select_engine(&mut r, "unspecified");
+    open_engine(&mut r, "workstation", "unspecified").await;
     settle(&mut r, T, "workstation inventory", |r| r.app.engine_inventory.is_some()).await;
     let ws_frame = screen_text(&r);
     assert!(!ws_frame.contains("Preview if loaded"), "{ws_frame}");
@@ -122,7 +111,7 @@ async fn m5_fixture_lane_preview_matches_predictor_at_80x25_and_workstation_send
     r.step(code(KeyCode::Esc)).unwrap();
 
     // 2. Open llama-swap on m5 and compare (q27 | q27v) and +m1 against predict_swap.
-    select_engine(&mut r, "llama_swap");
+    open_engine(&mut r, "m5", "llama_swap").await;
     settle(&mut r, T, "llama-swap lanes", |r| r.app.engine_inventory.is_some()).await;
 
     for target_lane in ["qwen27b-m5", "qwen27b-vision-m5"] {
@@ -164,10 +153,10 @@ async fn m5_fixture_lane_preview_matches_predictor_at_80x25_and_workstation_send
     let already_frame = screen_text(&r);
     assert!(already_frame.contains("Already loaded  mimo9b-m5"), "{already_frame}");
 
-    // 4. Esc back to Engines clears Mac detail immediately; moving to workstation sends zero lane calls.
+    // 4. Esc back to the engines clears Mac detail immediately; moving to workstation sends zero lane calls.
     r.step(code(KeyCode::Esc)).unwrap();
     assert!(r.app.lane_preview.is_none());
-    select_engine(&mut r, "unspecified");
+    open_engine(&mut r, "workstation", "unspecified").await;
     assert!(r.app.lane_preview.is_none());
     assert!(!screen_text(&r).contains("Preview if loaded"));
     assert!(!ws_fake.calls().iter().any(|c| c.contains("lanes")));
@@ -187,7 +176,7 @@ async fn lane_preview_covers_empty_old_agent_refusals_and_rapid_superseded_moves
         Terminal::new(TestBackend::new(100, 30)).unwrap(),
     );
     settle(&mut r, T, "m5 observed", |r| !r.app.hosts.is_empty()).await;
-    select_engine(&mut r, "llama_swap");
+    open_engine(&mut r, "m5", "llama_swap").await;
     settle(&mut r, T, "lanes loaded", |r| r.app.engine_inventory.is_some()).await;
     select_lane(&mut r, "qwen27b-m5");
     settle(&mut r, T, "empty preview", |r| {
@@ -305,7 +294,7 @@ async fn enter_loads_a_lane_after_a_confirm_showing_the_checked_eviction_and_s_s
         Terminal::new(TestBackend::new(100, 30)).unwrap(),
     );
     settle(&mut r, T, "m5 observed", |r| !r.app.hosts.is_empty()).await;
-    select_engine(&mut r, "llama_swap");
+    open_engine(&mut r, "m5", "llama_swap").await;
     settle(&mut r, T, "lanes loaded", |r| r.app.engine_inventory.is_some()).await;
     select_lane(&mut r, "qwen27b-m5");
     settle(&mut r, T, "preview", |r| matches!(&r.app.lane_preview, Some(p) if p.key.lane == "qwen27b-m5"
@@ -352,7 +341,7 @@ async fn read_only_lane_rows_send_no_write() {
         Terminal::new(TestBackend::new(100, 30)).unwrap(),
     );
     settle(&mut r, T, "m5 observed", |r| !r.app.hosts.is_empty()).await;
-    select_engine(&mut r, "llama_swap");
+    open_engine(&mut r, "m5", "llama_swap").await;
     settle(&mut r, T, "lanes loaded", |r| r.app.engine_inventory.is_some()).await;
     for lane in ["qwen27b-m5", "mimo9b-m5"] {
         select_lane(&mut r, lane);

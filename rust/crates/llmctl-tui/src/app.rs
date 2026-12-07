@@ -100,7 +100,7 @@ impl Screen {
     pub fn title(self) -> &'static str {
         match self {
             Screen::Serving => "Serving",
-            Screen::Hosts => "Engines",
+            Screen::Hosts => "Devices",
             Screen::Run => "Run",
             Screen::Ops => "Operations",
             Screen::Logs => "Logs",
@@ -193,7 +193,7 @@ pub enum Request {
     /// Per host: its workload names (lane records and engine reports are
     /// asked per workload).
     RefreshGpu { hosts: Vec<(String, Vec<String>)> },
-    /// Free VRAM and measured use per host, for the Engines fit line.
+    /// Free VRAM and measured use per host, for the Devices fit line.
     RefreshVram { hosts: Vec<String> },
     /// One chat request to a gateway route (Inspect, `t`).
     TestPrompt { route: String },
@@ -540,9 +540,7 @@ pub struct App {
     /// `(host, model)` pairs marked with `*`; the run loop saves them when changed.
     pub favorites: crate::favorites::Favorites,
     pub favorites_changed: bool,
-    /// Engines top level groups by host (`v`) instead of by engine.
-    pub engines_by_host: bool,
-    /// The host opened in the by-host view: all its models, all engines.
+    /// The open device; `open_engine` is one of its engines.
     pub open_host: Option<String>,
     pub engine_query: String,
     engine_generation: u64,
@@ -573,7 +571,7 @@ pub struct App {
     pub audit: Vec<HostResult<Vec<AuditFinding>>>,
     pub audit_sel: usize,
     pub gpu: Vec<HostGpu>,
-    /// The last `vram` answer per host (Engines fit line).
+    /// The last `vram` answer per host (Devices fit line).
     pub vram: BTreeMap<String, Result<VramResponse, String>>,
     pub logs: LogsView,
     pub modal: Option<Modal>,
@@ -622,7 +620,6 @@ impl App {
             clipboard: None,
             favorites: Default::default(),
             favorites_changed: false,
-            engines_by_host: false,
             open_host: None,
             engine_query: String::new(),
             engine_generation: 0,
@@ -1066,7 +1063,7 @@ impl App {
                 self.message = None;
                 Vec::new()
             }
-            // On Engines `l` is the logs of the selected row.
+            // On Devices `l` is the logs of the selected row.
             KeyCode::Char(c) if Screen::from_key(c).is_some() && !(c == 'l' && matches!(self.screen, Screen::Hosts | Screen::Serving)) => {
                 self.message = None;
                 self.screen = Screen::from_key(c).expect("checked");
@@ -1837,21 +1834,21 @@ impl App {
                 Vec::new()
             }
             Msg::EngineModels { generation, kind, inventory } => {
-                if self.open_engine.as_deref() == Some(kind.as_str())
-                    && generation == self.engine_generation
-                {
-                    self.engine_inventory = Some(inventory);
-                } else if self.open_host.is_some() && generation == self.engine_generation {
-                    // By host: one reply per engine family, merged per host.
-                    let merged = self.engine_inventory.get_or_insert_with(Default::default);
+                if self.open_host.is_some() && generation == self.engine_generation {
+                    // One reply per engine family: it replaces that family's part of the device's inventory.
+                    let mut merged = self.engine_inventory.take().unwrap_or_default();
+                    let family = |k: &str| hosts::engine_family(hosts::canonical_kind(k)) == kind;
                     for (host, inv) in inventory.hosts {
-                        let into = merged.hosts.entry(host).or_default();
+                        let into = merged.hosts.entry(host.clone()).or_default();
+                        into.services.retain(|name, _| !self.workload_on(&host, name).is_some_and(|w| family(hosts::engine_kind(w))));
                         into.services.extend(inv.services);
+                        into.catalog.retain(|m| !family(&m.engine));
                         into.catalog.extend(inv.catalog);
-                        into.strata.extend(inv.strata);
+                        if kind == "strata" { into.strata = inv.strata; }
                         if !inv.presets.is_empty() { into.presets = inv.presets; }
-                        into.catalog_unavailable |= inv.catalog_unavailable;
+                        into.catalog_unavailable = inv.catalog_unavailable;
                     }
+                    self.engine_inventory = Some(merged);
                 }
                 Vec::new()
             }

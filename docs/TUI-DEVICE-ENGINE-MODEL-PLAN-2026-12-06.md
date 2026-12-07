@@ -1,6 +1,6 @@
 # TUI plan: device › engine › model (2026-12-06)
 
-Status: decisions recorded. No code changed yet.
+Status: M1 done (2026-12-06). M2 to M6 open. Nothing is deployed.
 
 ## Goal
 
@@ -42,7 +42,7 @@ the path as a breadcrumb. Esc goes up one level.
 
 | # | Work | Estimate |
 |---|------|----------|
-| M1 | Rename the screen to Devices. Strict three levels. Breadcrumb title. Esc up one level. | 3 h |
+| M1 ✓ | Rename the screen to Devices. Strict three levels. Breadcrumb title. Esc up one level. The engine-first view (`v`) is removed. | 3 h |
 | M2 | Real engines: single-model workloads under their engine kind; llama-swap entries classified from `cmd`; forwarders hidden on the forwarding device. | 5 h |
 | M3 | Model kind per row (catalog field, else name rule). Group by kind. `cloud` tag. | 3 h |
 | M4 | "On disk, not set up" rows from the scan, with an add key. Scan label from file format on Macs. | 4 h |

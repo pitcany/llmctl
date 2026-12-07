@@ -1,4 +1,4 @@
- llmctl  1 Engines  2 Serving  3 Run  4 Operations  5 Logs  6 GPUs/memory  7 Catalog  8 Audit  WRITABLE
+ llmctl  1 Devices  2 Serving  3 Run  4 Operations  5 Logs  6 GPUs/memory  7 Catalog  8 Audit  WRITABLE
 ┌ Audit: foreign writes (1) · Changes outside llmctl · mbp2 STALE, skipped ────────────────────────────────────────────────────────┐
 │workstation  no foreign writes                                                                                                    │
 │m5           1 foreign write(s)                                                                                                   │

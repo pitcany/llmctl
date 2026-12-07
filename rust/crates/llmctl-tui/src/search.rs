@@ -221,7 +221,7 @@ impl App {
         names
     }
 
-    /// A Run host-picker target as an Engines model row, so Run shares `row_actions`.
+    /// A Run host-picker target as a Devices model row, so Run shares `row_actions`.
     pub(crate) fn target_row<'a>(&'a self, t: &Target) -> Option<crate::app::hosts::HostRow<'a>> {
         use crate::app::hosts;
         let owner = self.workload_rows().into_iter().find(|w| w.host == t.host && Some(&w.workload.name) == t.workload.as_ref())?;

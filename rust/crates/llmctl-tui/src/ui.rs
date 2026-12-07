@@ -135,6 +135,8 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
 
 fn action_hints(app: &App) -> String {
     let engines = app.selected_actions().map(|acts| match app.screen {
+        // The engines of a device: Esc goes back to the devices.
+        Screen::Hosts if acts.open.is_some() && app.open_host.is_some() => format!("{} · Esc Back", acts.footer()),
         Screen::Hosts => acts.footer(),
         screen => {
             let mut parts = acts.labels();
@@ -310,36 +312,25 @@ fn draw_serving(f: &mut Frame, app: &App, area: Rect) {
 fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
     let rows = app.host_rows();
     let selected = rows.get(app.hosts_sel);
-    let title = match (&app.open_engine, selected) {
-        (Some(kind), _) if !app.engine_query.is_empty() || app.editing => {
-            let cursor = if app.editing { "█" } else { "" };
-            format!(
-                " Engines · {} · filter: {}{} ",
-                engine_label(kind),
-                app.engine_query,
-                cursor
-            )
-        }
-        (Some(kind), _) => format!(" Engines · {} · Models ", engine_label(kind)),
-        (None, _) if app.open_host.is_some() => {
-            let host = app.open_host.as_deref().unwrap_or("");
-            if app.engine_query.is_empty() && !app.editing {
-                format!(" Engines · {host} · All models ")
-            } else {
-                format!(" Engines · {host} · filter: {}{} ", app.engine_query, if app.editing { "█" } else { "" })
-            }
-        }
-        (None, _) if app.engines_by_host => " Engines · By host ".into(),
-        (None, Some(HostRow::Engine { kind, .. })) => {
-            format!(" Engines · {} · Selected engine ", engine_label(kind))
-        }
-        _ => " Engines ".into(),
-    };
+    // Breadcrumb: device › engine › selected model.
+    let mut crumbs: Vec<&str> = app.open_host.as_deref().into_iter().collect();
+    crumbs.extend(app.open_engine.as_deref().map(engine_label));
+    if let (Some(_), Some(HostRow::Model(m))) = (&app.open_engine, selected) {
+        crumbs.push(&m.id);
+    }
+    let mut title = " Devices".to_string();
+    if !crumbs.is_empty() {
+        title.push_str(&format!(" · {}", crumbs.join(" › ")));
+    }
+    if !app.engine_query.is_empty() || app.editing {
+        title.push_str(&format!(" · filter: {}{}", app.engine_query, if app.editing { "█" } else { "" }));
+    }
+    title.push(' ');
     let mut items = Vec::new();
     let mut highlight = None;
     if app.hosts.is_empty() {
         items.push(ListItem::new("asking the agents…"));
-    } else if app.open_engine.is_none() && app.open_host.is_none() {
+    } else if app.open_engine.is_none() {
         for (n, row) in rows.iter().enumerate() {
             if let HostRow::Host { name, stale, engines, services, running } = row {
                 if n == app.hosts_sel {
@@ -349,7 +340,8 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                 let text = if *stale {
                     format!("{marker} {name}   does not answer · live models unknown")
                 } else {
-                    format!("{marker} {name}   {engines} engines · {services} services · {running} running")
+                    let s = |n: &usize| if *n == 1 { "" } else { "s" };
+                    format!("{marker} {name}   {engines} engine{} · {services} service{} · {running} running", s(engines), s(services))
                 };
                 items.push(ListItem::new(Line::styled(text, if *stale { STALE } else { Style::default() })));
                 continue;
@@ -357,43 +349,27 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
             if n == app.hosts_sel {
                 highlight = Some(items.len());
             }
-            if let HostRow::Engine {
-                kind,
-                hosts,
-                services,
-                running,
-                stale_running,
-            } = row
-            {
+            if let HostRow::Engine { kind, models, running } = row {
                 let marker = if n == app.hosts_sel { "→ ▸" } else { "  ▸" };
-                let host_names: Vec<String> = hosts
-                    .iter()
-                    .map(|h| {
-                        if h.stale {
-                            format!("{} [STALE]", h.host)
-                        } else {
-                            h.host.to_string()
-                        }
-                    })
-                    .collect();
-                let noun = if *services == 1 { "service" } else { "services" };
-                let mut counts = format!("{services} {noun} · {running} running");
-                if *stale_running > 0 {
-                    counts.push_str(&format!(" · {stale_running} last seen running"));
-                }
-                items.push(ListItem::new(format!(
-                    "{marker} {}   {}   {counts}",
-                    engine_label(kind),
-                    host_names.join(", ")
-                )));
+                let noun = if *models == 1 { "model" } else { "models" };
+                items.push(ListItem::new(format!("{marker} {}   {models} {noun} · {running} running", engine_label(kind))));
             }
         }
-        for host in &app.hosts {
-            if let crate::fleet::HostObservation::Offline { error, .. } = &host.observation {
-                items.push(ListItem::new(Line::styled(
-                    format!("  {} STALE ({error})", host.name),
-                    STALE,
-                )));
+        match app.open_host.as_deref() {
+            Some(host) if app.host_stale(host) => items.push(ListItem::new(Line::styled(
+                format!("  {host} does not answer · live models unknown"),
+                STALE,
+            ))),
+            Some(_) => {}
+            None => {
+                for host in &app.hosts {
+                    if let crate::fleet::HostObservation::Offline { error, .. } = &host.observation {
+                        items.push(ListItem::new(Line::styled(
+                            format!("  {} STALE ({error})", host.name),
+                            STALE,
+                        )));
+                    }
+                }
             }
         }
     } else {
@@ -439,8 +415,8 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                         Some(d) => format!("{} ({d})", m.state),
                         None => m.state.to_string(),
                     };
-                    // By host the host is in the title; name the engine instead.
-                    let place = if app.open_host.is_some() { engine_label(&m.engine) } else { m.host };
+                    // The device is in the title; name the engine.
+                    let place = engine_label(&m.engine);
                     let svc_suffix = match &m.owner {
                         Some(w) if is_swap => match &m.lane_engine {
                             Some(eng) => format!(" · manager {} ({})", w.workload.name, engine_label(eng)),
@@ -525,11 +501,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
             }
         }
         // Surface offline hosts and unavailable catalogs for this engine without hiding reachable hosts.
-        let note_hosts = match &app.open_host {
-            Some(h) => vec![h.as_str()],
-            None => app.engine_hosts(open_kind),
-        };
-        for host_name in note_hosts {
+        if let Some(host_name) = app.open_host.as_deref() {
             if app.host_stale(host_name) {
                 items.push(ListItem::new(Line::styled(
                     format!("  {host_name} does not answer · live models unknown"),
@@ -1938,8 +1910,6 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
             .chain(app.download_available().then(|| Line::raw("D     Download model…")))
             .chain((app.screen == Screen::Hosts && matches!(app.host_rows().get(app.hosts_sel), Some(crate::app::hosts::HostRow::Model(_))))
                 .then(|| Line::raw("*     Favorite / not favorite: favorites are listed first")))
-            .chain((app.screen == Screen::Hosts && app.open_engine.is_none() && app.open_host.is_none())
-                .then(|| Line::raw("v     Change view: by engine / by host")))
             .collect(),
         ),
         Modal::Unload { host, workload, model, unload, plan, .. } => {

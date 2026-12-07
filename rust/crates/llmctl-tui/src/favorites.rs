@@ -1,4 +1,4 @@
-//! Favorite models (`*` on Engines): one `host<TAB>model` line each, per machine.
+//! Favorite models (`*` on Devices): one `host<TAB>model` line each, per machine.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

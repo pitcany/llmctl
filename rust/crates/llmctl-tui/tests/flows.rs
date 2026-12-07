@@ -68,6 +68,8 @@ async fn hosts_stop_previews_the_selected_engine_and_waits_for_confirmation() {
     let mut r = runner(vec![target(fake.clone(), true)], false, T);
     settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
     r.step(key('d')).unwrap();
+    // Device, then engine.
+    r.step(code(KeyCode::Enter)).unwrap();
     r.step(code(KeyCode::Enter)).unwrap();
     r.step(code(KeyCode::Down)).unwrap();
     for stop in ['s', 'S'] {
@@ -262,7 +264,7 @@ async fn a_sleeping_host_shows_stale_from_the_cache_within_the_timeout() {
     assert!(m5.shown().is_some(), "cached observations must be shown");
     let text = screen_text(&r);
     assert!(text.contains("STALE"), "{text}");
-    assert!(text.contains("last seen running"), "{text}");
+    assert!(text.contains("m5   does not answer · live models unknown"), "{text}");
     assert!(!text.lines().any(|l| l.contains("llama-swap") && l.contains("stopped")), "a sleeping host is never 'stopped'");
     r.step(key('h')).unwrap();
     assert!(screen_text(&r).contains("Host offline · current models unknown"));
@@ -302,7 +304,8 @@ async fn logs_follow_pages_by_cursor_and_lane_logs_come_from_the_lane() {
     let mut r = runner(vec![target(fake.clone(), true)], false, T);
     settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
     r.step(key('d')).unwrap();
-    // Enter opens the engine; `l` opens the selected workload log.
+    // Enter opens the device, then the engine; `l` opens the selected workload log.
+    r.step(code(KeyCode::Enter)).unwrap();
     r.step(code(KeyCode::Enter)).unwrap();
     r.step(key('l')).unwrap();
     assert_eq!(r.app.screen, Screen::Logs);
@@ -359,14 +362,13 @@ async fn gpu_screen_gathers_lanes_and_engine_models_and_hosts_show_them_as_rows(
     assert!(mac.calls().iter().any(|c| c == "lanes-running llama-swap qwen3-30b"));
     assert!(mac.ops.lock().unwrap().is_empty());
     r.step(key('d')).unwrap();
-    assert!(!screen_text(&r).contains("gpt-oss-120b"), "overview contains only engines");
-    for (engine, available, avail_state, loaded) in [
-        ("llama_cpp", "another-model", "Available", "gpt-oss-120b"),
-        ("llama_swap", "gemma-27b", "Available", "qwen3-30b"),
+    assert!(!screen_text(&r).contains("gpt-oss-120b"), "overview contains only devices");
+    let devices: Vec<String> = r.app.hosts.iter().map(|h| h.name.clone()).collect();
+    for (device, engine, available, avail_state, loaded) in [
+        (&devices[0], "llama_cpp", "another-model", "Available", "gpt-oss-120b"),
+        (&devices[1], "llama_swap", "gemma-27b", "Available", "qwen3-30b"),
     ] {
-        r.app.hosts_sel = r.app.host_rows().iter().position(|row| matches!(row,
-            llmctl_tui::app::hosts::HostRow::Engine { kind, .. } if *kind == engine)).unwrap();
-        r.step(code(KeyCode::Enter)).unwrap();
+        open_engine(&mut r, device, engine).await;
         settle(&mut r, T, "available and loaded models", |r| {
             let rows = r.app.host_rows();
             let has = |id: &str, state: &str| rows.iter().any(|row| matches!(row,
@@ -735,7 +737,9 @@ async fn llama_cpp_service_and_model_controls_have_distinct_scopes_at_80x25() {
     settle(&mut r, T, "host inventory", |r| !r.app.hosts.is_empty()).await;
     r.step(key('d')).unwrap();
     assert_eq!(r.app.host_rows().len(), 1);
-    assert!(screen_text(&r).contains("llama.cpp") && screen_text(&r).contains("2 services · 2 running"));
+    assert!(screen_text(&r).contains("2 services · 2 running"));
+    r.step(code(KeyCode::Enter)).unwrap();
+    assert!(r.app.host_rows().len() == 1 && screen_text(&r).contains("→ ▸ llama.cpp"), "{}", screen_text(&r));
     r.step(code(KeyCode::Enter)).unwrap();
     settle(&mut r, T, "two router models", |r| r.app.host_rows().len() == 4).await;
     let frame = screen_text(&r);
@@ -795,6 +799,7 @@ async fn enter_loads_an_available_router_model_after_a_dry_run_preview() {
     settle(&mut r, T, "host inventory", |r| !r.app.hosts.is_empty()).await;
     r.step(key('1')).unwrap();
     r.step(code(KeyCode::Enter)).unwrap();
+    r.step(code(KeyCode::Enter)).unwrap();
     settle(&mut r, T, "router models", |r| r.app.host_rows().iter().any(|row|
         matches!(row, llmctl_tui::app::hosts::HostRow::Model(m) if m.id == "c" && m.state == "Available"))).await;
     r.app.hosts_sel = r.app.host_rows().iter().position(|row|
@@ -838,9 +843,8 @@ fn ollama_fake(kind: &str) -> Arc<Fake> {
 async fn open_model(r: &mut Runner<TestBackend>, engine: &str, id: &str) {
     settle(r, T, "host inventory", |r| !r.app.hosts.is_empty()).await;
     r.step(key('1')).unwrap();
-    r.app.hosts_sel = r.app.host_rows().iter().position(|row|
-        matches!(row, llmctl_tui::app::hosts::HostRow::Engine { kind, .. } if *kind == engine)).unwrap();
-    r.step(code(KeyCode::Enter)).unwrap();
+    let device = r.app.hosts[0].name.clone();
+    open_engine(r, &device, engine).await;
     settle(r, T, "models", |r| r.app.host_rows().iter().any(|row|
         matches!(row, llmctl_tui::app::hosts::HostRow::Model(m) if m.id == "m2"))).await;
     r.app.hosts_sel = r.app.host_rows().iter().position(|row|

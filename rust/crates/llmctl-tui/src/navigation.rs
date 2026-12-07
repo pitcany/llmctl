@@ -31,7 +31,7 @@ impl App {
             });
         }
         match key {
-            KeyCode::Char('/') if self.screen == Screen::Hosts && (self.open_engine.is_some() || self.open_host.is_some()) => {
+            KeyCode::Char('/') if self.screen == Screen::Hosts && self.open_engine.is_some() => {
                 self.engine_query.clear();
                 self.hosts_sel = 0;
                 self.message = None;
@@ -147,8 +147,8 @@ impl App {
                         let acts = self.row_actions(&row);
                         let swap_load = matches!(&row, HostRow::Model(m) if m.engine == "llama_swap" && m.state == "Available");
                         match key {
-                            // shortcut: the lane preview is fetched on Engines only; load lanes there.
-                            KeyCode::Enter if swap_load && !self.read_only => Err("load a llama-swap lane on Engines: press 1".into()),
+                            // shortcut: the lane preview is fetched on Devices only; load lanes there.
+                            KeyCode::Enter if swap_load && !self.read_only => Err("load a llama-swap lane on Devices: press 1".into()),
                             KeyCode::Enter => acts.enter(),
                             KeyCode::Char(c) => acts.for_key(c).expect("action key"),
                             _ => unreachable!(),
@@ -210,7 +210,7 @@ impl App {
         })
     }
 
-    /// The Enter action of a catalog record's one launch target, as on Engines.
+    /// The Enter action of a catalog record's one launch target, as on Devices.
     pub(crate) fn catalog_action(&self, launch: &RunRow<'_>) -> Option<Result<RowAction, String>> {
         let (host, preset, name) = run_key(launch);
         let model = match launch {
@@ -237,7 +237,7 @@ impl App {
             RunRow::Preset { preset, .. } => preset.served_name.clone(),
         };
         drop(rows);
-        // Act here, as Engines would; Esc stays on Catalog. A refused action opens Run with the reason.
+        // Act here, as Devices would; Esc stays on Catalog. A refused action opens Run with the reason.
         match action {
             Some(Ok(RowAction::Inspect(h, s, m))) => return self.open_model_info(h, s, m, now, true),
             Some(Ok(a)) => return self.run_action(a, now),

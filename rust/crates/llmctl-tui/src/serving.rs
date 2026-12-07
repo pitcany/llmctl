@@ -288,7 +288,7 @@ impl App {
         })
     }
 
-    /// The action table of the selected row on Engines, Serving or Run; `None` elsewhere.
+    /// The action table of the selected row on Devices, Serving or Run; `None` elsewhere.
     pub fn selected_actions(&self) -> Option<hosts::RowActions> {
         if self.editing {
             return None;
@@ -306,7 +306,7 @@ impl App {
         }
     }
 
-    /// The selected Serving model as an Engines model row, so both screens share `row_actions`.
+    /// The selected Serving model as a Devices model row, so both screens share `row_actions`.
     pub fn serving_model_row(&self) -> Option<hosts::HostRow<'_>> {
         let rows = self.serving_rows();
         let Some(ServingRow::Model { host, service, id, state }) =

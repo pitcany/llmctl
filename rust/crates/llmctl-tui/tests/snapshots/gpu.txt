@@ -1,4 +1,4 @@
- llmctl  1 Engines  2 Serving  3 Run  4 Operations  5 Logs  6 GPUs/memory  7 Catalog  8 Audit  WRITABLE
+ llmctl  1 Devices  2 Serving  3 Run  4 Operations  5 Logs  6 GPUs/memory  7 Catalog  8 Audit  WRITABLE
 ┌ GPUs / memory ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │workstation  2 GPUs · running vllm-engine, llama-router                                                                           │
 │m5  0 GPUs · running llama-swap                                                                                                   │

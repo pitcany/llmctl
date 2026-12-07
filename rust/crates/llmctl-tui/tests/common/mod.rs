@@ -860,6 +860,34 @@ pub fn target(fake: Arc<Fake>, local: bool) -> HostTarget {
     HostTarget { name: fake.host.clone(), api: fake, local, cache_path: None, last_seen: None }
 }
 
+/// Devices screen, from any level: back to the devices, open `host`, then its `engine`.
+pub async fn open_engine(r: &mut llmctl_tui::Runner<TestBackend>, host: &str, engine: &str) {
+    use llmctl_tui::app::hosts::HostRow;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let key = |c| Some(KeyEvent::new(c, KeyModifiers::NONE));
+    while r.app.open_host.is_some() {
+        r.step(key(KeyCode::Esc)).unwrap();
+    }
+    let find = |r: &llmctl_tui::Runner<TestBackend>, host: &str, engine: Option<&str>| {
+        r.app.host_rows().iter().position(|row| match (row, engine) {
+            (HostRow::Host { name, .. }, None) => *name == host,
+            (HostRow::Engine { kind, .. }, Some(e)) => *kind == e,
+            _ => false,
+        })
+    };
+    r.app.hosts_sel = find(r, host, None).unwrap_or_else(|| panic!("device {host} not found"));
+    r.step(key(KeyCode::Enter)).unwrap();
+    // An engine can be listed only after the device answers (llama-swap lanes).
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while find(r, host, Some(engine)).is_none() {
+        assert!(std::time::Instant::now() < deadline, "engine {engine} not listed on {host}");
+        r.step(None).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    r.app.hosts_sel = find(r, host, Some(engine)).unwrap();
+    r.step(key(KeyCode::Enter)).unwrap();
+}
+
 /// The screen as text, trailing blanks cut (one line per terminal row).
 pub fn render(app: &App, w: u16, h: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
