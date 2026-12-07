@@ -178,7 +178,7 @@ fn kind_name(kind: StoreKind) -> &'static str {
 
 /// True when `text` names `needle` as a whole name: the characters on
 /// either side are not ones a model name or path component is made of.
-fn names(text: &str, needle: &str) -> bool {
+pub(crate) fn names(text: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
@@ -218,17 +218,14 @@ async fn sibling_profiles(env_file: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Everything that still names the target: workload records (model,
-/// launch command, environment, env files and the profiles beside them)
-/// and llama-swap lanes. File contents are matched, never returned.
-async fn references(state: &AppState, needles: &[String]) -> Vec<String> {
-    let hit = |text: &str| needles.iter().any(|n| names(text, n));
-    let mut found: Vec<String> = Vec::new();
+/// Each place a weight can be named, as (label, text): workload records
+/// (model, launch command, environment, env files and the profiles beside
+/// them) and llama-swap lanes. One label can come with several texts.
+pub(crate) async fn reference_texts(state: &AppState) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
     let inv = state.ops.inventory().await;
     for w in &inv.workloads {
-        if hit(&w.model) {
-            found.push(format!("workload {} serves it (model {})", w.name, w.model));
-        }
+        out.push((format!("workload {} serves it (model {})", w.name, w.model), w.model.clone()));
         let Ownership::Managed { definition, .. } = &w.ownership else {
             continue;
         };
@@ -238,11 +235,11 @@ async fn references(state: &AppState, needles: &[String]) -> Vec<String> {
             .chain(definition.exec_start.iter())
             .chain(definition.exec_start_post.iter())
             .flat_map(|c| c.argv.iter());
-        if argv.clone().any(|a| hit(a)) {
-            found.push(format!("workload {}: its launch command names it", w.name));
+        for a in argv {
+            out.push((format!("workload {}: its launch command names it", w.name), a.clone()));
         }
-        if definition.environment.iter().any(|(_, v)| hit(v)) {
-            found.push(format!("workload {}: its environment names it", w.name));
+        for (_, v) in &definition.environment {
+            out.push((format!("workload {}: its environment names it", w.name), v.clone()));
         }
         for env in &definition.environment_files {
             let path = Path::new(&env.path);
@@ -250,9 +247,7 @@ async fn references(state: &AppState, needles: &[String]) -> Vec<String> {
             files.extend(sibling_profiles(path).await);
             for f in files {
                 if let Ok(text) = tokio::fs::read_to_string(&f).await {
-                    if hit(&text) {
-                        found.push(format!("workload {}: profile {} names it", w.name, f.display()));
-                    }
+                    out.push((format!("workload {}: profile {} names it", w.name, f.display()), text));
                 }
             }
         }
@@ -264,15 +259,29 @@ async fn references(state: &AppState, needles: &[String]) -> Vec<String> {
             let Ok(store) = serde_json::from_slice::<crate::lanes::LaneStore>(&bytes) else { continue };
             for lane in &store.records.lanes {
                 let cmd = store.records.expanded_cmd(lane).unwrap_or_default();
-                if hit(&cmd) {
-                    found.push(format!("lane {} of {} runs it", lane.id, store.workload));
-                }
+                out.push((format!("lane {} of {} runs it", lane.id, store.workload), cmd));
             }
         }
     }
+    out
+}
+
+/// The labels of `texts` that name one of `needles`, sorted, once each.
+/// File contents are matched, never returned.
+pub(crate) fn naming(texts: &[(String, String)], needles: &[String]) -> Vec<String> {
+    let mut found: Vec<String> = texts
+        .iter()
+        .filter(|(_, text)| needles.iter().any(|n| names(text, n)))
+        .map(|(label, _)| label.clone())
+        .collect();
     found.sort();
     found.dedup();
     found
+}
+
+/// Everything that still names the target (see `reference_texts`).
+async fn references(state: &AppState, needles: &[String]) -> Vec<String> {
+    naming(&reference_texts(state).await, needles)
 }
 
 // ---- removal ---------------------------------------------------------------------

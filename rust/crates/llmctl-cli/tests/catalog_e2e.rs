@@ -32,16 +32,27 @@ fn touch(p: &Path) {
     std::fs::write(p, "x").unwrap();
 }
 
+/// Weights a scan lists: `config.json` beside a safetensors file.
+fn weights(dir: &Path) {
+    touch(&dir.join("config.json"));
+    touch(&dir.join("model.safetensors"));
+}
+
 fn start() -> Agent {
+    start_with(|_| Vec::new())
+}
+
+/// `extra` adds external workloads (given the agent's root).
+fn start_with(extra: impl Fn(&Path) -> Vec<serde_json::Value>) -> Agent {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    touch(&root.join("models/hf2local/Qwen3.8-27B-FP8/config.json"));
-    touch(&root.join("models/hf2local/New-Model/config.json"));
+    weights(&root.join("models/hf2local/Qwen3.8-27B-FP8"));
+    weights(&root.join("models/hf2local/New-Model"));
     touch(&root.join("ollama/manifests/registry.ollama.ai/library/qwen3-coder/30b"));
-    std::fs::create_dir_all(root.join("cache/hub/models--acme--Small-Model")).unwrap();
+    weights(&root.join("cache/hub/models--acme--Small-Model/snapshots/r1"));
     let host = "workstation";
     let p = |s: &str| root.join(s).display().to_string();
-    let inv = serde_json::json!({"inventory": {
+    let mut inv = serde_json::json!({"inventory": {
         "host": host, "platform": "linux",
         "gpus": [{"host": host, "index": 0}],
         "workloads": [{
@@ -64,6 +75,7 @@ fn start() -> Agent {
         ],
         "revision": 1
     }});
+    inv["inventory"]["workloads"].as_array_mut().unwrap().extend(extra(&root));
     std::fs::write(root.join("inventory.json"), inv.to_string()).unwrap();
     let socket = root.join("control.sock");
     let child = Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
@@ -197,8 +209,10 @@ fn catalog_import_verbs_scan_and_export() {
     assert!(found("Qwen3.8-27B-FP8")["record"].is_string());
     assert!(found("qwen3-coder:30b")["record"].is_string());
     assert!(found("acme/Small-Model")["record"].is_string(), "the sglang record names that repo");
-    assert!(scan["missing"].as_array().unwrap().is_empty());
-    touch(&a.root.join("models/hf2local/Unlisted/config.json"));
+    // The bundle's storeless gpt-oss record names a path that is not here.
+    let gone: Vec<_> = scan["missing"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+    assert_eq!(gone, ["gpt-oss-120b-mxfp4"]);
+    weights(&a.root.join("models/hf2local/Unlisted"));
     std::fs::remove_dir_all(&new_model).unwrap();
     let scan = json(&a, &["model", "scan", "--store", "hf2local", "--json"]);
     assert_eq!(scan["stores"], serde_json::json!(["hf2local"]));
@@ -265,3 +279,59 @@ fn a_record_is_deleted_only_with_its_token_and_while_nothing_names_it() {
     assert_eq!(json(&a, &["model", "delete", "in-a-preset", "--confirm", &fresh, "--json"])["deleted"], true);
 }
 
+
+#[test]
+fn scan_add_skips_weights_without_a_catalog_engine() {
+    let a = start();
+    weights(&a.root.join("cache/hub/models--mlx-community--X-4bit/snapshots/r1"));
+    touch(&a.root.join("models/hf2local/Onnx-Only/config.json"));
+    touch(&a.root.join("models/hf2local/Onnx-Only/model.onnx"));
+    let scan = json(&a, &["model", "scan", "--add", "--json"]);
+    let found = |end: &str| scan["found"].as_array().unwrap().iter().find(|f| f["source"].as_str().unwrap().ends_with(end)).cloned().unwrap();
+    let mlx = found("mlx-community/X-4bit");
+    // An MLX repo is `mlx` on a Mac (a catalog engine, so --add records it) and `none` on Linux.
+    assert_eq!(mlx["engine"], if cfg!(target_os = "macos") { "mlx" } else { "none" });
+    assert_eq!(mlx["record"].is_string(), cfg!(target_os = "macos"), "{mlx:#}");
+    let onnx = found("Onnx-Only");
+    assert_eq!(onnx["engine"], "none");
+    assert!(onnx["record"].is_null(), "--add does not record a weight no engine loads: {onnx:#}");
+    let (code, out, err) = cli(&a, &["model", "scan"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("have no catalog engine (--add skips them)"), "{out}");
+}
+
+#[test]
+fn scan_reports_who_uses_a_weight() {
+    let a = start_with(|root| {
+        vec![serde_json::json!({
+            "name": "gguf-svc", "engine": "fake", "engine_kind": "llama_cpp",
+            "model": root.join("models/hf2local/gg").display().to_string(),
+            "gpus": [{"host": "workstation", "index": 0}], "port": 8102,
+            "unit": {"scope": "user", "name": "llmctl-next-fake-gguf.service"},
+            "authority": {"kind": "systemd_unit", "scope": "user", "unit": "llmctl-next-fake-gguf.service"},
+            "ownership": {"kind": "external"}
+        })]
+    });
+    touch(&a.root.join("models/hf2local/gg/model-Q4.gguf"));
+    touch(&a.root.join("models/hf2local/spare/spare-Q4.gguf"));
+    let scan = json(&a, &["model", "scan", "--json"]);
+    let found = |end: &str| scan["found"].as_array().unwrap().iter().find(|f| f["source"].as_str().unwrap().ends_with(end)).cloned().unwrap();
+    let gg = found("/gg");
+    assert_eq!(gg["engine"], "llama_cpp");
+    assert_eq!(gg["used_by"][0].as_str().map(|s| s.starts_with("workload gguf-svc serves it")), Some(true), "{gg:#}");
+    assert!(found("/spare").get("used_by").is_none(), "an unused weight has no used_by");
+    let (_, out, _) = cli(&a, &["model", "scan"]);
+    assert!(out.lines().any(|l| l.ends_with("/gg (in use)")), "{out}");
+}
+
+#[test]
+fn scan_lists_a_record_without_a_store_whose_path_is_gone() {
+    let a = start();
+    json(&a, &["model", "add", "far-away", "--engine", "llama_cpp", "--path", "/nowhere/far-away.gguf", "--json"]);
+    assert!(json(&a, &["model", "show", "far-away", "--json"])["store"].is_null());
+    let scan = json(&a, &["model", "scan", "--json"]);
+    let gone: Vec<_> = scan["missing"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+    assert_eq!(gone, ["far-away"]);
+    // A scan of one store checks only that store's records.
+    assert!(json(&a, &["model", "scan", "--store", "hf2local", "--json"])["missing"].as_array().unwrap().is_empty());
+}

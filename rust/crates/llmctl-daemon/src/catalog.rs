@@ -552,18 +552,69 @@ fn name_of(p: &Path) -> String {
     p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string()
 }
 
-/// Weights a store holds, as (engine, source, path).
-pub fn scan_store(st: &ModelStore) -> Vec<(String, String, String)> {
+/// The engine that loads weights made of `files` (file names), from the
+/// file format: `llama_cpp`, `vllm`, `mlx`, or `none` (weights no llmctl
+/// engine loads). `None`: no weight file at all (tokenizer only, partial
+/// download), which the scan does not list.
+fn engine_for(files: &[String], config_json: Option<&str>, name: &str, mac: bool) -> Option<&'static str> {
+    let ends = |exts: &[&str]| files.iter().any(|f| exts.iter().any(|e| f.ends_with(e)));
+    if ends(&[".gguf"]) {
+        return Some("llama_cpp");
+    }
+    if files.iter().any(|f| f == "config.json") && ends(&[".safetensors"]) {
+        let quantized = config_json
+            .and_then(|c| serde_json::from_str::<Value>(c).ok())
+            .is_some_and(|v| v.get("quantization").is_some_and(Value::is_object));
+        let lower = name.to_ascii_lowercase();
+        let mlx = quantized || lower.contains("mlx") || lower.contains("mtplx");
+        return Some(match (mlx, mac) {
+            (true, true) => "mlx",
+            (false, false) => "vllm",
+            _ => "none",
+        });
+    }
+    if ends(&[".safetensors", ".onnx", ".bin", ".pth", ".pt", ".ckpt", ".npz"]) {
+        return Some("none");
+    }
+    None
+}
+
+/// File names in `d` and in the directories one level below it.
+fn files_in(d: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in dirs(d) {
+        if e.is_dir() {
+            out.extend(dirs(&e).iter().map(|f| name_of(f)));
+        } else {
+            out.push(name_of(&e));
+        }
+    }
+    out
+}
+
+/// Weights a store holds, as (engine, source, path). `mac` picks MLX over
+/// vLLM for safetensors weights.
+pub fn scan_store(st: &ModelStore, mac: bool) -> Vec<(String, String, String)> {
     let root = Path::new(&st.path);
     let mut out = Vec::new();
     match st.kind {
         StoreKind::HfCache => {
             for d in dirs(root) {
                 let n = name_of(&d);
-                if let Some(rest) = n.strip_prefix("models--") {
-                    if let Some((org, name)) = rest.split_once("--") {
-                        out.push(("vllm".into(), format!("{org}/{name}"), d.display().to_string()));
+                let Some((org, name)) = n.strip_prefix("models--").and_then(|r| r.split_once("--")) else {
+                    continue;
+                };
+                let repo = format!("{org}/{name}");
+                let mut files = Vec::new();
+                let mut config = None;
+                for rev in dirs(&d.join("snapshots")) {
+                    files.extend(files_in(&rev));
+                    if config.is_none() {
+                        config = std::fs::read_to_string(rev.join("config.json")).ok();
                     }
+                }
+                if let Some(engine) = engine_for(&files, config.as_deref(), &repo, mac) {
+                    out.push((engine.into(), repo, d.display().to_string()));
                 }
             }
         }
@@ -573,12 +624,20 @@ pub fn scan_store(st: &ModelStore) -> Vec<(String, String, String)> {
                 if n.starts_with('.') {
                     continue;
                 }
-                if d.is_file() && n.ends_with(".gguf") {
-                    out.push(("llama_cpp".into(), d.display().to_string(), d.display().to_string()));
-                } else if d.join("config.json").is_file() {
-                    out.push(("vllm".into(), d.display().to_string(), d.display().to_string()));
-                } else if d.is_dir() && dirs(&d).iter().any(|f| name_of(f).ends_with(".gguf")) {
-                    out.push(("llama_cpp".into(), d.display().to_string(), d.display().to_string()));
+                let files = if d.is_file() && n.ends_with(".gguf") {
+                    vec![n.clone()]
+                } else if d.is_dir() {
+                    dirs(&d).iter().map(|f| name_of(f)).collect()
+                } else {
+                    continue;
+                };
+                // Only a GGUF file, or a directory with config.json or a GGUF file.
+                if !files.iter().any(|f| f == "config.json" || f.ends_with(".gguf")) {
+                    continue;
+                }
+                let config = std::fs::read_to_string(d.join("config.json")).ok();
+                if let Some(engine) = engine_for(&files, config.as_deref(), &n, mac) {
+                    out.push((engine.into(), d.display().to_string(), d.display().to_string()));
                 }
             }
         }
@@ -605,7 +664,8 @@ pub fn scan_store(st: &ModelStore) -> Vec<(String, String, String)> {
         }
         StoreKind::Lmstudio => {
             for publisher in dirs(root) {
-                if !publisher.is_dir() || name_of(&publisher).starts_with('.') {
+                // `_`: LM Studio's own (`__shared`), not a publisher.
+                if !publisher.is_dir() || name_of(&publisher).starts_with(['.', '_']) {
                     continue;
                 }
                 for model in dirs(&publisher) {
@@ -650,26 +710,46 @@ pub async fn scan(state: &AppState, req: &ScanRequest) -> Result<ScanResponse, C
     let mut found = Vec::new();
     for st in &chosen {
         let st2 = st.clone();
-        let items = tokio::task::spawn_blocking(move || scan_store(&st2))
+        let items = tokio::task::spawn_blocking(move || scan_store(&st2, cfg!(target_os = "macos")))
             .await
             .map_err(|e| CatalogError::Io(e.to_string()))?;
         for (engine, source, path) in items {
             let record = record_for(&store.models, &engine, &source, &path).map(|m| m.id.clone());
-            found.push(ScanFound { store: st.name.clone(), engine, source, path, record });
+            found.push(ScanFound { store: st.name.clone(), engine, source, path, record, used_by: Vec::new() });
         }
     }
-    // Records in a scanned store whose absolute path is gone.
+    // Who still names an uncataloged weight in the HF cache or a directory.
+    let texts = crate::weights::reference_texts(state).await;
+    for f in found.iter_mut().filter(|f| f.record.is_none()) {
+        let Some(st) = chosen.iter().find(|s| s.name == f.store) else { continue };
+        let mut needles = vec![f.path.clone()];
+        match st.kind {
+            StoreKind::HfCache => {
+                needles.push(f.source.clone());
+                needles.push(format!("models--{}", f.source.replacen('/', "--", 1)));
+            }
+            StoreKind::Directory => {}
+            _ => continue,
+        }
+        f.used_by = crate::weights::naming(&texts, &needles);
+    }
+    // Records whose absolute path is gone: in a scanned store, or (every
+    // store scanned) with no store at all.
     let names: Vec<&str> = chosen.iter().map(|s| s.name.as_str()).collect();
     let missing: Vec<CatalogModel> = store
         .models
         .iter()
-        .filter(|m| m.store.as_deref().is_some_and(|s| names.contains(&s)))
+        .filter(|m| match m.store.as_deref() {
+            Some(s) => names.contains(&s),
+            None => req.store.is_none(),
+        })
         .filter(|m| m.path.as_deref().is_some_and(|p| p.starts_with('/') && !Path::new(p).exists()))
         .cloned()
         .collect();
     let mut added = 0;
     if req.add {
-        for f in found.iter_mut().filter(|f| f.record.is_none()) {
+        // `none` (and any engine a record may not carry) is never added.
+        for f in found.iter_mut().filter(|f| f.record.is_none() && cat::ENGINES.contains(&f.engine.as_str())) {
             let source_is_path = f.source == f.path;
             let m = CatalogModel {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -714,15 +794,21 @@ mod tests {
             std::fs::create_dir_all(r.join(p).parent().unwrap()).unwrap();
             std::fs::write(r.join(p), "x").unwrap();
         };
-        mk("hf/models--Qwen--Qwen3-8B/snapshots");
+        touch("hf/models--Qwen--Qwen3-8B/snapshots/r1/config.json");
+        touch("hf/models--Qwen--Qwen3-8B/snapshots/r1/model.safetensors");
+        touch("hf/models--unsloth--G-GGUF/snapshots/r1/Q4/g-Q4.gguf");
+        mk("hf/models--x--partial/blobs");
+        touch("hf/models--x--tok/snapshots/r1/tokenizer.json");
         mk("hf/datasets--x--y");
         touch("dir/Q-AWQ/config.json");
+        touch("dir/Q-AWQ/model.safetensors");
         touch("dir/gg/model-Q4.gguf");
         touch("dir/solo.gguf");
         mk("dir/empty");
         touch("ol/manifests/registry.ollama.ai/library/qwen3/8b");
         touch("ol/manifests/hf.co/bartowski/x/latest");
         mk("lms/qwen/qwen3-4b");
+        mk("lms/__shared/x");
         let st = |name: &str, kind| ModelStore {
             name: name.into(),
             kind,
@@ -730,12 +816,32 @@ mod tests {
             reserve_gib: 1,
             workload: None,
         };
-        let got = |s: ModelStore| scan_store(&s).into_iter().map(|(e, src, _)| format!("{e} {src}")).collect::<Vec<_>>();
-        assert_eq!(got(st("hf", StoreKind::HfCache)), vec!["vllm Qwen/Qwen3-8B"]);
+        let got = |s: ModelStore| scan_store(&s, false).into_iter().map(|(e, src, _)| format!("{e} {src}")).collect::<Vec<_>>();
+        assert_eq!(got(st("hf", StoreKind::HfCache)), vec!["vllm Qwen/Qwen3-8B", "llama_cpp unsloth/G-GGUF"]);
         let dir = got(st("dir", StoreKind::Directory));
         assert_eq!(dir.len(), 3, "{dir:?}");
         assert!(dir[0].starts_with("vllm ") && dir[0].ends_with("Q-AWQ"), "{dir:?}");
         assert_eq!(got(st("ol", StoreKind::Ollama)), vec!["ollama hf.co/bartowski/x:latest", "ollama qwen3:8b"]);
         assert_eq!(got(st("lms", StoreKind::Lmstudio)), vec!["lmstudio qwen/qwen3-4b"]);
+    }
+
+    #[test]
+    fn the_engine_comes_from_the_file_format() {
+        let f = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let st = f(&["config.json", "model.safetensors"]);
+        let quant = Some(r#"{"quantization": {"bits": 4}}"#);
+        for mac in [false, true] {
+            assert_eq!(engine_for(&f(&["x-Q4.gguf"]), None, "x", mac), Some("llama_cpp"));
+            assert_eq!(engine_for(&f(&["model.onnx", "config.json"]), None, "x", mac), Some("none"));
+            assert_eq!(engine_for(&f(&["tokenizer.json", "config.json"]), None, "x", mac), None);
+        }
+        assert_eq!(engine_for(&st, Some("{}"), "Qwen/X", false), Some("vllm"));
+        assert_eq!(engine_for(&st, Some("{}"), "Qwen/X", true), Some("none"));
+        assert_eq!(engine_for(&st, quant, "Qwen/X", true), Some("mlx"));
+        assert_eq!(engine_for(&st, quant, "Qwen/X", false), Some("none"));
+        assert_eq!(engine_for(&st, None, "mlx-community/X", true), Some("mlx"));
+        assert_eq!(engine_for(&st, None, "mlx-community/X", false), Some("none"));
+        // A string `quantization` (a vLLM config field) is not the MLX marker.
+        assert_eq!(engine_for(&st, Some(r#"{"quantization": "awq"}"#), "Qwen/X", false), Some("vllm"));
     }
 }

@@ -1,6 +1,6 @@
 # TUI plan: device › engine › model (2026-12-06)
 
-Status: M1 and M2 done and deployed (`0d50a3c`). M3 done (2026-12-06), committed on main, not deployed. M4 to M6 open.
+Status: M1 and M2 done and deployed (`0d50a3c`). M3 done (`93cd3d8`), M4 agent part (M4a) done; both committed on main, not deployed. M4b to M6 open.
 M3 and M4 have an implementation plan (section "M3 and M4 implementation plan").
 
 ## Goal
@@ -29,6 +29,21 @@ the path as a breadcrumb. Esc goes up one level.
 8. Speech, image and OCR weights with no llmctl engine show under a read-only
    pseudo-engine "Other weights" per device: size, store, path. No start/stop.
 
+## Owner decisions (M4, 2026-12-06)
+
+These answer the "Owner questions" below and override the plan where they differ.
+
+1. `mlx` becomes a catalog engine (`ENGINES`). The Python registry export may
+   then carry a `runtime` Python does not know; accepted, Python is retired as
+   controller. `R` adds MLX weights on the Macs.
+2. `gpt-oss-120b-mxfp4` on mbp2 and m5: the plan default. It shows under
+   llama.cpp as "weights not on this device". Delete nothing.
+3. An unused GGUF lists only on a device that has a llama.cpp or ds4 service
+   or lane. No llama.cpp engine row made of on-disk rows alone (mbp2).
+4. Confirmed: speech, image and OCR weights all wait for M5; `R` adds and `F`
+   scans on Devices; junk names are hidden on Devices and still listed by
+   `llmctl model scan`.
+
 ## Facts found (2026-12-06)
 
 - Scan counts of weights not in the catalog: workstation 97, mbp2 35, m5 16.
@@ -45,7 +60,7 @@ the path as a breadcrumb. Esc goes up one level.
 |---|------|----------|
 | M1 ✓ `40e9225` | Rename the screen to Devices. Strict three levels. Breadcrumb title. Esc up one level. The engine-first view (`v`) is removed. | 3 h |
 | M2 ✓ `2e83a9c` | Real engines: single-model workloads under their engine kind; llama-swap entries classified from `cmd`; forwarders hidden on the forwarding device. | 5 h |
-| M3 ✓ (commit "group Devices models by kind") | Model kind per row (catalog tag, else name rule). Group by kind. `cloud` tag. | 3 h |
+| M3 ✓ `93cd3d8` | Model kind per row (catalog tag, else name rule). Group by kind. `cloud` tag. | 3 h |
 | M4 | "On disk, not set up" rows from the scan, with an add key. Scan label from file format on Macs. | 4 h |
 | M5 | "Other weights" pseudo-engine per device. | 2 h |
 | M6 | Serving, Recent and favorites rows show the same `device › engine › model` text. | 1 h |

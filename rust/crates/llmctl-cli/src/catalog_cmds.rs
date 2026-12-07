@@ -322,7 +322,12 @@ pub async fn cmd_model_catalog(cli: &Cli, cmd: ModelCatalogCmd) -> Result<u8, Cl
             let new: Vec<_> = resp.found.iter().filter(|f| f.record.is_none() || add).collect();
             println!("scanned {}: {} weights found", resp.stores.join(", "), resp.found.len());
             for f in resp.found.iter().filter(|f| f.record.is_none()) {
-                println!("  not cataloged  {:<10} {:<9} {}", f.store, f.engine, f.source);
+                let in_use = if f.used_by.is_empty() { "" } else { " (in use)" };
+                println!("  not cataloged  {:<10} {:<9} {}{in_use}", f.store, f.engine, f.source);
+            }
+            let no_engine = resp.found.iter().filter(|f| !llmctl_core::catalog::ENGINES.contains(&f.engine.as_str())).count();
+            if no_engine > 0 {
+                println!("  {no_engine} have no catalog engine (--add skips them)");
             }
             for m in &resp.missing {
                 println!("  gone           {:<10} {:<9} {} ({})", m.store.as_deref().unwrap_or("-"), m.engine, m.path.as_deref().unwrap_or("-"), m.name);

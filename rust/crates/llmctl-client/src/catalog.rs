@@ -444,13 +444,17 @@ pub struct ScanFound {
     /// The record that already points at it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<String>,
+    /// For an uncataloged weight: what still names it (workload, profile, lane).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used_by: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanResponse {
     pub stores: Vec<String>,
     pub found: Vec<ScanFound>,
-    /// Records in a scanned store whose weights are not there.
+    /// Records whose weights are not there: in a scanned store, or (scan of
+    /// every store) with no store and an absolute path that is gone.
     pub missing: Vec<CatalogModel>,
     pub added: usize,
     pub revision: u64,

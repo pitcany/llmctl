@@ -16,10 +16,13 @@ use serde_json::Value;
 
 use crate::acquire::{ModelStore, StoreKind};
 
-/// Python `RuntimeName` values a record may carry. `openai` is not here:
-/// an OpenAI-compatible endpoint is a route, not weights on a host.
+/// Engines a record may carry: Python `RuntimeName` values, plus `mlx`
+/// (owner decision 2026-12-06; the Python registry does not know it, and
+/// Python no longer controls). `openai` is not here: an OpenAI-compatible
+/// endpoint is a route, not weights on a host.
 pub const ENGINES: &[&str] = &[
     "vllm",
+    "mlx",
     "llama_cpp",
     "lmstudio",
     "ollama",
