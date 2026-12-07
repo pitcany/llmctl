@@ -286,7 +286,7 @@ async fn references(state: &AppState, needles: &[String]) -> Vec<String> {
 
 // ---- removal ---------------------------------------------------------------------
 
-async fn dir_bytes(path: &Path) -> Option<u64> {
+pub(crate) async fn dir_bytes(path: &Path) -> Option<u64> {
     let out = tokio::process::Command::new("du").arg("-sk").arg(path).output().await.ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let kib: u64 = text.split_whitespace().next()?.parse().ok()?;

@@ -2284,8 +2284,9 @@ impl App {
                         }
                         self.set_scan(host.clone(), Ok(s));
                         if self.screen == Screen::Hosts {
-                            let n = self.on_disk.get(&host).map_or(0, Vec::len);
-                            self.message = Some(format!("{host}: {n} weights on disk are not set up"));
+                            let items = self.on_disk.get(&host).map_or(&[][..], Vec::as_slice);
+                            let other = items.iter().filter(|d| d.family == hosts::OTHER).count();
+                            self.message = Some(format!("{host}: {} weights on disk are not set up · {other} other weights", items.len() - other));
                         }
                         let n = self.catalog_rows().len();
                         clamp(&mut self.catalog_sel, n);

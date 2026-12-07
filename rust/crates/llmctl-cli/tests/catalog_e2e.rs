@@ -320,6 +320,9 @@ fn scan_reports_who_uses_a_weight() {
     assert_eq!(gg["engine"], "llama_cpp");
     assert_eq!(gg["used_by"][0].as_str().map(|s| s.starts_with("workload gguf-svc serves it")), Some(true), "{gg:#}");
     assert!(found("/spare").get("used_by").is_none(), "an unused weight has no used_by");
+    // Devices lists an unused weight with its disk use; a weight in use needs none.
+    assert!(found("/spare")["size_bytes"].as_u64().is_some(), "{scan:#}");
+    assert!(gg.get("size_bytes").is_none(), "{gg:#}");
     let (_, out, _) = cli(&a, &["model", "scan"]);
     assert!(out.lines().any(|l| l.ends_with("/gg (in use)")), "{out}");
 }

@@ -447,6 +447,9 @@ pub struct ScanFound {
     /// For an uncataloged weight: what still names it (workload, profile, lane).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub used_by: Vec<String>,
+    /// Disk use of an uncataloged weight nothing uses (`du`); older agents send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -665,6 +665,7 @@ fn on_disk(store: &str, engine: &str, source: &str, path: &str) -> llmctl_client
         path: path.into(),
         record: None,
         used_by: Vec::new(),
+        size_bytes: None,
     }
 }
 
@@ -724,8 +725,8 @@ fn weights_on_disk_list_dim_under_the_engine_that_runs_them() {
     let mlx = render(&app, 100, 30);
     assert!(mlx.contains("On disk, not set up (1)"), "{mlx}");
     assert!(mlx.contains("Qwen4-8B-4bit  (hf-cache)") && mlx.contains("on disk, not set up"), "{mlx}");
-    // The `none` item lists on no engine (it waits for M5).
-    assert!(!app.on_disk["m5"].iter().any(|d| d.found.engine == "none"));
+    // The `none` item lists under "Other weights" only (M5).
+    assert!(app.on_disk["m5"].iter().all(|d| (d.found.engine == "none") == (d.family == llmctl_tui::app::hosts::OTHER)));
 }
 
 #[test]
@@ -775,9 +776,10 @@ fn a_weight_in_use_or_already_listed_is_not_an_on_disk_row() {
         let rows = app.host_rows();
         assert!(!rows.iter().any(|r| matches!(r, llmctl_tui::app::hosts::HostRow::Model(m) if m.state == "On disk")), "{kind}: {:?}", model_ids(&app));
     }
-    // Only the Ollama and LM Studio items pass the scan filter; the live lists hide them.
-    let kept: Vec<_> = app.on_disk["mbp2"].iter().map(|d| d.found.source.as_str()).collect();
-    assert_eq!(kept, ["qwen3:8b", "Qwen/Qwen3-Embedding-8B-GGUF"]);
+    // The Ollama and LM Studio items pass the scan filter, the live lists hide them;
+    // the speech weight waits under "Other weights" (M5).
+    let kept: Vec<_> = app.on_disk["mbp2"].iter().map(|d| (d.found.source.as_str(), d.family.as_str())).collect();
+    assert_eq!(kept, [("qwen3:8b", "ollama"), ("Qwen/Qwen3-Embedding-8B-GGUF", "lm_studio"), ("Qwen/Qwen3-ASR-1.7B", "other")]);
 }
 
 /// m5 with the MLX engine open and the on-disk MLX repo selected.
@@ -910,4 +912,99 @@ fn selection_stays_on_the_model_when_on_disk_rows_arrive() {
     scan_done(&mut app, "m5", m5_scan(), vec![]);
     assert_eq!(model_ids(&app), ["qwen35b-m5", "Qwen4-8B-4bit"]);
     assert_eq!(model_ids(&app)[app.hosts_sel], "qwen35b-m5");
+}
+
+// ---- M5: "Other weights", read-only, per device ----
+
+/// m5 scan: one MLX chat repo (on-disk under MLX), and weights no llmctl engine runs.
+fn m5_other_scan() -> Vec<llmctl_client::catalog::ScanFound> {
+    let sized = |mut f: llmctl_client::catalog::ScanFound, gib: u64| {
+        f.size_bytes = Some(gib << 30);
+        f
+    };
+    let mut used = on_disk("hf-cache", "none", "Systran/faster-whisper-small", "/hf/models--Systran--faster-whisper-small");
+    used.used_by = vec!["workload speaches serves it".into()];
+    vec![
+        on_disk("hf-cache", "mlx", "mlx-community/Qwen4-8B-4bit", "/hf/models--mlx-community--Qwen4-8B-4bit"),
+        // An MLX-labelled speech weight and a vLLM-labelled OCR weight: Other weights all the same.
+        sized(on_disk("hf-cache", "mlx", "Qwen/Qwen3-ASR-1.7B", "/hf/models--Qwen--Qwen3-ASR-1.7B"), 4),
+        on_disk("hf-cache", "vllm", "datalab-to/indra-ocr", "/hf/models--datalab-to--indra-ocr"),
+        sized(on_disk("hf-cache", "none", "Comfy-Org/flux2-klein-4B", "/hf/models--Comfy-Org--flux2-klein-4B"), 9),
+        on_disk("hf-cache", "none", "onnx/thing", "/hf/models--onnx--thing"),
+        on_disk("hf-cache", "none", "Xenova/llama-3-tokenizer", "/hf/tok"),
+        used,
+    ]
+}
+
+fn engine_kinds(app: &App) -> Vec<String> {
+    use llmctl_tui::app::hosts::HostRow;
+    app.host_rows().iter().filter_map(|r| match r { HostRow::Engine { kind, .. } => Some(kind.to_string()), _ => None }).collect()
+}
+
+#[test]
+fn other_weights_list_engineless_speech_image_and_ocr_weights_once() {
+    let mut app = App::new(vec!["m5".into()], false);
+    m5_open(&mut app);
+    scan_done(&mut app, "m5", m5_other_scan(), vec![]);
+    assert_eq!(app.message.as_deref(), Some("m5: 1 weights on disk are not set up · 4 other weights"));
+    // Last, after the real engines; no vLLM row from the OCR weight's label.
+    assert_eq!(engine_kinds(&app), ["llama_cpp", "mlx", "other"]);
+    let engines = render(&app, 100, 30);
+    assert!(engines.contains("Other weights   4 weights · read-only"), "{engines}");
+    assert!(engines.contains("MLX   1 model · 0 running · 1 on disk"), "{engines}");
+
+    // Opening it reads no engine: the rows come from the scan.
+    app.hosts_sel = 2;
+    let reqs = press(&mut app, KeyCode::Enter);
+    assert!(!reqs.iter().any(|r| matches!(r, Request::EngineModels { kind, .. } if kind == "other")), "{reqs:?}");
+    // Chat first (untitled), then speech, image and OCR. Junk and weights in use stay hidden.
+    assert_eq!(model_ids(&app), ["thing", "Qwen3-ASR-1.7B", "indra-ocr", "flux2-klein-4B"]);
+    let screen = render(&app, 100, 30);
+    assert!(screen.contains("Devices · m5 › Other weights › thing "), "{screen}");
+    assert!(screen.contains("Speech, image and OCR"), "{screen}");
+    assert!(!screen.contains("On disk, not set up ("), "{screen}");
+    assert!(screen.contains("Qwen3-ASR-1.7B  (hf-cache)"), "{screen}");
+    assert!(screen.contains("4.00 GiB · speech · /hf/models--Qwen--Qwen3-ASR-1.7B"), "{screen}");
+    assert!(screen.contains("size unknown · OCR · /hf/models--datalab-to--indra-ocr"), "{screen}");
+
+    // No double listing: MLX keeps only its chat repo as on-disk.
+    open_kind(&mut app, "mlx");
+    assert_eq!(model_ids(&app), ["qwen35b-m5", "Qwen4-8B-4bit"]);
+    assert!(render(&app, 100, 30).contains("On disk, not set up (1)"));
+}
+
+#[test]
+fn other_weights_rows_refuse_every_action_with_the_reason() {
+    let mut app = App::new(vec!["m5".into()], false);
+    m5_open(&mut app);
+    scan_done(&mut app, "m5", m5_other_scan(), vec![]);
+    open_kind(&mut app, "other");
+    press(&mut app, KeyCode::Down);
+    let id = model_ids(&app)[app.hosts_sel].clone();
+    for c in ['p', 's', 'u', 'S', 'T', 'i', 'l', 'R', '*'] {
+        app.message = None;
+        assert!(press(&mut app, KeyCode::Char(c)).is_empty(), "{c}");
+        assert!(app.modal.is_none(), "{c}");
+        assert!(app.message.as_deref().is_some_and(|m| m.contains(&id) && m.contains("read-only")), "{c}: {:?}", app.message);
+    }
+    assert!(press(&mut app, KeyCode::Enter).is_empty());
+    assert!(app.modal.is_none() && app.favorites.is_empty());
+    // The footer offers nothing; Help lists each key with the reason.
+    let screen = render(&app, 132, 40);
+    assert!(screen.contains("m5 · Other weights · On disk (no llmctl engine)"), "{screen}");
+    assert!(screen.contains("Size     4.00 GiB") && screen.contains("Engine   none in llmctl"), "{screen}");
+    assert!(!screen.contains("R Add to catalog"), "{screen}");
+    press(&mut app, KeyCode::Char('?'));
+    let help = render(&app, 132, 50);
+    assert!(help.contains("R     — Qwen3-ASR-1.7B: no llmctl engine runs it"), "{help}");
+    assert!(!help.contains("*     Favorite"), "{help}");
+}
+
+#[test]
+fn a_device_without_such_weights_has_no_other_weights_row() {
+    let mut app = App::new(vec!["m5".into()], false);
+    m5_open(&mut app);
+    scan_done(&mut app, "m5", m5_scan().into_iter().filter(|f| f.engine != "none").collect(), vec![]);
+    assert!(!engine_kinds(&app).contains(&"other".to_string()));
+    assert!(!render(&app, 100, 30).contains("Other weights"));
 }

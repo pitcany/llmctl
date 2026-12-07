@@ -1,6 +1,6 @@
 # TUI plan: device › engine › model (2026-12-06)
 
-Status: M1 and M2 done and deployed (`0d50a3c`). M3 (`93cd3d8`) and M4 (agent `0e22f3e`, TUI: commit "list on-disk weights") done, committed on main, not deployed. M5 and M6 open. Deploy the M4 agents before the TUI.
+Status: M1 to M4 done and deployed (`6d1f76a`). M5 (commit "Other weights") done, committed on main, not deployed; its size column needs the M5 agent on each device. M6 open.
 M3 and M4 have an implementation plan (section "M3 and M4 implementation plan").
 
 ## Goal
@@ -62,7 +62,7 @@ These answer the "Owner questions" below and override the plan where they differ
 | M2 ✓ `2e83a9c` | Real engines: single-model workloads under their engine kind; llama-swap entries classified from `cmd`; forwarders hidden on the forwarding device. | 5 h |
 | M3 ✓ `93cd3d8` | Model kind per row (catalog tag, else name rule). Group by kind. `cloud` tag. | 3 h |
 | M4 ✓ `0e22f3e` + TUI commit | "On disk, not set up" rows from the scan, with an add key. Scan label from file format on Macs. | 4 h |
-| M5 | "Other weights" pseudo-engine per device. | 2 h |
+| M5 ✓ commit "Other weights" | "Other weights" pseudo-engine per device. | 2 h |
 | M6 | Serving, Recent and favorites rows show the same `device › engine › model` text. | 1 h |
 
 Total: about 18 h. Each milestone is one commit, deployed and documented.
@@ -126,6 +126,29 @@ Total: about 18 h. Each milestone is one commit, deployed and documented.
   `gpt-oss-120b-mxfp4`) is now in `missing` of a full scan.
 - Row counts per device after the change: not measured. They need the new
   agent on each device (`llmctl model scan --host <h>`); count them at deploy.
+
+## M5 notes (2026-12-06)
+
+- `on_disk_items` (`hosts.rs`) no longer drops weights: an item with engine
+  `none`, or of kind speech, image or OCR (whatever its label, also Qwen3-ASR
+  and Qwen3-TTS), gets the family `other` (`hosts::OTHER`). The M4 engines
+  never list it, so nothing lists twice. Junk names, weights with a record and
+  weights in use stay hidden, as in M4.
+- "Other weights" is the last engine row of a device (`N weights ·
+  read-only`), shown only when the device has such a weight. Opening it reads
+  no engine (`request_engine_models` drops `other`). Rows group by kind (chat
+  untitled, then "Speech, image and OCR", then "Other"); each row shows name,
+  store, size, kind, path. Every action key and `*` refuse with
+  "`<name>`: no llmctl engine runs it; Other weights are read-only"; Help lists
+  the same reason per key.
+- Size: one wire field, `ScanFound.size_bytes` (optional, no protocol bump).
+  The agent's scan runs `du -sk` (`weights::dir_bytes`) for each hf-cache or
+  directory weight that has no record and that nothing uses. Until the agent
+  on a device runs this build, rows say `size unknown`.
+- Cost: built once per scan answer (as M4). `host_rows()` for 100 Ollama rows,
+  100 catalog records and 30 on-disk items, release, best of 50 batches, base
+  and M5 binaries run in turn on a loaded machine: base 89 µs, M5 84 µs (noise;
+  the per-frame work did not change). No kind cache.
 
 ## M3 and M4 implementation plan
 

@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 
 use crate::app::serving::ServingRow;
-use crate::app::hosts::{HostRow, LanePreviewState, ModelEvidence, engine_kind, engine_label, family_label, model_server};
+use crate::app::hosts::{HostRow, LanePreviewState, ModelEvidence, engine_kind, engine_label, family_label, model_server, OTHER};
 use crate::app::{op_active, short, App, CatalogRow, Modal, PreviewPlan, Progress, RunRow, Screen, WatchStatus};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -351,6 +351,11 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
             }
             if let HostRow::Engine { kind, models, running, on_disk } = row {
                 let marker = if n == app.hosts_sel { "→ ▸" } else { "  ▸" };
+                if *kind == OTHER {
+                    let noun = if *on_disk == 1 { "weight" } else { "weights" };
+                    items.push(ListItem::new(format!("{marker} {}   {on_disk} {noun} · read-only", family_label(kind))));
+                    continue;
+                }
                 let noun = if *models == 1 { "model" } else { "models" };
                 let disk = if *on_disk > 0 { format!(" · {on_disk} on disk") } else { String::new() };
                 items.push(ListItem::new(format!("{marker} {}   {models} {noun} · {running} running{disk}", family_label(kind))));
@@ -410,6 +415,13 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
             }
             match row {
                 HostRow::Engine { .. } | HostRow::Host { .. } => {}
+                HostRow::Model(m) if m.engine == OTHER => {
+                    let ModelEvidence::OnDisk { found } = &m.evidence else { continue };
+                    items.push(ListItem::new(vec![
+                        Line::styled(format!("  {}  ({})", m.id, found.store), DIM),
+                        Line::styled(format!("    {} · {} · {}", size_text(found), crate::kind::label(m.kind), found.path), DIM),
+                    ]));
+                }
                 HostRow::Model(m) if matches!(m.evidence, ModelEvidence::OnDisk { .. }) => {
                     let kind = if m.kind == crate::kind::ModelKind::Chat { String::new() } else { format!(" · {}", crate::kind::label(m.kind)) };
                     items.push(ListItem::new(vec![
@@ -677,7 +689,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                     None => "via llama-swap".to_string(),
                 },
                 Some(w) => engine_label(engine_kind(w.workload)).to_string(),
-                None => engine_label(open_kind).to_string(),
+                None => family_label(open_kind).to_string(),
             };
             let state_part = match &m.state_detail {
                 Some(d) => format!("{} ({d})", m.state),
@@ -737,7 +749,12 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                     detail_lines.push(Line::raw(format!("Path     {}", found.path)));
                     detail_lines.push(Line::raw(format!("Store    {}", found.store)));
                     detail_lines.push(Line::raw(format!("Source   {}", found.source)));
-                    detail_lines.push(Line::raw("Add      R adds this weight to the catalog"));
+                    if m.engine == OTHER {
+                        detail_lines.push(Line::raw(format!("Size     {}", size_text(found))));
+                        detail_lines.push(Line::styled("Engine   none in llmctl: read-only, nothing starts it", DIM));
+                    } else {
+                        detail_lines.push(Line::raw("Add      R adds this weight to the catalog"));
+                    }
                 }
                 ModelEvidence::Service => {}
             }
@@ -1949,7 +1966,7 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
             })
             .chain(app.download_available().then(|| Line::raw("D     Download model…")))
             .chain((app.screen == Screen::Hosts && app.open_host.is_some()).then(|| Line::raw("F     Scan the stores of this device")))
-            .chain((app.screen == Screen::Hosts && matches!(app.host_rows().get(app.hosts_sel), Some(crate::app::hosts::HostRow::Model(_))))
+            .chain((app.screen == Screen::Hosts && matches!(app.host_rows().get(app.hosts_sel), Some(HostRow::Model(m)) if !matches!(m.evidence, ModelEvidence::OnDisk { .. })))
                 .then(|| Line::raw("*     Favorite / not favorite: favorites are listed first")))
             .collect(),
         ),
@@ -2211,6 +2228,11 @@ pub fn fmt_intent(raw: &str) -> String {
         Some(state) => state.to_string(),
         None => raw.to_string(),
     }
+}
+
+/// A scanned weight's size; an agent older than the size field sends none.
+fn size_text(found: &llmctl_client::catalog::ScanFound) -> String {
+    found.size_bytes.map_or_else(|| "size unknown".into(), crate::gguf_picker::fmt_bytes)
 }
 
 fn truncate(s: &str, n: usize) -> String {

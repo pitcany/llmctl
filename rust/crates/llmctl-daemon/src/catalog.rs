@@ -715,7 +715,7 @@ pub async fn scan(state: &AppState, req: &ScanRequest) -> Result<ScanResponse, C
             .map_err(|e| CatalogError::Io(e.to_string()))?;
         for (engine, source, path) in items {
             let record = record_for(&store.models, &engine, &source, &path).map(|m| m.id.clone());
-            found.push(ScanFound { store: st.name.clone(), engine, source, path, record, used_by: Vec::new() });
+            found.push(ScanFound { store: st.name.clone(), engine, source, path, record, used_by: Vec::new(), size_bytes: None });
         }
     }
     // Who still names an uncataloged weight in the HF cache or a directory.
@@ -732,6 +732,10 @@ pub async fn scan(state: &AppState, req: &ScanRequest) -> Result<ScanResponse, C
             _ => continue,
         }
         f.used_by = crate::weights::naming(&texts, &needles);
+        // Devices lists an unused weight with its size ("Other weights").
+        if f.used_by.is_empty() {
+            f.size_bytes = crate::weights::dir_bytes(Path::new(&f.path)).await;
+        }
     }
     // Records whose absolute path is gone: in a scanned store, or (every
     // store scanned) with no store at all.

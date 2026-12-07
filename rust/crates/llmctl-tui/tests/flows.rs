@@ -568,6 +568,7 @@ async fn an_empty_registry_automatically_discovers_unrecorded_weights() {
         path: "~/models/maya-m".into(),
         record: None,
         used_by: Vec::new(),
+        size_bytes: None,
     });
     let mut r = runner(vec![target(fake.clone(), true)], false, T);
     settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
@@ -649,6 +650,7 @@ async fn the_catalog_screen_lists_scans_and_writes_behind_confirmations() {
         path: "~/models/maya-m".into(),
         record: None,
         used_by: Vec::new(),
+        size_bytes: None,
     });
     // s is no longer scan (M6): it sends nothing here.
     let before = fake.calls().len();

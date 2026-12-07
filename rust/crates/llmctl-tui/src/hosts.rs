@@ -111,6 +111,7 @@ pub fn lane_family(kind: Option<&str>) -> Option<&str> {
 pub fn family_label(kind: &str) -> &str {
     match kind {
         "llama_swap" => "llama-swap (unknown engine)",
+        OTHER => "Other weights",
         _ => engine_label(kind),
     }
 }
@@ -156,23 +157,28 @@ pub struct OnDisk {
     pub kind: crate::kind::ModelKind,
 }
 
+/// The read-only pseudo-engine of weights no llmctl engine runs (owner decision 8).
+pub const OTHER: &str = "other";
+
 /// The weights of one scan answer that Devices lists as not set up. Hidden:
-/// a weight with a record or in use, one no engine loads (`none`), an Ollama
-/// cloud tag, junk names, and speech, image and OCR (M5 "Other weights").
+/// a weight with a record or in use, an Ollama cloud tag, junk names. A weight
+/// no engine loads (`none`) and every speech, image and OCR weight list under
+/// "Other weights" (`OTHER`), read-only.
 pub fn on_disk_items(scan: &ScanResponse) -> Vec<OnDisk> {
     use crate::kind::{self, ModelKind};
     scan.found
         .iter()
-        .filter(|f| f.record.is_none() && f.used_by.is_empty() && f.engine != "none")
+        .filter(|f| f.record.is_none() && f.used_by.is_empty())
         .filter(|f| !kind::is_cloud("ollama", &f.source) && !kind::is_junk(&f.source))
-        .filter_map(|f| {
+        .map(|f| {
             let kind = kind::model_kind(&f.source, &[]);
-            (!matches!(kind, ModelKind::Speech | ModelKind::Image | ModelKind::Ocr)).then(|| OnDisk {
-                family: engine_family(canonical_kind(&f.engine)).to_string(),
+            let other = f.engine == "none" || matches!(kind, ModelKind::Speech | ModelKind::Image | ModelKind::Ocr);
+            OnDisk {
+                family: if other { OTHER } else { engine_family(canonical_kind(&f.engine)) }.to_string(),
                 name: short_name(&f.source).to_string(),
                 kind,
                 found: f.clone(),
-            })
+            }
         })
         .collect()
 }
@@ -324,10 +330,11 @@ impl App {
 
     /// The kind section a model row lists in; `None` above the sections (favorite or recent start).
     /// `recent` is `recent_starts()`, passed in so a frame computes it once.
-    /// On-disk rows are section 4.
+    /// On-disk rows are section 4, except under "Other weights".
     pub fn row_section(&self, m: &EngineModelRow<'_>, recent: &[RecentStart]) -> Option<u8> {
         if matches!(m.evidence, ModelEvidence::OnDisk { .. }) {
-            return Some(4);
+            // "Other weights" holds only on-disk rows: group them by kind instead.
+            return Some(if m.engine == OTHER { crate::kind::group(m.kind) } else { 4 });
         }
         let pinned = self.is_favorite(m) || recent.iter().any(|s| s.matches(m));
         (!pinned).then(|| crate::kind::group(m.kind))
@@ -399,6 +406,11 @@ impl App {
             if !out.contains(&kind) {
                 out.push(kind);
             }
+        }
+        // "Other weights" is no engine: it lists last.
+        if let Some(n) = out.iter().position(|k| *k == OTHER) {
+            let other = out.remove(n);
+            out.push(other);
         }
         out
     }
@@ -961,7 +973,7 @@ impl App {
                     id: d.name.clone(),
                     variant: Some(d.found.store.clone()),
                     state: "On disk",
-                    state_detail: Some("not set up".into()),
+                    state_detail: Some(if kind == OTHER { "no llmctl engine" } else { "not set up" }.into()),
                     owner: None,
                     preset: None,
                     evidence: ModelEvidence::OnDisk { found: d.found.clone() },
@@ -1076,6 +1088,8 @@ impl App {
         if swap && !kinds.iter().any(|k| k == "llama_swap") {
             kinds.push("llama_swap".into());
         }
+        // "Other weights" comes from the scan; there is no engine to read.
+        kinds.retain(|k| k != OTHER);
         // A device with no engine yet: one request, so its catalog is read.
         if kinds.is_empty() {
             kinds.push("none".into());
@@ -1242,7 +1256,7 @@ impl App {
         if key == KeyCode::Char('*') {
             let pick = match self.host_rows().get(self.hosts_sel) {
                 Some(HostRow::Model(m)) if matches!(m.evidence, ModelEvidence::OnDisk { .. }) => {
-                    self.message = Some("add it to the catalog first".into());
+                    self.message = Some(if m.engine == OTHER { no_engine(&m.id) } else { "add it to the catalog first".into() });
                     return Vec::new();
                 }
                 Some(HostRow::Model(m)) => Some((m.host.to_owned(), m.id.clone())),
@@ -1409,6 +1423,11 @@ pub struct RowActions {
 }
 
 const NOT_ON_DISK: &str = "only a weight that is on disk and not set up can be added";
+
+/// Why nothing works on an "Other weights" row.
+fn no_engine(id: &str) -> String {
+    format!("{id}: no llmctl engine runs it; Other weights are read-only")
+}
 
 impl RowActions {
     /// Enter: open a group, else start, else inspect, else logs of a service row.
@@ -1588,6 +1607,19 @@ impl App {
                         Ok(RowAction::Logs(o.host.to_owned(), o.workload.name.clone()))
                     },
                     add: Err(NOT_ON_DISK.into()),
+                }
+            }
+            HostRow::Model(m) if m.engine == OTHER => {
+                let refuse = || Err(no_engine(&m.id));
+                RowActions {
+                    open: None,
+                    start: refuse(),
+                    stop: refuse(),
+                    stop_service: refuse(),
+                    restart: refuse(),
+                    inspect: refuse(),
+                    logs: refuse(),
+                    add: refuse(),
                 }
             }
             HostRow::Model(m) if matches!(m.evidence, ModelEvidence::OnDisk { .. }) => {
