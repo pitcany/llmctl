@@ -39,7 +39,7 @@ async fn settle(r: &mut Runner<TestBackend>, limit: Duration, what: &str, pred: 
         if pred(r) {
             return;
         }
-        assert!(start.elapsed() < limit, "timed out waiting for: {what}");
+        assert!(start.elapsed() < limit, "timed out waiting for: {what}; footer: {:?}", r.app.message);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }

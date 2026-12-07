@@ -2323,6 +2323,9 @@ impl App {
                         if what == "add" {
                             self.scans.retain(|(name, _)| name != &host);
                             self.on_disk.remove(&host);
+                            // The found row this add answers is gone: keep the Catalog cursor on a row that exists.
+                            let n = self.catalog_rows().len();
+                            clamp(&mut self.catalog_sel, n);
                             // Devices: the new record replaces its on-disk row.
                             if self.screen == Screen::Hosts && self.open_host.as_deref() == Some(host.as_str()) {
                                 let mut reqs = vec![Request::ModelScan { host }];
