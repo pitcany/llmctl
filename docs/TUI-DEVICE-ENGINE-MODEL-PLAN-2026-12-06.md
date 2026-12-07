@@ -43,7 +43,7 @@ the path as a breadcrumb. Esc goes up one level.
 | # | Work | Estimate |
 |---|------|----------|
 | M1 ✓ `40e9225` | Rename the screen to Devices. Strict three levels. Breadcrumb title. Esc up one level. The engine-first view (`v`) is removed. | 3 h |
-| M2 ✓ | Real engines: single-model workloads under their engine kind; llama-swap entries classified from `cmd`; forwarders hidden on the forwarding device. | 5 h |
+| M2 ✓ `2e83a9c` | Real engines: single-model workloads under their engine kind; llama-swap entries classified from `cmd`; forwarders hidden on the forwarding device. | 5 h |
 | M3 | Model kind per row (catalog field, else name rule). Group by kind. `cloud` tag. | 3 h |
 | M4 | "On disk, not set up" rows from the scan, with an add key. Scan label from file format on Macs. | 4 h |
 | M5 | "Other weights" pseudo-engine per device. | 2 h |
