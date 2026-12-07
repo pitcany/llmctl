@@ -116,6 +116,19 @@ pub fn family_label(kind: &str) -> &str {
     }
 }
 
+/// `device › engine › model`, the same text on every screen. Past `width`
+/// columns the engine is cut first (to 12 columns at least), so the model
+/// name stays whole.
+pub fn path_text(device: &str, engine: &str, model: &str, width: usize) -> String {
+    let fixed = device.chars().count() + model.chars().count() + " ›  › ".chars().count();
+    let room = width.saturating_sub(fixed).max(12);
+    if engine.chars().count() <= room {
+        return format!("{device} › {engine} › {model}");
+    }
+    let keep: String = engine.chars().take(room - 1).collect();
+    format!("{device} › {keep}… › {model}")
+}
+
 pub fn model_server(kind: &str) -> bool {
     matches!(
         kind,
@@ -338,6 +351,29 @@ impl App {
         }
         let pinned = self.is_favorite(m) || recent.iter().any(|s| s.matches(m));
         (!pinned).then(|| crate::kind::group(m.kind))
+    }
+
+    /// The engine of model `id` that `w` on `host` serves, named as on Devices:
+    /// the engine family, "via llama-swap" for a lane. `None` for a forwarder
+    /// lane: its model runs, and lists, on another device.
+    pub fn served_engine(&self, host: &str, w: &WorkloadView, id: &str) -> Option<String> {
+        let kind = engine_kind(w);
+        if kind != "llama_swap" {
+            return Some(family_label(engine_family(kind)).to_string());
+        }
+        let lane = self.service_list(host, &w.name).and_then(|l| l.lane_engines.get(id)).map(String::as_str);
+        Some(match lane_family(lane)? {
+            "llama_swap" => family_label("llama_swap").to_string(),
+            fam => format!("{} via llama-swap", family_label(fam)),
+        })
+    }
+
+    /// The engine text of a Devices row (see `served_engine`).
+    pub fn row_engine(&self, m: &EngineModelRow<'_>) -> String {
+        m.owner
+            .as_ref()
+            .and_then(|o| self.served_engine(m.host, o.workload, &m.id))
+            .unwrap_or_else(|| family_label(&m.engine).to_string())
     }
 
     pub fn is_favorite(&self, m: &EngineModelRow<'_>) -> bool {

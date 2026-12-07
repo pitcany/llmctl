@@ -42,6 +42,8 @@ pub(crate) enum ServingRow<'a> {
         service: &'a str,
         id: &'a str,
         state: &'static str,
+        /// As Devices names it (`served_engine`).
+        engine: String,
     },
 }
 
@@ -90,11 +92,15 @@ impl App {
                         .and_then(|r| r.get(service))
                         .and_then(|r| r.loaded.as_ref())
                     {
-                        Some(ids) => rows.extend(ids.iter().map(|id| ServingRow::Model {
-                            host: &host.name,
-                            service,
-                            id,
-                            state: "loaded",
+                        // A forwarder lane's model is listed on the device that runs it.
+                        Some(ids) => rows.extend(ids.iter().filter_map(|id| {
+                            Some(ServingRow::Model {
+                                host: &host.name,
+                                service,
+                                id,
+                                state: "loaded",
+                                engine: self.served_engine(&host.name, w, id)?,
+                            })
                         })),
                         None => {
                             let state = if reports.is_some() {
@@ -111,6 +117,7 @@ impl App {
                         service,
                         id,
                         state: "verified ready",
+                        engine: self.served_engine(&host.name, w, id).unwrap_or_default(),
                     });
                 } else {
                     rows.push(notice(
@@ -309,7 +316,7 @@ impl App {
     /// The selected Serving model as a Devices model row, so both screens share `row_actions`.
     pub fn serving_model_row(&self) -> Option<hosts::HostRow<'_>> {
         let rows = self.serving_rows();
-        let Some(ServingRow::Model { host, service, id, state }) =
+        let Some(ServingRow::Model { host, service, id, state, .. }) =
             rows.into_iter().filter(|r| r.key().is_some()).nth(self.serving_sel)
         else {
             return None;

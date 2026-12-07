@@ -1,6 +1,6 @@
 # TUI plan: device › engine › model (2026-12-06)
 
-Status: M1 to M4 done and deployed (`6d1f76a`). M5 (commit "Other weights") done, committed on main, not deployed; its size column needs the M5 agent on each device. M6 open.
+Status: M1 to M4 done and deployed (`6d1f76a`). M5 (`e3e62dd`) and M6 (commit "same path text") done, committed on main, not deployed. Deploy the M5 agents before the TUI (the size column of "Other weights" needs them).
 M3 and M4 have an implementation plan (section "M3 and M4 implementation plan").
 
 ## Goal
@@ -62,8 +62,8 @@ These answer the "Owner questions" below and override the plan where they differ
 | M2 ✓ `2e83a9c` | Real engines: single-model workloads under their engine kind; llama-swap entries classified from `cmd`; forwarders hidden on the forwarding device. | 5 h |
 | M3 ✓ `93cd3d8` | Model kind per row (catalog tag, else name rule). Group by kind. `cloud` tag. | 3 h |
 | M4 ✓ `0e22f3e` + TUI commit | "On disk, not set up" rows from the scan, with an add key. Scan label from file format on Macs. | 4 h |
-| M5 ✓ commit "Other weights" | "Other weights" pseudo-engine per device. | 2 h |
-| M6 | Serving, Recent and favorites rows show the same `device › engine › model` text. | 1 h |
+| M5 ✓ `e3e62dd` | "Other weights" pseudo-engine per device. | 2 h |
+| M6 ✓ commit "same path text" | Serving, Recent and favorites rows show the same `device › engine › model` text. | 1 h |
 
 Total: about 18 h. Each milestone is one commit, deployed and documented.
 
@@ -149,6 +149,27 @@ Total: about 18 h. Each milestone is one commit, deployed and documented.
   100 catalog records and 30 on-disk items, release, best of 50 batches, base
   and M5 binaries run in turn on a loaded machine: base 89 µs, M5 84 µs (noise;
   the per-frame work did not change). No kind cache.
+
+## M6 notes (2026-12-06)
+
+- One helper names the engine: `App::served_engine(host, workload, id)`
+  (`hosts.rs`), built on the Devices mapping (`engine_kind`, `engine_family`,
+  `lane_family`, `family_label`). A lane is "`<engine>` via llama-swap"; a
+  lane whose engine is unknown is "llama-swap (unknown engine)"; a forwarder
+  is `None`. `row_engine` applies it to a Devices row. `path_text` writes
+  `device › engine › model`; past the width it cuts the engine first (to 12
+  columns at least), never the model.
+- Serving: rows read `device › engine › model · state · service`; forwarder
+  lanes are gone (they list on the device that runs the model). Run: the host
+  list reads `device › engine › model · service … · state …`, and a forwarder
+  lane is no Run target (nor a variant). Devices: favorite and recent-start
+  rows (the pinned rows above the kind sections) show the path; other rows
+  keep the bare name, since the breadcrumb has the path.
+- On 80 columns a Run host row with a long tail (service, state, Start…) still
+  overflows; the engine is cut to 12 columns and the existing detail line
+  under the list prints the whole row.
+- `host_rows()` cost unchanged: base 90 µs, M5 86 µs, M6 88 µs (same fixture
+  as M5, loaded machine, binaries run in turn).
 
 ## M3 and M4 implementation plan
 

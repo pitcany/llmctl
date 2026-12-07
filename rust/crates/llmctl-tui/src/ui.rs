@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 
 use crate::app::serving::ServingRow;
-use crate::app::hosts::{HostRow, LanePreviewState, ModelEvidence, engine_kind, engine_label, family_label, model_server, OTHER};
+use crate::app::hosts::{HostRow, LanePreviewState, ModelEvidence, engine_kind, engine_label, family_label, model_server, path_text, OTHER};
 use crate::app::{op_active, short, App, CatalogRow, Modal, PreviewPlan, Progress, RunRow, Screen, WatchStatus};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -290,8 +290,10 @@ fn draw_serving(f: &mut Frame, app: &App, area: Rect) {
         let line = match row {
             ServingRow::Host(host) => Line::styled(host, BOLD),
             ServingRow::Notice { text, .. } => Line::styled(format!("{marker}{text}"), if selected { SEL } else { DIM }),
-            ServingRow::Model { id, state, service, .. } => {
-                Line::styled(format!("{marker}{id} · {state} · {service}"), if selected { SEL } else { Style::default() })
+            ServingRow::Model { host, id, state, service, engine } => {
+                let tail = format!(" · {state} · {service}");
+                let path = path_text(host, &engine, id, usize::from(width).saturating_sub(2 + tail.chars().count()));
+                Line::styled(format!("{marker}{path}{tail}"), if selected { SEL } else { Style::default() })
             }
         };
         let wrapped = Paragraph::new(line.clone()).wrap(Wrap { trim: false }).line_count(width);
@@ -442,13 +444,22 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                         .owner
                         .as_ref()
                         .is_some_and(|w| engine_kind(w.workload) == "llama_swap");
-                    let title_line = match &m.variant {
-                        Some(v) => format!("{}  ({v})", m.id),
-                        None if is_dedicated_llama => format!("Dedicated · {}", m.id),
-                        None => m.id.clone(),
+                    let mut tags = m.variant.as_ref().map(|v| format!("  ({v})")).unwrap_or_default();
+                    if recent.iter().any(|s| s.matches(m)) {
+                        tags.push_str("  · recent");
+                    }
+                    if app.is_favorite(m) {
+                        tags.push_str("  · favorite");
+                    }
+                    let name = if section.is_none() {
+                        // Favorites and recent starts carry the full path, as on Serving and Run.
+                        path_text(m.host, &app.row_engine(m), &m.id, usize::from(area.width).saturating_sub(4 + tags.chars().count()))
+                    } else if m.variant.is_none() && is_dedicated_llama {
+                        format!("Dedicated · {}", m.id)
+                    } else {
+                        m.id.clone()
                     };
-                    let title_line = if recent.iter().any(|s| s.matches(m)) { format!("{title_line}  · recent") } else { title_line };
-                    let title_line = if app.is_favorite(m) { format!("{title_line}  · favorite") } else { title_line };
+                    let title_line = format!("{name}{tags}");
                     let state_text = match &m.state_detail {
                         Some(d) => format!("{} ({d})", m.state),
                         None => m.state.to_string(),
@@ -830,17 +841,19 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
                     .into_iter()
                     .filter_map(|t| {
                         let service = t.workload.clone()?;
+                        let engine = app.workload_on(&t.host, &service).and_then(|w| app.served_engine(&t.host, w, &t.model))?;
                         let state = if t.stale { "STALE" } else { &t.state };
-                        let mut row = format!("{} · service {service} · {state}", t.host);
+                        let mut tail = format!(" · service {service} · {state}");
                         match app.target_row(&t).map(|r| app.row_actions(&r).enter()) {
-                            Some(Ok(crate::app::hosts::RowAction::Inspect(..))) => row.push_str(" · Inspect"),
-                            Some(Ok(_)) => row.push_str(" · Start…"),
+                            Some(Ok(crate::app::hosts::RowAction::Inspect(..))) => tail.push_str(" · Inspect"),
+                            Some(Ok(_)) => tail.push_str(" · Start…"),
                             _ => {}
                         }
                         if t.preset {
-                            row.push_str(&format!(" · preset {}", t.name));
+                            tail.push_str(&format!(" · preset {}", t.name));
                         }
-                        Some(row)
+                        let width = usize::from(area.width).saturating_sub(2 + tail.chars().count());
+                        Some(format!("{}{tail}", path_text(&t.host, &engine, &t.model, width)))
                     })
                     .collect(),
             ),

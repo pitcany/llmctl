@@ -89,7 +89,9 @@ fn quality_is_searchable_and_the_host_picker_names_the_launch_service() {
     assert!(render(&app, 80, 25).contains(&format!("{id} · Quality")));
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.browse, Browse::Hosts(id.into()));
-    assert!(render(&app, 80, 25).contains("workstation · service flash · Available · service stopped · Start…"));
+    assert!(render(&app, 132, 25).contains("workstation › Unspecified engine › qwen3.8-flash-next-strata · service flash · Available · service stopped · Start…"), "{}", render(&app, 132, 25));
+    // On 80 columns the engine is cut, not the model.
+    assert!(render(&app, 80, 25).contains("workstation › Unspecified… › qwen3.8-flash-next-strata · service flash"), "{}", render(&app, 80, 25));
     assert!(matches!(press(&mut app, KeyCode::Enter).as_slice(),
         [Request::Plan { host, workload, .. }] if host == "workstation" && workload == "flash"));
 }
@@ -350,7 +352,7 @@ fn serving_inspection_tracks_the_exact_service_across_refreshes() {
     app.on_msg(update(&["first", "second"]), Instant::now());
     press(&mut app, KeyCode::Down);
     app.on_msg(update(&["second", "first"]), Instant::now());
-    assert!(render(&app, 80, 25).contains("→ Shared/Chat · verified ready · second"));
+    assert!(render(&app, 80, 25).contains("→ workstation › Unspecified engine › Shared/Chat · verified ready · second"), "{}", render(&app, 80, 25));
     assert!(press(&mut app, KeyCode::Enter).is_empty());
     let info = render(&app, 80, 25);
     for text in ["Model information · read only", "Service  second", "State  Serving"] {

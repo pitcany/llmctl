@@ -1008,3 +1008,63 @@ fn a_device_without_such_weights_has_no_other_weights_row() {
     assert!(!engine_kinds(&app).contains(&"other".to_string()));
     assert!(!render(&app, 100, 30).contains("Other weights"));
 }
+
+// ---- M6: the same device › engine › model text on the flat lists ----
+
+/// m5 with a llama-swap whose loaded lanes are an MTPLX lane, a long ds4 lane and a forwarder.
+fn m5_loaded_lanes() -> App {
+    let mut app = App::new(vec!["m5".into()], false);
+    app.on_msg(Msg::Hosts(vec![snapshot("m5", mac_status("m5"), false)]), Instant::now());
+    let lanes = [("qwen35b-m5", "mtplx"), (LONG_LANE, "ds4"), ("qwen35b-m1", "forwarder")];
+    let list = ModelList {
+        available: lanes.iter().map(|(id, _)| id.to_string()).collect(),
+        loaded: Some(lanes.iter().map(|(id, _)| id.to_string()).collect()),
+        supports_load: true,
+        lane_engines: lanes.iter().map(|(id, k)| (id.to_string(), k.to_string())).collect(),
+        ..Default::default()
+    };
+    app.service_models.insert("m5".into(), [("llama-swap".into(), list)].into());
+    app
+}
+
+const LONG_LANE: &str = "deepseek41-1017-mxfp4-m5-longctx";
+
+#[test]
+fn serving_rows_show_the_devices_path_and_hide_forwarders() {
+    let mut app = m5_loaded_lanes();
+    app.screen = Screen::Serving;
+    let screen = render(&app, 80, 25);
+    assert!(screen.contains("→ m5 › MLX via llama-swap › qwen35b-m5 · loaded · llama-swap"), "{screen}");
+    // 80 columns: the engine is cut, the model name stays whole.
+    assert!(screen.contains(&format!("m5 › ds4 via llama… › {LONG_LANE} · loaded · llama-swap")), "{screen}");
+    assert!(render(&app, 132, 25).contains(&format!("m5 › ds4 via llama-swap › {LONG_LANE} · loaded")));
+    assert!(!screen.contains("qwen35b-m1"), "a forwarder lists on the device that runs its model\n{screen}");
+}
+
+#[test]
+fn run_host_rows_show_the_devices_path_and_hide_forwarders() {
+    let mut app = m5_loaded_lanes();
+    assert!(!app.variants().contains(&"qwen35b-m1".to_string()), "{:?}", app.variants());
+    app.screen = Screen::Run;
+    app.browse = llmctl_tui::search::Browse::Hosts("qwen35b-m5".into());
+    let screen = render(&app, 100, 25);
+    assert!(screen.contains("m5 › MLX via llama-swap › qwen35b-m5 · service llama-swap · Loaded"), "{screen}");
+}
+
+#[test]
+fn favorites_and_recent_starts_show_the_devices_path() {
+    use llmctl_client::wire::OpStatus;
+    let mut app = App::new(vec!["m5".into()], false);
+    m5_open(&mut app);
+    open_kind(&mut app, "mlx");
+    press(&mut app, KeyCode::Char('*'));
+    let screen = render(&app, 100, 30);
+    assert!(screen.contains("m5 › MLX via llama-swap › qwen35b-m5  · favorite"), "{screen}");
+
+    let mut load = op("op-1", llmctl_core::OpKind::LaneSwap, "llama-swap", OpStatus::Succeeded, &[]);
+    load.result = Some(serde_json::json!({"effects": ["lane-load:llama-swap:cpp-lane"]}));
+    app.on_msg(Msg::Ops(vec![llmctl_tui::app::HostResult { host: "m5".into(), result: Ok(vec![load]) }]), Instant::now());
+    open_kind(&mut app, "llama_cpp");
+    let screen = render(&app, 100, 30);
+    assert!(screen.contains("m5 › llama.cpp via llama-swap › cpp-lane  · recent"), "{screen}");
+}

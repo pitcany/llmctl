@@ -175,7 +175,8 @@ impl App {
                 .and_then(|s| s.get(&w.name))
                 .into_iter()
                 .flat_map(|list| {
-                    list.available.iter().map(|id| {
+                    // A forwarder lane is a target on the device that runs its model, not here.
+                    list.available.iter().filter(|id| self.served_engine(row.host, w, id).is_some()).map(|id| {
                         let state = match &list.loaded {
                             Some(loaded) if loaded.contains(id) => "Loaded",
                             Some(_) => "Available · not loaded",
