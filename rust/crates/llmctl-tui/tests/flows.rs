@@ -366,7 +366,8 @@ async fn gpu_screen_gathers_lanes_and_engine_models_and_hosts_show_them_as_rows(
     let devices: Vec<String> = r.app.hosts.iter().map(|h| h.name.clone()).collect();
     for (device, engine, available, avail_state, loaded) in [
         (&devices[0], "llama_cpp", "another-model", "Available", "gpt-oss-120b"),
-        (&devices[1], "llama_swap", "gemma-27b", "Available", "qwen3-30b"),
+        // The fake's lanes run llama.cpp: they list under it, not under llama-swap.
+        (&devices[1], "llama_cpp", "gemma-27b", "Available", "qwen3-30b"),
     ] {
         open_engine(&mut r, device, engine).await;
         settle(&mut r, T, "available and loaded models", |r| {

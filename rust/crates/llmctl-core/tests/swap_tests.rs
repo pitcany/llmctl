@@ -85,6 +85,43 @@ fn m5_lanes_are_typed_by_engine() {
     assert_eq!(cfg.top_order.last().map(String::as_str), Some("models"));
 }
 
+/// The cmd shapes of the Macs' live configs (2026-12-06) that the fixtures do not hold.
+#[test]
+fn lane_kinds_follow_the_live_cmd_shapes() {
+    let text = r#"
+macros:
+  mtplx: "/Users/owner/Work/mtplx-serve/.venv/bin/mtplx"
+models:
+  deepseek41-1017-mxfp4-m5:
+    cmd: /bin/sh /Users/owner/Work/ds41-1017/mac-local/serve.sh --cache 48 --ctx 16384 --model /Users/owner/Models/gguf/x.gguf
+  inkling2-mini-m5:
+    cmd: /Users/owner/local-llm/runtimes/omlx-lanes/inkling2-mini/serve.sh ${PORT}
+  qwen35b-m1:
+    cmd: |
+      bash -lc "/Users/owner/AI/llama-swap/lms-free-llms.sh ; exec /Users/owner/local-llm/runtimes/omlx-lanes/qwen4-35b/serve.sh ${PORT}"
+  qwen4b-m1:
+    cmd: |
+      bash -lc "exec ${mtplx} serve --model /Users/owner/Models/x --port ${PORT}"
+  nomicembed-m1:
+    cmd: |
+      bash -lc 'exec /Users/owner/AI/llama-swap/m1-worker.sh forward --port ${PORT} --service lmstudio'
+  router-m1:
+    cmd: |
+      bash -lc 'exec /Users/owner/AI/llama-swap/m1-worker.sh forward --port ${PORT} --service router'
+  mystery:
+    cmd: /usr/local/bin/some-server --port ${PORT}
+"#;
+    let cfg = swap::import(text).unwrap();
+    let kind = |id: &str| cfg.lane(id).unwrap().engine_kind.to_string();
+    assert_eq!(kind("deepseek41-1017-mxfp4-m5"), "ds4");
+    assert_eq!(kind("inkling2-mini-m5"), "omlx");
+    assert_eq!(kind("qwen35b-m1"), "omlx");
+    assert_eq!(kind("qwen4b-m1"), "mtplx");
+    assert_eq!(kind("nomicembed-m1"), "forwarder");
+    assert_eq!(kind("router-m1"), "forwarder");
+    assert_eq!(kind("mystery"), "unknown");
+}
+
 #[test]
 fn comments_survive_at_their_keys_and_round_trip() {
     let (cfg, rendered) = swap::roundtrip(COMMENTED).unwrap();

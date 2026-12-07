@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 
 use crate::app::serving::ServingRow;
-use crate::app::hosts::{HostRow, LanePreviewState, ModelEvidence, engine_kind, engine_label, model_server};
+use crate::app::hosts::{HostRow, LanePreviewState, ModelEvidence, engine_kind, engine_label, family_label, model_server};
 use crate::app::{op_active, short, App, CatalogRow, Modal, PreviewPlan, Progress, RunRow, Screen, WatchStatus};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -314,7 +314,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
     let selected = rows.get(app.hosts_sel);
     // Breadcrumb: device › engine › selected model.
     let mut crumbs: Vec<&str> = app.open_host.as_deref().into_iter().collect();
-    crumbs.extend(app.open_engine.as_deref().map(engine_label));
+    crumbs.extend(app.open_engine.as_deref().map(family_label));
     if let (Some(_), Some(HostRow::Model(m))) = (&app.open_engine, selected) {
         crumbs.push(&m.id);
     }
@@ -352,7 +352,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
             if let HostRow::Engine { kind, models, running } = row {
                 let marker = if n == app.hosts_sel { "→ ▸" } else { "  ▸" };
                 let noun = if *models == 1 { "model" } else { "models" };
-                items.push(ListItem::new(format!("{marker} {}   {models} {noun} · {running} running", engine_label(kind))));
+                items.push(ListItem::new(format!("{marker} {}   {models} {noun} · {running} running", family_label(kind))));
             }
         }
         match app.open_host.as_deref() {
@@ -378,7 +378,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
             items.push(ListItem::new(Line::styled(
                 format!(
                     "  No matching models in {} for {:?}",
-                    engine_label(open_kind),
+                    family_label(open_kind),
                     app.engine_query
                 ),
                 DIM,
@@ -415,13 +415,14 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                         Some(d) => format!("{} ({d})", m.state),
                         None => m.state.to_string(),
                     };
-                    // The device is in the title; name the engine.
-                    let place = engine_label(&m.engine);
+                    // The device is in the title; name the engine (a lane's own runtime, e.g. MTPLX under MLX).
+                    let place = match m.lane_engine.as_deref() {
+                        None if is_swap => "engine unknown",
+                        own => engine_label(own.unwrap_or(&m.engine)),
+                    };
                     let svc_suffix = match &m.owner {
-                        Some(w) if is_swap => match &m.lane_engine {
-                            Some(eng) => format!(" · manager {} ({})", w.workload.name, engine_label(eng)),
-                            None => format!(" · manager {}", w.workload.name),
-                        },
+                        Some(w) if is_swap && w.workload.name == "llama-swap" => " · via llama-swap".to_string(),
+                        Some(w) if is_swap => format!(" · via llama-swap · service {}", w.workload.name),
                         Some(w) => format!(" · service {}", w.workload.name),
                         None => String::new(),
                     };
@@ -532,11 +533,11 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
             let engine_note = m
                 .lane_engine
                 .as_deref()
-                .map(|eng| format!(" · engine {}", engine_label(eng)))
+                .map(|eng| format!("{} ", engine_label(eng)))
                 .unwrap_or_default();
             let mut detail_lines = vec![Line::styled(
                 format!(
-                    "{} / {} · manager llama-swap{} · Preview if loaded",
+                    "{} / {} · {}via llama-swap · Preview if loaded",
                     m.host, owner.workload.name, engine_note
                 ),
                 BOLD,
@@ -639,8 +640,8 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                 .unwrap_or_default();
             let engine_part = match &m.owner {
                 Some(w) if engine_kind(w.workload) == "llama_swap" => match &m.lane_engine {
-                    Some(eng) => format!("manager llama-swap · engine {}", engine_label(eng)),
-                    None => "manager llama-swap".to_string(),
+                    Some(eng) => format!("{} via llama-swap", engine_label(eng)),
+                    None => "via llama-swap".to_string(),
                 },
                 Some(w) => engine_label(engine_kind(w.workload)).to_string(),
                 None => engine_label(open_kind).to_string(),

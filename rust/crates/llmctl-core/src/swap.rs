@@ -379,6 +379,9 @@ pub fn infer_lane_kind(lane: &Lane, macros: &[(String, String)]) -> EngineKind {
         EngineKind::LlamaCpp
     } else if t.contains("ds4-server") || t.contains("/ds4") || t.contains("ds41") {
         EngineKind::Ds4
+    } else if t.contains("omlx") {
+        // oMLX lanes run a per-lane serve.sh under `omlx-lanes/`.
+        EngineKind::Other("omlx".into())
     } else if t.contains("vllm") {
         EngineKind::Vllm
     } else {

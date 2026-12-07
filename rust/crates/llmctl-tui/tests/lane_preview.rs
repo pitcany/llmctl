@@ -62,6 +62,8 @@ fn make_m5_fake(running: Vec<String>) -> Arc<Fake> {
         peaks: BTreeMap::new(),
         running,
     });
+    // Each lane reports the engine its cmd starts, as the agent does.
+    *fake.lane_engines.lock().unwrap() = cfg.lanes.iter().map(|l| (l.id.clone(), l.engine_kind.to_string())).collect();
     *fake.lane_preview_config.lock().unwrap() = Some(cfg);
     fake
 }
@@ -110,9 +112,23 @@ async fn m5_fixture_lane_preview_matches_predictor_at_80x25_and_workstation_send
     assert!(!ws_fake.calls().iter().any(|c| c.contains("lanes")), "{:?}", ws_fake.calls());
     r.step(code(KeyCode::Esc)).unwrap();
 
-    // 2. Open llama-swap on m5 and compare (q27 | q27v) and +m1 against predict_swap.
-    open_engine(&mut r, "m5", "llama_swap").await;
+    // 2. m5 › MLX holds the llama-swap lanes that run MLX: compare (q27 | q27v) and +m1 against predict_swap.
+    open_engine(&mut r, "m5", "mlx").await;
     settle(&mut r, T, "llama-swap lanes", |r| r.app.engine_inventory.is_some()).await;
+    let mlx = screen_text(&r);
+    assert!(mlx.contains("Devices · m5 › MLX › ") && mlx.contains("via llama-swap"), "{mlx}");
+    // The ds4 lanes are under ds4, and the forwarders (`*-m1`) are on no engine of m5.
+    let ids = |r: &llmctl_tui::Runner<TestBackend>| -> Vec<String> {
+        r.app.host_rows().iter().filter_map(|row| match row { HostRow::Model(m) => Some(m.id.clone()), _ => None }).collect()
+    };
+    assert!(ids(&r).iter().all(|id| !id.ends_with("-m1") && id != "glm53-m5"), "{:?}", ids(&r));
+    r.step(code(KeyCode::Esc)).unwrap();
+    let kinds: Vec<&str> = r.app.host_rows().iter().filter_map(|row| match row { HostRow::Engine { kind, .. } => Some(*kind), _ => None }).collect();
+    assert_eq!(kinds, ["ds4", "mlx"]);
+    open_engine(&mut r, "m5", "ds4").await;
+    assert_eq!(ids(&r), ["deepseek41-1017-mxfp4-m5", "glm53-m5"]);
+    assert!(screen_text(&r).contains("ds4 via llama-swap"), "{}", screen_text(&r));
+    open_engine(&mut r, "m5", "mlx").await;
 
     for target_lane in ["qwen27b-m5", "qwen27b-vision-m5"] {
         let expected = llmctl_core::swap::predict_swap(&cfg, target_lane, &running).unwrap();
@@ -176,7 +192,7 @@ async fn lane_preview_covers_empty_old_agent_refusals_and_rapid_superseded_moves
         Terminal::new(TestBackend::new(100, 30)).unwrap(),
     );
     settle(&mut r, T, "m5 observed", |r| !r.app.hosts.is_empty()).await;
-    open_engine(&mut r, "m5", "llama_swap").await;
+    open_engine(&mut r, "m5", "mlx").await;
     settle(&mut r, T, "lanes loaded", |r| r.app.engine_inventory.is_some()).await;
     select_lane(&mut r, "qwen27b-m5");
     settle(&mut r, T, "empty preview", |r| {
@@ -210,7 +226,7 @@ async fn lane_preview_covers_empty_old_agent_refusals_and_rapid_superseded_moves
     for (lane, err_msg) in [
         ("flash-m5", "llama-swap does not answer GET /running on port 11001: running lanes are unknown"),
         ("qwen35b-m5", "/etc/llama-swap.yaml changed since the lane records were imported"),
-        ("glm53-m5", "cannot predict a lane swap with `routing:`: native configuration is preserved"),
+        ("qwen4b-m5", "cannot predict a lane swap with `routing:`: native configuration is preserved"),
     ] {
         *mac.lane_preview_error.lock().unwrap() = Some(ApiErr::api("lanes_refused", err_msg));
         select_lane(&mut r, lane);
@@ -253,11 +269,11 @@ async fn lane_preview_covers_empty_old_agent_refusals_and_rapid_superseded_moves
     // Transport timeout containing "0.404" preserves the real timeout reason.
     *mac.lane_preview_error.lock().unwrap() =
         Some(ApiErr::transport("no answer within 0.404 s"));
-    select_lane(&mut r, "flash-m5");
+    select_lane(&mut r, "mimo9b-m5");
     settle(&mut r, T, "timeout error preserved", |r| {
         matches!(
             &r.app.lane_preview,
-            Some(p) if p.key.lane == "flash-m5"
+            Some(p) if p.key.lane == "mimo9b-m5"
                 && matches!(p.state, llmctl_tui::app::hosts::LanePreviewState::Unavailable(_))
         )
     })
@@ -294,7 +310,7 @@ async fn enter_loads_a_lane_after_a_confirm_showing_the_checked_eviction_and_s_s
         Terminal::new(TestBackend::new(100, 30)).unwrap(),
     );
     settle(&mut r, T, "m5 observed", |r| !r.app.hosts.is_empty()).await;
-    open_engine(&mut r, "m5", "llama_swap").await;
+    open_engine(&mut r, "m5", "mlx").await;
     settle(&mut r, T, "lanes loaded", |r| r.app.engine_inventory.is_some()).await;
     select_lane(&mut r, "qwen27b-m5");
     settle(&mut r, T, "preview", |r| matches!(&r.app.lane_preview, Some(p) if p.key.lane == "qwen27b-m5"
@@ -341,7 +357,7 @@ async fn read_only_lane_rows_send_no_write() {
         Terminal::new(TestBackend::new(100, 30)).unwrap(),
     );
     settle(&mut r, T, "m5 observed", |r| !r.app.hosts.is_empty()).await;
-    open_engine(&mut r, "m5", "llama_swap").await;
+    open_engine(&mut r, "m5", "mlx").await;
     settle(&mut r, T, "lanes loaded", |r| r.app.engine_inventory.is_some()).await;
     for lane in ["qwen27b-m5", "mimo9b-m5"] {
         select_lane(&mut r, lane);

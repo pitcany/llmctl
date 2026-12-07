@@ -1,6 +1,6 @@
 # TUI plan: device › engine › model (2026-12-06)
 
-Status: M1 done (2026-12-06). M2 to M6 open. Nothing is deployed.
+Status: M1 and M2 done (2026-12-06), committed on main. M3 to M6 open. Nothing is pushed or deployed.
 
 ## Goal
 
@@ -42,14 +42,31 @@ the path as a breadcrumb. Esc goes up one level.
 
 | # | Work | Estimate |
 |---|------|----------|
-| M1 ✓ | Rename the screen to Devices. Strict three levels. Breadcrumb title. Esc up one level. The engine-first view (`v`) is removed. | 3 h |
-| M2 | Real engines: single-model workloads under their engine kind; llama-swap entries classified from `cmd`; forwarders hidden on the forwarding device. | 5 h |
+| M1 ✓ `40e9225` | Rename the screen to Devices. Strict three levels. Breadcrumb title. Esc up one level. The engine-first view (`v`) is removed. | 3 h |
+| M2 ✓ | Real engines: single-model workloads under their engine kind; llama-swap entries classified from `cmd`; forwarders hidden on the forwarding device. | 5 h |
 | M3 | Model kind per row (catalog field, else name rule). Group by kind. `cloud` tag. | 3 h |
 | M4 | "On disk, not set up" rows from the scan, with an add key. Scan label from file format on Macs. | 4 h |
 | M5 | "Other weights" pseudo-engine per device. | 2 h |
 | M6 | Serving, Recent and favorites rows show the same `device › engine › model` text. | 1 h |
 
 Total: about 18 h. Each milestone is one commit, deployed and documented.
+
+## M2 notes (2026-12-06)
+
+- The lane import already keeps what M2 needs: the agent reads each lane's
+  `cmd` (`swap::infer_lane_kind`) and sends the result as `engine_kind` in the
+  lane summary. No wire field was added. The TUI maps that kind to an engine:
+  mtplx, mlx_vlm, mlx_serve and omlx are MLX; ds4, llama.cpp and vLLM are
+  themselves; `forwarder` is hidden; anything else is "llama-swap (unknown engine)".
+- One classifier rule was added in `llmctl-core`: a cmd under `omlx-lanes/` is
+  `omlx`. Until the agents on the Macs run this build and the lane records are
+  imported again, two lanes stay under "llama-swap (unknown engine)":
+  m5 `inkling2-mini-m5` and mbp2 `qwen35b-m1`.
+- Workstation `flash`, `flash-uncensored`, `glm53`, `dsv41` and `strata-fast`
+  report engine kind `strata`, so they list under Strata, not llama.cpp.
+- Still hidden: a catalog record whose engine has no workload and no lane on
+  that device. Today that is `gpt-oss-120b-mxfp4` (llama.cpp) on mbp2 and m5.
+  M4 is the place for it.
 
 ## Open questions
 

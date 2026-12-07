@@ -90,7 +90,28 @@ pub fn engine_kind(workload: &WorkloadView) -> &str {
 pub fn engine_family(kind: &str) -> &str {
     match kind {
         "llama_cpp_router" => "llama_cpp",
+        "mtplx" | "mlx_vlm" | "mlx_serve" | "omlx" => "mlx",
         _ => kind,
+    }
+}
+
+/// The engine a llama-swap lane lists under, from the kind the agent read off
+/// the lane's `cmd`. `None` is a forwarder: its model runs on another device
+/// and is listed there. A cmd the agent could not read stays under llama-swap.
+pub fn lane_family(kind: Option<&str>) -> Option<&str> {
+    match kind.and_then(known_kind).map(canonical_kind) {
+        Some("forwarder") => None,
+        Some(k) => Some(engine_family(k)),
+        None => Some("llama_swap"),
+    }
+}
+
+/// The name of an engine on the Devices screen. llama-swap is not an engine:
+/// under its name are only the lanes whose engine is not known.
+pub fn family_label(kind: &str) -> &str {
+    match kind {
+        "llama_swap" => "llama-swap (unknown engine)",
+        _ => engine_label(kind),
     }
 }
 
@@ -197,6 +218,11 @@ pub fn engine_label(kind: &str) -> &str {
         "llama_cpp" => "llama.cpp",
         "llama_cpp_router" => "llama.cpp router",
         "lm_studio" => "LM Studio",
+        "mlx" => "MLX",
+        "mtplx" => "MTPLX",
+        "mlx_vlm" => "mlx-vlm",
+        "mlx_serve" => "mlx-serve",
+        "omlx" => "oMLX",
         _ => kind,
     }
 }
@@ -290,12 +316,29 @@ impl App {
     pub fn host_kinds(&self, host: &str) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
         for row in self.workload_rows().into_iter().filter(|r| r.host == host) {
-            let kind = engine_family(engine_kind(row.workload));
-            if !out.contains(&kind) {
-                out.push(kind);
+            let kind = engine_kind(row.workload);
+            let lanes = self.service_list(host, &row.workload.name).filter(|l| kind == "llama_swap" && !l.available.is_empty());
+            let kinds: Vec<&str> = match lanes {
+                // llama-swap is not an engine: each lane lists under the engine its cmd starts.
+                Some(l) => l.available.iter().filter_map(|id| lane_family(l.lane_engines.get(id).map(String::as_str))).collect(),
+                None => vec![engine_family(kind)],
+            };
+            for kind in kinds {
+                if !out.contains(&kind) {
+                    out.push(kind);
+                }
             }
         }
         out
+    }
+
+    /// The model list of one model server: the open device's inventory, else the last discovery.
+    fn service_list(&self, host: &str, service: &str) -> Option<&ModelList> {
+        self.engine_inventory
+            .as_ref()
+            .and_then(|inv| inv.hosts.get(host))
+            .and_then(|inv| inv.services.get(service))
+            .or_else(|| self.service_models.get(host).and_then(|s| s.get(service)))
     }
 
     fn host_summary_rows(&self) -> Vec<HostRow<'_>> {
@@ -341,16 +384,20 @@ impl App {
             }
             let w = row.workload;
             let svc_kind = engine_kind(w);
-            let fam = engine_family(svc_kind);
+            let list = self.service_models.get(row.host).and_then(|s| s.get(&w.name));
+            // A lane counts under its own engine, never as llama-swap; a forwarder not at all.
+            let fam = match list.filter(|_| svc_kind == "llama_swap") {
+                Some(l) => match lane_family(l.lane_engines.get(variant_id).map(String::as_str)) {
+                    Some(fam) => fam,
+                    None => continue,
+                },
+                None => engine_family(svc_kind),
+            };
             if fam == current_kind {
                 continue;
             }
             if model_server(svc_kind) {
-                if let Some(list) = self
-                    .service_models
-                    .get(row.host)
-                    .and_then(|s| s.get(&w.name))
-                {
+                if let Some(list) = list {
                     if list.available.iter().any(|id| id == variant_id)
                         || list
                             .loaded
@@ -486,7 +533,11 @@ impl App {
             let host_workloads: Vec<WorkloadRow<'a>> = self
                 .workload_rows()
                 .into_iter()
-                .filter(|r| r.host == host && engine_family(engine_kind(r.workload)) == kind)
+                .filter(|r| {
+                    let own = engine_kind(r.workload);
+                    // A llama-swap service can hold lanes of any engine.
+                    r.host == host && (engine_family(own) == kind || own == "llama_swap")
+                })
                 .collect();
 
             for row in &host_workloads {
@@ -540,16 +591,17 @@ impl App {
                 if service_kind == "llama_cpp_router" {
                     rows.push(HostRow::Service(row.clone()));
                 }
-                let models = host_inv
-                    .and_then(|inv| inv.services.get(&w.name))
-                    .or_else(|| self.service_models.get(host).and_then(|s| s.get(&w.name)));
-                let Some(models) = models.filter(|m| !m.available.is_empty()) else {
-                    if service_kind != "llama_cpp_router" {
+                let Some(models) = self.service_list(host, &w.name).filter(|m| !m.available.is_empty()) else {
+                    // A llama-swap whose lanes are not read keeps its controls under its own name.
+                    if service_kind != "llama_cpp_router" && engine_family(service_kind) == kind {
                         unavailable.push(HostRow::Service(row.clone()));
                     }
                     continue;
                 };
                 for id in &models.available {
+                    if service_kind == "llama_swap" && lane_family(models.lane_engines.get(id).map(String::as_str)) != Some(kind) {
+                        continue;
+                    }
                     listed_ids.insert(id.clone());
                     let (state, state_detail) = if row.stale {
                         ("Unknown", Some("host offline".into()))
@@ -848,10 +900,15 @@ impl App {
         self.engine_requested = Some(now);
         self.engine_generation += 1;
         // One request per engine family: the open engine, or every engine of the device.
-        let kinds: Vec<String> = match &self.open_engine {
+        let mut kinds: Vec<String> = match &self.open_engine {
             Some(kind) => vec![kind.clone()],
             None => self.host_kinds(&host).into_iter().map(str::to_owned).collect(),
         };
+        // The lanes of a llama-swap name the engines they list under: always read them.
+        let swap = self.workload_rows().into_iter().any(|r| r.host == host && engine_kind(r.workload) == "llama_swap");
+        if swap && !kinds.iter().any(|k| k == "llama_swap") {
+            kinds.push("llama_swap".into());
+        }
         kinds
             .into_iter()
             .map(|kind| Request::EngineModels {

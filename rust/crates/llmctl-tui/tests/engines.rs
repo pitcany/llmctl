@@ -312,50 +312,111 @@ fn strata_preserves_two_weight_variants_sharing_an_id_and_stable_selection_on_re
     assert_eq!(app.host_rows().len(), 2);
 }
 
+/// M2: llama-swap is not an engine. Each lane lists under the engine its cmd starts,
+/// a forwarder nowhere on this device, an unread cmd under "llama-swap (unknown engine)".
 #[test]
-fn llama_swap_displays_manager_without_guessing_unknown_backend() {
+fn llama_swap_lanes_list_under_the_engine_their_cmd_starts() {
+    use llmctl_tui::app::hosts::{HostRow, RowAction};
     let mut app = App::new(vec!["m5".into()], false);
     app.on_msg(Msg::Hosts(vec![snapshot("m5", mac_status("m5"), false)]), Instant::now());
-    press(&mut app, KeyCode::Enter);
+    // Before the device answers, llama-swap keeps its controls under its own name.
     let reqs = press(&mut app, KeyCode::Enter);
     let [Request::EngineModels { generation, kind, .. }] = reqs.as_slice() else {
         panic!("expected EngineModels");
     };
     assert_eq!(kind, "llama_swap");
+    assert!(render(&app, 80, 25).contains("llama-swap (unknown engine)   0 models"));
+    let lanes = [
+        ("deepseek41-1017-mxfp4-m5", "ds4"),
+        ("glm53-m5", "ds4"),
+        ("qwen35b-m5", "mtplx"),
+        ("qwen27b-vision-m5", "mlx_vlm"),
+        ("mimo9b-m5", "mlx_serve"),
+        ("inkling2-mini-m5", "omlx"),
+        ("cpp-lane", "llama_cpp"),
+        ("mystery-lane", "unknown"),
+        ("qwen35b-m1", "forwarder"),
+        ("nomicembed-m1", "forwarder"),
+    ];
+    let list = ModelList {
+        available: lanes.iter().map(|(id, _)| id.to_string()).collect(),
+        loaded: Some(vec!["qwen35b-m5".into(), "qwen35b-m1".into()]),
+        supports_load: true,
+        supports_unload: false,
+        // The worker leaves an unknown kind out of the map.
+        lane_engines: lanes.iter().filter(|(_, k)| *k != "unknown").map(|(id, k)| (id.to_string(), k.to_string())).collect(),
+    };
     let inv = EngineInventory {
-        hosts: [(
-            "m5".into(),
-            HostEngineInventory {
-                services: [(
-                    "llama-swap".into(),
-                    ModelList {
-                        available: vec!["mystery-lane".into(), "cpp-lane".into()],
-                        loaded: Some(vec![]),
-                        supports_load: true,
-                        supports_unload: false,
-                        lane_engines: [
-                            ("mystery-lane".into(), "unknown".into()),
-                            ("cpp-lane".into(), "llama_cpp".into()),
-                        ]
-                        .into(),
-                    },
-                )]
-                .into(),
-                ..Default::default()
-            },
-        )]
-        .into(),
+        hosts: [("m5".into(), HostEngineInventory { services: [("llama-swap".into(), list)].into(), ..Default::default() })].into(),
     };
     app.on_msg(Msg::EngineModels { generation: *generation, kind: "llama_swap".into(), inventory: inv }, Instant::now());
-    // Row 0: mystery-lane (unknown backend) — displays manager llama-swap, does not guess backend.
-    let unknown_frame = render(&app, 80, 25);
-    assert!(unknown_frame.contains("manager llama-swap"), "{unknown_frame}");
-    assert!(!unknown_frame.contains("engine llama.cpp"), "{unknown_frame}");
 
-    // Row 1: cpp-lane (known backend llama_cpp) — displays manager llama-swap + engine llama.cpp.
-    press(&mut app, KeyCode::Down);
-    let known_frame = render(&app, 80, 25);
-    assert!(known_frame.contains("manager llama-swap · engine llama.cpp"), "{known_frame}");
+    let engines = render(&app, 80, 25);
+    for row in ["ds4   2 models · 0 running", "MLX   4 models · 1 running", "llama.cpp   1 model · 0 running", "llama-swap (unknown engine)   1 model · 0 running"] {
+        assert!(engines.contains(row), "missing {row}:\n{engines}");
+    }
+    // The next poll also reads the catalog of the engines the lanes named.
+    let kinds = |app: &App| -> Vec<String> {
+        app.host_rows().iter().filter_map(|r| match r { HostRow::Engine { kind, .. } => Some(kind.to_string()), _ => None }).collect()
+    };
+    assert_eq!(kinds(&app), ["ds4", "mlx", "llama_cpp", "llama_swap"]);
+
+    let open = |app: &mut App, kind: &str| {
+        if app.open_engine.is_some() {
+            press(app, KeyCode::Esc);
+        }
+        app.hosts_sel = kinds(app).iter().position(|k| k == kind).unwrap();
+        // Opening an engine reads it and, always, the lanes.
+        let asked: Vec<String> = press(app, KeyCode::Enter).iter().filter_map(|r| match r { Request::EngineModels { kind, .. } => Some(kind.clone()), _ => None }).collect();
+        assert!(asked.contains(&kind.to_string()) && asked.contains(&"llama_swap".to_string()), "{asked:?}");
+        app.host_rows().iter().filter_map(|r| match r { HostRow::Model(m) => Some(m.id.clone()), _ => None }).collect::<Vec<_>>()
+    };
+
+    assert_eq!(open(&mut app, "ds4"), ["deepseek41-1017-mxfp4-m5", "glm53-m5"]);
+    let ds4 = render(&app, 80, 25);
+    assert!(ds4.contains("Devices · m5 › ds4 › deepseek41-1017-mxfp4-m5 "), "{ds4}");
+    assert!(ds4.contains("ds4 · Available · via llama-swap"), "{ds4}");
+    // The actions still go to the llama-swap workload and the lane.
+    assert_eq!(app.row_actions(&app.host_rows()[0]).stop_service, Ok(RowAction::Stop("m5".into(), "llama-swap".into(), false)));
+
+    assert_eq!(open(&mut app, "mlx"), ["qwen35b-m5", "qwen27b-vision-m5", "mimo9b-m5", "inkling2-mini-m5"]);
+    let mlx = render(&app, 80, 25);
+    for row in ["MTPLX · Loaded · via llama-swap", "mlx-vlm · Available · via llama-swap", "mlx-serve · Available", "oMLX · Available"] {
+        assert!(mlx.contains(row), "missing {row}:\n{mlx}");
+    }
+    assert!(mlx.contains("m5 / llama-swap · MTPLX via llama-swap"), "{mlx}");
+    let loaded = app.row_actions(&app.host_rows()[0]);
+    assert_eq!(loaded.inspect, Ok(RowAction::Inspect("m5".into(), "llama-swap".into(), "qwen35b-m5".into())));
+    assert!(matches!(loaded.stop, Ok(RowAction::Confirm(ref host, llmctl_tui::app::EngineWrite::LaneSwap { ref workload, ref lane, unload: true }))
+        if host == "m5" && workload == "llama-swap" && lane == "qwen35b-m5"), "{:?}", loaded.stop);
+
+    assert_eq!(open(&mut app, "llama_cpp"), ["cpp-lane"]);
+    assert_eq!(open(&mut app, "llama_swap"), ["mystery-lane"]);
+    let unknown = render(&app, 80, 25);
+    assert!(unknown.contains("Devices · m5 › llama-swap (unknown engine) › mystery-lane "), "{unknown}");
+    assert!(unknown.contains("engine unknown · Available · via llama-swap"), "{unknown}");
+    assert!(unknown.contains("m5 / llama-swap · via llama-swap"), "{unknown}");
+}
+
+/// "Also on" names a lane's own engine, never llama-swap, and never a forwarder.
+#[test]
+fn also_on_counts_a_lane_under_its_own_engine() {
+    let mut app = App::new(vec!["workstation".into(), "m5".into()], false);
+    let mut status = workstation_status();
+    let mut vllm = workload("vllm-main", "Stopped", "NotReady", "stopped (manual)", None);
+    vllm.engine_kind = Some("vllm".into());
+    vllm.model = "shared".into();
+    status.workloads = vec![vllm];
+    app.hosts = vec![snapshot("workstation", status, true), snapshot("m5", mac_status("m5"), false)];
+    let lanes = ModelList {
+        available: vec!["shared".into(), "fwd".into()],
+        lane_engines: [("shared".into(), "mtplx".into()), ("fwd".into(), "forwarder".into())].into(),
+        ..Default::default()
+    };
+    app.service_models.insert("m5".into(), [("llama-swap".into(), lanes)].into());
+    assert_eq!(app.other_engine_targets("vllm", "shared"), [("MLX".to_string(), "m5".to_string(), "llama-swap".to_string())]);
+    assert_eq!(app.other_engine_targets("mlx", "shared"), [("vLLM".to_string(), "workstation".to_string(), "vllm-main".to_string())]);
+    assert!(app.other_engine_targets("vllm", "fwd").is_empty());
 }
 
 #[tokio::test]
