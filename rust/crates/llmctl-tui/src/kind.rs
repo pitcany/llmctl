@@ -87,10 +87,12 @@ pub fn group_title(group: u8) -> &'static str {
     }
 }
 
-/// A scanned name that is not a model to set up: tokenizers, test fixtures, kernels.
+/// A scanned name that is not a model to set up: tokenizers, test fixtures,
+/// kernels, training checkpoints (a `checkpoint…` folder, owner decision 2026-12-06).
 pub fn is_junk(source: &str) -> bool {
     let lower = source.to_ascii_lowercase();
     ["tokenizer", "tiny-random", "tiny-llamas", "-testing/", "kernels-community/"].iter().any(|j| lower.contains(j))
+        || lower.split('/').any(|seg| seg.starts_with("checkpoint"))
 }
 
 /// An Ollama cloud tag: `kimi-k3:cloud`, `gpt-oss:120b-cloud`.
@@ -102,6 +104,14 @@ pub fn is_cloud(engine_family: &str, id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn junk_hides_training_checkpoints() {
+        assert!(is_junk("/mnt/storage/models/qwen38-broad-20261105/checkpoint"));
+        assert!(is_junk("/mnt/storage/models/qwen38-broad-20261105/checkpoint-quarter"));
+        assert!(!is_junk("/mnt/storage/models/deepseek-v4.1-flash/deepseek-v4.1-flash-shared"));
+        assert!(!is_junk("mlx-community/Qwen4-35B-A3B-oQ4e-mtp"));
+    }
 
     #[test]
     fn name_rules_give_the_kind() {
