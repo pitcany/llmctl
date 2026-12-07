@@ -589,6 +589,8 @@ pub struct App {
     pub catalog_sel: usize,
     /// Latest read-only store scan per host.
     pub scans: Vec<(String, Result<ScanResponse, String>)>,
+    /// Per host: the scanned weights Devices lists as not set up (from `scans`).
+    pub on_disk: BTreeMap<String, Vec<hosts::OnDisk>>,
     preview_generation: u64,
     /// Hosts never asked yet: the first refresh asks every host.
     first_hosts: bool,
@@ -663,6 +665,7 @@ impl App {
             discovery: BTreeMap::new(),
             catalog_sel: 0,
             scans: Vec::new(),
+            on_disk: BTreeMap::new(),
             preview_generation: 0,
             first_hosts: true,
             hosts_pace: Pace::default(),
@@ -1448,9 +1451,21 @@ impl App {
         Vec::new()
     }
 
+    /// Store one host's scan answer and the on-disk rows it gives.
+    fn set_scan(&mut self, host: String, result: Result<ScanResponse, String>) {
+        match &result {
+            Ok(s) => self.on_disk.insert(host.clone(), hosts::on_disk_items(s)),
+            Err(_) => self.on_disk.remove(&host),
+        };
+        match self.scans.iter_mut().find(|(h, _)| h == &host) {
+            Some(slot) => slot.1 = result,
+            None => self.scans.push((host, result)),
+        }
+    }
+
     /// `a` on a scanned weight the catalog does not name: record it,
     /// behind y/n. Every field comes from the scan; nothing to type.
-    fn confirm_model_add(&mut self, host: &str, found: &ScanFound, stale: bool) -> Vec<Request> {
+    pub(crate) fn confirm_model_add(&mut self, host: &str, found: &ScanFound, stale: bool) -> Vec<Request> {
         if self.read_only {
             self.message = Some("read-only (--read-only): writes are off".into());
             return Vec::new();
@@ -1842,8 +1857,10 @@ impl App {
                         let into = merged.hosts.entry(host.clone()).or_default();
                         into.services.retain(|name, _| !self.workload_on(&host, name).is_some_and(|w| family(hosts::engine_kind(w))));
                         into.services.extend(inv.services);
-                        into.catalog.retain(|m| !family(&m.engine));
-                        into.catalog.extend(inv.catalog);
+                        // Every reply carries the device's whole catalog.
+                        if !inv.catalog_unavailable {
+                            into.catalog = inv.catalog;
+                        }
                         if kind == "strata" { into.strata = inv.strata; }
                         if !inv.presets.is_empty() { into.presets = inv.presets; }
                         into.catalog_unavailable = inv.catalog_unavailable;
@@ -2218,10 +2235,10 @@ impl App {
                 self.catalog.clear();
                 self.discovery.clear();
                 self.scans.retain(|(name, _)| per_host.iter().any(|h| &h.host == name));
+                self.on_disk.retain(|name, _| per_host.iter().any(|h| &h.host == name));
                 for h in per_host {
                     if let Some(scan) = h.scan {
-                        self.scans.retain(|(name, _)| name != &h.host);
-                        self.scans.push((h.host.clone(), scan));
+                        self.set_scan(h.host.clone(), scan);
                     }
                     self.discovery.insert(h.host.clone(), h.discovery);
                     self.catalog.push(HostResult { host: h.host, result: h.records });
@@ -2265,21 +2282,19 @@ impl App {
                                 }
                             ));
                         }
-                        match self.scans.iter_mut().find(|(h, _)| h == &host) {
-                            Some(slot) => *slot = (host, Ok(s)),
-                            None => self.scans.push((host, Ok(s))),
+                        self.set_scan(host.clone(), Ok(s));
+                        if self.screen == Screen::Hosts {
+                            let n = self.on_disk.get(&host).map_or(0, Vec::len);
+                            self.message = Some(format!("{host}: {n} weights on disk are not set up"));
                         }
                         let n = self.catalog_rows().len();
                         clamp(&mut self.catalog_sel, n);
                     }
                     Err(e) => {
-                        if self.screen == Screen::Catalog {
+                        if matches!(self.screen, Screen::Catalog | Screen::Hosts) {
                             self.message = Some(format!("{host}: scan failed: {e}"));
                         }
-                        match self.scans.iter_mut().find(|(h, _)| h == &host) {
-                            Some(slot) => *slot = (host.clone(), Err(e.to_string())),
-                            None => self.scans.push((host, Err(e.to_string()))),
-                        }
+                        self.set_scan(host, Err(e.to_string()));
                     }
                 }
                 Vec::new()
@@ -2303,8 +2318,17 @@ impl App {
                 match result {
                     Ok(text) => {
                         self.message = Some(format!("{host}: {text}"));
-                        if what == "add" { self.scans.retain(|(name, _)| name != &host); }
                         self.catalog_pace.invalidate();
+                        if what == "add" {
+                            self.scans.retain(|(name, _)| name != &host);
+                            self.on_disk.remove(&host);
+                            // Devices: the new record replaces its on-disk row.
+                            if self.screen == Screen::Hosts && self.open_host.as_deref() == Some(host.as_str()) {
+                                let mut reqs = vec![Request::ModelScan { host }];
+                                reqs.extend(self.request_engine_models(now));
+                                return reqs;
+                            }
+                        }
                     }
                     Err(e) => {
                         self.message = Some(format!("{host}: {what} refused: {e}"));

@@ -349,10 +349,11 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
             if n == app.hosts_sel {
                 highlight = Some(items.len());
             }
-            if let HostRow::Engine { kind, models, running } = row {
+            if let HostRow::Engine { kind, models, running, on_disk } = row {
                 let marker = if n == app.hosts_sel { "→ ▸" } else { "  ▸" };
                 let noun = if *models == 1 { "model" } else { "models" };
-                items.push(ListItem::new(format!("{marker} {}   {models} {noun} · {running} running", family_label(kind))));
+                let disk = if *on_disk > 0 { format!(" · {on_disk} on disk") } else { String::new() };
+                items.push(ListItem::new(format!("{marker} {}   {models} {noun} · {running} running{disk}", family_label(kind))));
             }
         }
         match app.open_host.as_deref() {
@@ -395,7 +396,12 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
             };
             if section != last_section {
                 if let Some(g) = section.filter(|g| n > 0 || *g != 0) {
-                    items.push(ListItem::new(Line::styled(format!("  {}", crate::kind::group_title(g)), DIM)));
+                    let title = if g == 4 {
+                        format!("On disk, not set up ({})", rows.len() - n)
+                    } else {
+                        crate::kind::group_title(g).to_string()
+                    };
+                    items.push(ListItem::new(Line::styled(format!("  {title}"), DIM)));
                 }
             }
             last_section = section;
@@ -404,6 +410,13 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
             }
             match row {
                 HostRow::Engine { .. } | HostRow::Host { .. } => {}
+                HostRow::Model(m) if matches!(m.evidence, ModelEvidence::OnDisk { .. }) => {
+                    let kind = if m.kind == crate::kind::ModelKind::Chat { String::new() } else { format!(" · {}", crate::kind::label(m.kind)) };
+                    items.push(ListItem::new(vec![
+                        Line::styled(format!("  {}  ({})", m.id, m.variant.as_deref().unwrap_or("")), DIM),
+                        Line::styled(format!("    on disk, not set up{kind}"), DIM),
+                    ]));
+                }
                 HostRow::Model(m) => {
                     let is_router = m
                         .owner
@@ -720,6 +733,12 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                     detail_lines.push(Line::styled(ev, DIM));
                     detail_lines.push(Line::styled("Missing  no launch service or workload configured", STALE));
                 }
+                ModelEvidence::OnDisk { found } => {
+                    detail_lines.push(Line::raw(format!("Path     {}", found.path)));
+                    detail_lines.push(Line::raw(format!("Store    {}", found.store)));
+                    detail_lines.push(Line::raw(format!("Source   {}", found.source)));
+                    detail_lines.push(Line::raw("Add      R adds this weight to the catalog"));
+                }
                 ModelEvidence::Service => {}
             }
             let also_on = app.other_engine_targets(open_kind, &m.id);
@@ -730,7 +749,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                     .collect();
                 detail_lines.push(Line::styled(format!("Also on  {}", formatted.join(", ")), DIM));
             }
-            if let Some(fit) = app.vram_fit(m) {
+            if let Some(fit) = app.vram_fit(m).filter(|_| !matches!(m.evidence, ModelEvidence::OnDisk { .. })) {
                 detail_lines.push(Line::raw(fit));
             }
             let detail = Paragraph::new(detail_lines)
@@ -1929,6 +1948,7 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                 None => vec![Line::raw(action_hints(app))],
             })
             .chain(app.download_available().then(|| Line::raw("D     Download model…")))
+            .chain((app.screen == Screen::Hosts && app.open_host.is_some()).then(|| Line::raw("F     Scan the stores of this device")))
             .chain((app.screen == Screen::Hosts && matches!(app.host_rows().get(app.hosts_sel), Some(crate::app::hosts::HostRow::Model(_))))
                 .then(|| Line::raw("*     Favorite / not favorite: favorites are listed first")))
             .collect(),

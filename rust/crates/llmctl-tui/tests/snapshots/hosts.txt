@@ -1,7 +1,7 @@
  llmctl  1 Devices  2 Serving  3 Run  4 Operations  5 Logs  6 GPUs/memory  7 Catalog  8 Audit  WRITABLE
 ┌ Devices ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│→ ▸ workstation   1 engine · 3 services · 2 running                                                                               │
-│  ▸ m5   1 engine · 1 service · 1 running                                                                                         │
+│→ ▸ workstation   3 engines · 3 services · 2 running                                                                              │
+│  ▸ m5   2 engines · 1 service · 1 running                                                                                        │
 │  ▸ mbp2   does not answer · live models unknown                                                                                  │
 │  mbp2 STALE (no answer within 10 s: asleep or unreachable (LLMCTL_NEXT_STATUS_TIMEOUT_S sets the limit))                         │
 │                                                                                                                                  │

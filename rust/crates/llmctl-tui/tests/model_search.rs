@@ -183,7 +183,8 @@ fn hosts_engine_drilldown_preserves_service_identity_and_escape_returns_to_the_g
     assert!(overview.contains("workstation") && overview.contains("2 services · 1 running"), "{overview}");
     assert!(press(&mut app, KeyCode::Char('s')).is_empty());
     assert!(app.modal.is_none());
-    assert!(matches!(press(&mut app, KeyCode::Enter).as_slice(), [Request::EngineModels { .. }]));
+    // Opening a device also scans its stores once.
+    assert!(matches!(press(&mut app, KeyCode::Enter).as_slice(), [Request::EngineModels { .. }, Request::ModelScan { .. }]));
     let engines = render(&app, 80, 25);
     assert!(engines.contains("Devices · workstation ") && engines.contains("Strata   2 models · 1 running"), "{engines}");
     assert!(matches!(press(&mut app, KeyCode::Enter).as_slice(), [Request::EngineModels { .. }]));

@@ -23,7 +23,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::{AgentApi, ApiErr, ApiResult};
 use crate::app::hosts::{
-    canonical_kind, engine_family, EngineInventory, HostEngineInventory, ModelList,
+    EngineInventory, HostEngineInventory, ModelList,
 };
 use crate::app::{HostGpu, HostResult, LaneHost, LogPage, LogTarget, Msg, PresetResolved, Request, WatchStatus};
 use crate::fleet::{fetch_one, HostTarget};
@@ -366,6 +366,13 @@ impl Worker {
                 });
             }
             Request::ModelAdd { host, found } => {
+                // A path is no source: name it by its last part, as `scan --add` does.
+                let source_is_path = found.source == found.path;
+                let name = if source_is_path {
+                    found.path.trim_end_matches('/').rsplit('/').next().unwrap_or(&found.path).to_string()
+                } else {
+                    found.source.clone()
+                };
                 let result = match self.api(&host) {
                     None => Err(ApiErr::transport(format!("unknown host {host}"))),
                     Some(api) => {
@@ -373,9 +380,9 @@ impl Worker {
                             WRITE_TIMEOUT,
                             api.model_add(ModelAddRequest {
                                 protocol: PROTOCOL_VERSION,
-                                name: found.source.clone(),
+                                name,
                                 engine: found.engine.clone(),
-                                source: Some(found.source.clone()),
+                                source: (!source_is_path).then(|| found.source.clone()),
                                 path: Some(found.path.clone()),
                                 store: Some(found.store.clone()),
                                 set: Vec::new(),
@@ -726,11 +733,8 @@ async fn host_engine_inventory(
     let (catalog_res, presets_res) = tokio::join!(catalog_fut, presets_fut);
     match catalog_res {
         Ok(catalog) => {
-            inventory.catalog = catalog
-                .models
-                .into_iter()
-                .filter(|m| m.enabled && engine_family(canonical_kind(&m.engine)) == kind)
-                .collect();
+            // The whole device catalog: a record's engine may have no workload yet.
+            inventory.catalog = catalog.models.into_iter().filter(|m| m.enabled).collect();
             if kind == "strata" {
                 inventory.strata = catalog.strata;
             }

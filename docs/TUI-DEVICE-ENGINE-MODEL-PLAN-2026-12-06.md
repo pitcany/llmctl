@@ -1,6 +1,6 @@
 # TUI plan: device › engine › model (2026-12-06)
 
-Status: M1 and M2 done and deployed (`0d50a3c`). M3 done (`93cd3d8`), M4 agent part (M4a) done; both committed on main, not deployed. M4b to M6 open.
+Status: M1 and M2 done and deployed (`0d50a3c`). M3 (`93cd3d8`) and M4 (agent `0e22f3e`, TUI: commit "list on-disk weights") done, committed on main, not deployed. M5 and M6 open. Deploy the M4 agents before the TUI.
 M3 and M4 have an implementation plan (section "M3 and M4 implementation plan").
 
 ## Goal
@@ -61,7 +61,7 @@ These answer the "Owner questions" below and override the plan where they differ
 | M1 ✓ `40e9225` | Rename the screen to Devices. Strict three levels. Breadcrumb title. Esc up one level. The engine-first view (`v`) is removed. | 3 h |
 | M2 ✓ `2e83a9c` | Real engines: single-model workloads under their engine kind; llama-swap entries classified from `cmd`; forwarders hidden on the forwarding device. | 5 h |
 | M3 ✓ `93cd3d8` | Model kind per row (catalog tag, else name rule). Group by kind. `cloud` tag. | 3 h |
-| M4 | "On disk, not set up" rows from the scan, with an add key. Scan label from file format on Macs. | 4 h |
+| M4 ✓ `0e22f3e` + TUI commit | "On disk, not set up" rows from the scan, with an add key. Scan label from file format on Macs. | 4 h |
 | M5 | "Other weights" pseudo-engine per device. | 2 h |
 | M6 | Serving, Recent and favorites rows show the same `device › engine › model` text. | 1 h |
 
@@ -105,6 +105,27 @@ Total: about 18 h. Each milestone is one commit, deployed and documented.
   section, so it does not repeat the "Chat" title between chat rows.
 - Cost, release build, 100 Ollama rows with 100 catalog records, best of 50
   batches: `host_rows()` 63 µs (base 37 µs). Budget 100 µs. No kind cache.
+
+## M4 notes (2026-12-06)
+
+- Owner decision M4.3 is `on_disk_family` (`hosts.rs`): an on-disk GGUF lists
+  under llama.cpp when the device has a llama.cpp service or lane, else under
+  ds4 when it has a ds4 lane, else nowhere. Other families list under their
+  engine; an engine made only of on-disk rows shows `0 models · 0 running · N
+  on disk` (for example vLLM, should an agent label one there).
+- Sort key: "is on-disk" is the first element, not the last, so a favorite
+  mark cannot lift an on-disk row (`*` is refused on one anyway).
+- `F` on Devices is handled in `host_key` before the row actions, so it works
+  on any row of an open device; `R` goes through `RowActions.add`.
+- The `used_by` e2e test names the weight in the workload's `model` field
+  ("workload X serves it"), not in a launch command: the fixture agent has
+  only external workloads. Both come from `reference_texts`.
+- A directory with `config.json` and no weight file is no longer listed by
+  the scan; the e2e fixtures got a `model.safetensors` beside each
+  `config.json`. A storeless record whose path is gone (the bundle's
+  `gpt-oss-120b-mxfp4`) is now in `missing` of a full scan.
+- Row counts per device after the change: not measured. They need the new
+  agent on each device (`llmctl model scan --host <h>`); count them at deploy.
 
 ## M3 and M4 implementation plan
 

@@ -141,6 +141,59 @@ pub enum ModelEvidence {
         path: Option<String>,
         store: Option<String>,
     },
+    /// A weight the scan found that is not set up (no record, nothing names it).
+    OnDisk { found: ScanFound },
+}
+
+/// One scanned weight shown on Devices as "on disk, not set up". Built once per scan answer.
+#[derive(Debug, Clone)]
+pub struct OnDisk {
+    pub found: ScanFound,
+    /// The engine family that can run it.
+    pub family: String,
+    /// The last `/` part of the source.
+    pub name: String,
+    pub kind: crate::kind::ModelKind,
+}
+
+/// The weights of one scan answer that Devices lists as not set up. Hidden:
+/// a weight with a record or in use, one no engine loads (`none`), an Ollama
+/// cloud tag, junk names, and speech, image and OCR (M5 "Other weights").
+pub fn on_disk_items(scan: &ScanResponse) -> Vec<OnDisk> {
+    use crate::kind::{self, ModelKind};
+    scan.found
+        .iter()
+        .filter(|f| f.record.is_none() && f.used_by.is_empty() && f.engine != "none")
+        .filter(|f| !kind::is_cloud("ollama", &f.source) && !kind::is_junk(&f.source))
+        .filter_map(|f| {
+            let kind = kind::model_kind(&f.source, &[]);
+            (!matches!(kind, ModelKind::Speech | ModelKind::Image | ModelKind::Ocr)).then(|| OnDisk {
+                family: engine_family(canonical_kind(&f.engine)).to_string(),
+                name: short_name(&f.source).to_string(),
+                kind,
+                found: f.clone(),
+            })
+        })
+        .collect()
+}
+
+/// LM Studio's names for one model differ by prefix and suffix: compare the loose name.
+/// The engine an on-disk weight lists under on a device whose workloads and
+/// lanes have engines `wk`. A GGUF lists only where llama.cpp or ds4 runs
+/// (owner decision M4.3): under llama.cpp, else under ds4.
+fn on_disk_family<'a>(wk: &[&str], d: &'a OnDisk) -> Option<&'a str> {
+    match d.family.as_str() {
+        "llama_cpp" if wk.contains(&"llama_cpp") => Some("llama_cpp"),
+        "llama_cpp" if wk.contains(&"ds4") => Some("ds4"),
+        "llama_cpp" => None,
+        f => Some(f),
+    }
+}
+
+fn loose_name(s: &str) -> String {
+    let n = short_name(s).to_ascii_lowercase();
+    let n = n.strip_prefix("text-embedding-").unwrap_or(&n);
+    n.strip_suffix("-gguf").unwrap_or(n).to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -166,7 +219,7 @@ pub struct EngineModelRow<'a> {
 #[allow(clippy::large_enum_variant)]
 pub enum HostRow<'a> {
     /// Second level: one engine family on the open device.
-    Engine { kind: &'a str, models: usize, running: usize },
+    Engine { kind: &'a str, models: usize, running: usize, on_disk: usize },
     Service(WorkloadRow<'a>),
     Model(EngineModelRow<'a>),
     /// Top level: one enrolled device.
@@ -192,6 +245,7 @@ impl<'a> HostRow<'a> {
                         store.as_deref().unwrap_or("")
                     )),
                     ModelEvidence::Preset { alias, .. } => Some(format!("preset:{alias}")),
+                    ModelEvidence::OnDisk { found } => Some(format!("ondisk:{}", found.path)),
                     ModelEvidence::Service => m.variant.clone().or_else(|| m.preset.clone()),
                 };
                 (
@@ -255,20 +309,26 @@ impl App {
         // Favorites first, then the last five started models (newest first), then by kind group; the rest keep their order.
         let recent = self.recent_starts();
         // Cached: the key allocates (favorite lookup), and kinds make the sort compare far more.
+        // On-disk rows go last whatever their marks.
         rows.sort_by_cached_key(|r| match r {
             HostRow::Model(m) => (
+                matches!(m.evidence, ModelEvidence::OnDisk { .. }),
                 !self.is_favorite(m),
                 recent.iter().position(|s| s.matches(m)).unwrap_or(usize::MAX),
                 crate::kind::group(m.kind),
             ),
-            _ => (true, usize::MAX, 0),
+            _ => (false, true, usize::MAX, 0),
         });
         rows
     }
 
     /// The kind section a model row lists in; `None` above the sections (favorite or recent start).
     /// `recent` is `recent_starts()`, passed in so a frame computes it once.
+    /// On-disk rows are section 4.
     pub fn row_section(&self, m: &EngineModelRow<'_>, recent: &[RecentStart]) -> Option<u8> {
+        if matches!(m.evidence, ModelEvidence::OnDisk { .. }) {
+            return Some(4);
+        }
         let pinned = self.is_favorite(m) || recent.iter().any(|s| s.matches(m));
         (!pinned).then(|| crate::kind::group(m.kind))
     }
@@ -318,15 +378,50 @@ impl App {
             .into_iter()
             .map(|kind| {
                 let rows = self.engine_model_rows(host, kind);
-                let models = rows.iter().filter(|r| matches!(r, HostRow::Model(_))).count();
+                let on_disk = rows.iter().filter(|r| matches!(r, HostRow::Model(m) if matches!(m.evidence, ModelEvidence::OnDisk { .. }))).count();
+                let models = rows.iter().filter(|r| matches!(r, HostRow::Model(_))).count() - on_disk;
                 let running = rows.iter().filter(|r| matches!(r, HostRow::Model(m) if matches!(m.state, "Serving" | "Loaded"))).count();
-                HostRow::Engine { kind, models, running }
+                HostRow::Engine { kind, models, running, on_disk }
             })
             .collect()
     }
 
-    /// Engine families with a workload on `host`, in fleet order.
+    /// Engine families on `host`: those with a workload or lane (fleet order),
+    /// then those of catalog records and on-disk weights that have none.
     pub fn host_kinds(&self, host: &str) -> Vec<&str> {
+        let mut out = self.workload_kinds(host);
+        let records = self.host_catalog(host).iter()
+            .filter(|m| m.enabled && !matches!(m.engine.as_str(), "python_script" | "freetoken" | "sglang"))
+            .map(|m| engine_family(canonical_kind(&m.engine)));
+        let wk = out.clone();
+        let disk = self.on_disk.get(host).into_iter().flatten().filter_map(|d| on_disk_family(&wk, d));
+        for kind in records.chain(disk).collect::<Vec<_>>() {
+            if !out.contains(&kind) {
+                out.push(kind);
+            }
+        }
+        out
+    }
+
+    /// The catalog records of `host`: the open device's inventory, else the Catalog screen's answer.
+    fn host_catalog(&self, host: &str) -> &[llmctl_client::catalog::CatalogModel] {
+        self.engine_inventory
+            .as_ref()
+            .and_then(|inv| inv.hosts.get(host))
+            .filter(|i| !i.catalog_unavailable)
+            .map(|i| i.catalog.as_slice())
+            .or_else(|| {
+                self.catalog
+                    .iter()
+                    .find(|h| h.host == host)
+                    .and_then(|h| h.result.as_ref().ok())
+                    .map(|c| c.models.as_slice())
+            })
+            .unwrap_or(&[])
+    }
+
+    /// Engine families with a workload or lane on `host`, in fleet order.
+    fn workload_kinds(&self, host: &str) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
         for row in self.workload_rows().into_iter().filter(|r| r.host == host) {
             let kind = engine_kind(row.workload);
@@ -519,17 +614,7 @@ impl App {
                         .map(|p| p.presets.as_slice())
                 })
                 .unwrap_or(&[]);
-            let host_catalog: &[llmctl_client::catalog::CatalogModel] = host_inv
-                .filter(|i| !i.catalog_unavailable)
-                .map(|i| i.catalog.as_slice())
-                .or_else(|| {
-                    self.catalog
-                        .iter()
-                        .find(|h| h.host == host)
-                        .and_then(|h| h.result.as_ref().ok())
-                        .map(|c| c.models.as_slice())
-                })
-                .unwrap_or(&[]);
+            let host_catalog = self.host_catalog(host);
 
             let mut listed_ids = std::collections::BTreeSet::new();
             let mut claimed_strata_workloads = std::collections::BTreeSet::new();
@@ -810,6 +895,13 @@ impl App {
                 *catalog_id_counts.entry(m.registry_key().1).or_default() += 1;
             }
             let mut seen_catalog = std::collections::BTreeSet::new();
+            let missing: &[llmctl_client::catalog::CatalogModel] = self
+                .scans
+                .iter()
+                .find(|(h, _)| h == host)
+                .and_then(|(_, r)| r.as_ref().ok())
+                .map(|s| s.missing.as_slice())
+                .unwrap_or(&[]);
             for m in host_catalog {
                 if !m.enabled || engine_family(canonical_kind(&m.engine)) != kind {
                     continue;
@@ -828,13 +920,14 @@ impl App {
                 if !seen_catalog.insert(dedup_key) {
                     continue;
                 }
+                let gone = missing.iter().any(|g| g.id == m.id);
                 rows.push(HostRow::Model(EngineModelRow {
                     host,
                     kind: crate::kind::model_kind(&id, &[]),
                     id,
                     variant,
                     state: "Needs setup",
-                    state_detail: Some("catalog record only".into()),
+                    state_detail: Some(if gone { "catalog record · weights not on this device" } else { "catalog record only" }.into()),
                     owner: None,
                     preset: None,
                     evidence: ModelEvidence::Catalog {
@@ -846,6 +939,37 @@ impl App {
                     engine: kind.to_string(),
                     supports_load: false,
                     supports_unload: false,
+                }));
+            }
+
+            // Weights on disk that are not set up, under the engine that can run them.
+            let wk = self.workload_kinds(host);
+            for d in self.on_disk.get(host).into_iter().flatten().filter(|d| on_disk_family(&wk, d) == Some(kind)) {
+                let listed = match kind {
+                    "ollama" => listed_ids.contains(&d.found.source),
+                    "lm_studio" => {
+                        let loose = loose_name(&d.found.source);
+                        listed_ids.iter().any(|id| loose_name(id) == loose)
+                    }
+                    _ => false,
+                };
+                if listed {
+                    continue;
+                }
+                rows.push(HostRow::Model(EngineModelRow {
+                    host,
+                    id: d.name.clone(),
+                    variant: Some(d.found.store.clone()),
+                    state: "On disk",
+                    state_detail: Some("not set up".into()),
+                    owner: None,
+                    preset: None,
+                    evidence: ModelEvidence::OnDisk { found: d.found.clone() },
+                    lane_engine: None,
+                    engine: kind.to_string(),
+                    supports_load: false,
+                    supports_unload: false,
+                    kind: d.kind,
                 }));
             }
 
@@ -923,6 +1047,9 @@ impl App {
                             }
                         }
                         ModelEvidence::Preset { alias, .. } => hay.push(alias.as_str()),
+                        ModelEvidence::OnDisk { found } => {
+                            hay.extend([found.source.as_str(), found.path.as_str(), found.store.as_str()]);
+                        }
                         ModelEvidence::Service => {}
                     }
                     hay.into_iter().any(|s| s.to_lowercase().contains(&query))
@@ -948,6 +1075,10 @@ impl App {
         let swap = self.workload_rows().into_iter().any(|r| r.host == host && engine_kind(r.workload) == "llama_swap");
         if swap && !kinds.iter().any(|k| k == "llama_swap") {
             kinds.push("llama_swap".into());
+        }
+        // A device with no engine yet: one request, so its catalog is read.
+        if kinds.is_empty() {
+            kinds.push("none".into());
         }
         kinds
             .into_iter()
@@ -1096,8 +1227,24 @@ impl App {
             self.message = None;
             return Vec::new();
         }
+        if key == KeyCode::Char('F') {
+            let Some(host) = self.open_host.clone() else {
+                self.message = Some("F scans the stores of a device: open one first".into());
+                return Vec::new();
+            };
+            if self.host_stale(&host) {
+                self.message = Some(format!("{host} does not answer; press r to try again"));
+                return Vec::new();
+            }
+            self.message = Some(format!("{host}: scanning the stores…"));
+            return vec![Request::ModelScan { host }];
+        }
         if key == KeyCode::Char('*') {
             let pick = match self.host_rows().get(self.hosts_sel) {
+                Some(HostRow::Model(m)) if matches!(m.evidence, ModelEvidence::OnDisk { .. }) => {
+                    self.message = Some("add it to the catalog first".into());
+                    return Vec::new();
+                }
                 Some(HostRow::Model(m)) => Some((m.host.to_owned(), m.id.clone())),
                 _ => None,
             };
@@ -1186,14 +1333,21 @@ impl App {
             RowAction::Unload(host, service, model) => self.preview_unload(host, service, model, true),
             RowAction::Load(host, service, model) => self.preview_unload(host, service, model, false),
             RowAction::Confirm(host, write) => self.confirm_engine_write(host, write),
+            RowAction::AddToCatalog(host, found) => self.confirm_model_add(&host, &found, false),
             RowAction::OpenHost(host) => {
                 self.clear_lane_preview();
-                self.open_host = Some(host);
+                // Once per device and session: scan its stores for weights not set up.
+                let scan = !self.host_stale(&host) && !self.scans.iter().any(|(h, r)| *h == host && r.is_ok());
+                self.open_host = Some(host.clone());
                 self.hosts_sel = 0;
                 self.engine_inventory = None;
                 self.engine_query.clear();
                 self.engine_initial_selection = true;
-                self.request_engine_models(now)
+                let mut reqs = self.request_engine_models(now);
+                if scan {
+                    reqs.push(Request::ModelScan { host });
+                }
+                reqs
             }
         }
     }
@@ -1236,6 +1390,8 @@ pub enum RowAction {
     Load(String, String, String),
     /// A y/n box, then one keyed engine write.
     Confirm(String, EngineWrite),
+    /// `R` on an on-disk row: the catalog's y/n box, then `model add`.
+    AddToCatalog(String, ScanFound),
 }
 
 /// Every action of one Devices row: the action, or why it is not available.
@@ -1249,7 +1405,10 @@ pub struct RowActions {
     pub restart: Result<RowAction, String>,
     pub inspect: Result<RowAction, String>,
     pub logs: Result<RowAction, String>,
+    pub add: Result<RowAction, String>,
 }
+
+const NOT_ON_DISK: &str = "only a weight that is on disk and not set up can be added";
 
 impl RowActions {
     /// Enter: open a group, else start, else inspect, else logs of a service row.
@@ -1304,6 +1463,7 @@ impl RowActions {
                 (Some("T Restart…"), &self.restart),
                 (Some("i Inspect"), &self.inspect),
                 (Some("l Logs"), &self.logs),
+                (Some("R Add to catalog…"), &self.add),
             ] {
                 if let (Some(label), Ok(a)) = (label, act) {
                     // Enter already says it; S equal to s says nothing new.
@@ -1329,6 +1489,7 @@ impl RowActions {
             RowAction::Unload(..) => "Unload…",
             RowAction::Confirm(_, w) if w.unloads() => "Unload…",
             RowAction::Run(..) | RowAction::PresetRun(..) | RowAction::Load(..) | RowAction::Confirm(..) => "Start…",
+            RowAction::AddToCatalog(..) => "Add to catalog…",
         };
         let stop_service = |r: Result<RowAction, String>| r.map(|a| if matches!(a, RowAction::Stop(..)) { "Stop service…" } else { name(a) });
         vec![
@@ -1339,6 +1500,7 @@ impl RowActions {
             ("T", self.restart.clone().map(name)),
             ("i", self.inspect.clone().map(name)),
             ("l", self.logs.clone().map(name)),
+            ("R", self.add.clone().map(name)),
         ]
     }
 
@@ -1351,6 +1513,7 @@ impl RowActions {
             'T' => self.restart,
             'i' => self.inspect,
             'l' => self.logs,
+            'R' => self.add,
             _ => return None,
         })
     }
@@ -1398,6 +1561,7 @@ impl App {
                     restart: none(),
                     inspect: none(),
                     logs: none(),
+                    add: Err(NOT_ON_DISK.into()),
                 }
             }
             HostRow::Service(o) => {
@@ -1423,6 +1587,22 @@ impl App {
                     } else {
                         Ok(RowAction::Logs(o.host.to_owned(), o.workload.name.clone()))
                     },
+                    add: Err(NOT_ON_DISK.into()),
+                }
+            }
+            HostRow::Model(m) if matches!(m.evidence, ModelEvidence::OnDisk { .. }) => {
+                let ModelEvidence::OnDisk { found } = &m.evidence else { unreachable!() };
+                let not_set_up = || Err(format!("{} is not set up: nothing runs it", m.id));
+                RowActions {
+                    open: None,
+                    start: Err("not set up: R adds it to the catalog".into()),
+                    stop: not_set_up(),
+                    stop_service: not_set_up(),
+                    restart: not_set_up(),
+                    inspect: not_set_up(),
+                    logs: Err(format!("{} has no service on {}; no logs", m.id, m.host)),
+                    add: write_guard(m.host, self.host_stale(m.host))
+                        .map(|()| RowAction::AddToCatalog(m.host.to_string(), found.clone())),
                 }
             }
             HostRow::Model(m) => {
@@ -1511,7 +1691,7 @@ impl App {
                     Some(o) => Ok(RowAction::Logs(o.host.to_owned(), o.workload.name.clone())),
                     None => Err(format!("{} has no service on {}; no logs", m.id, m.host)),
                 };
-                RowActions { open: None, start, stop, stop_service, restart, inspect, logs }
+                RowActions { open: None, start, stop, stop_service, restart, inspect, logs, add: Err(NOT_ON_DISK.into()) }
             }
         }
     }

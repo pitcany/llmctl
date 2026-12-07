@@ -87,6 +87,12 @@ pub fn group_title(group: u8) -> &'static str {
     }
 }
 
+/// A scanned name that is not a model to set up: tokenizers, test fixtures, kernels.
+pub fn is_junk(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    ["tokenizer", "tiny-random", "tiny-llamas", "-testing/", "kernels-community/"].iter().any(|j| lower.contains(j))
+}
+
 /// An Ollama cloud tag: `kimi-k3:cloud`, `gpt-oss:120b-cloud`.
 pub fn is_cloud(engine_family: &str, id: &str) -> bool {
     engine_family == "ollama"

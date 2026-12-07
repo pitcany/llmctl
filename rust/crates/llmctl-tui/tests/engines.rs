@@ -321,8 +321,8 @@ fn llama_swap_lanes_list_under_the_engine_their_cmd_starts() {
     app.on_msg(Msg::Hosts(vec![snapshot("m5", mac_status("m5"), false)]), Instant::now());
     // Before the device answers, llama-swap keeps its controls under its own name.
     let reqs = press(&mut app, KeyCode::Enter);
-    let [Request::EngineModels { generation, kind, .. }] = reqs.as_slice() else {
-        panic!("expected EngineModels");
+    let [Request::EngineModels { generation, kind, .. }, Request::ModelScan { .. }] = reqs.as_slice() else {
+        panic!("expected EngineModels and ModelScan");
     };
     assert_eq!(kind, "llama_swap");
     assert!(render(&app, 80, 25).contains("llama-swap (unknown engine)   0 models"));
@@ -653,4 +653,261 @@ fn a_catalog_tag_sets_the_kind_of_a_row() {
     let screen = render(&app, 100, 40);
     assert!(screen.contains("Embeddings and rerankers"), "{screen}");
     assert!(screen.contains("Ollama · embedding · Available"), "{screen}");
+}
+
+// ---- M4: weights on disk that are not set up ----
+
+fn on_disk(store: &str, engine: &str, source: &str, path: &str) -> llmctl_client::catalog::ScanFound {
+    llmctl_client::catalog::ScanFound {
+        store: store.into(),
+        engine: engine.into(),
+        source: source.into(),
+        path: path.into(),
+        record: None,
+        used_by: Vec::new(),
+    }
+}
+
+fn scan_done(app: &mut App, host: &str, found: Vec<llmctl_client::catalog::ScanFound>, missing: Vec<llmctl_client::catalog::CatalogModel>) -> Vec<Request> {
+    let scan = llmctl_client::catalog::ScanResponse { stores: vec!["hf-cache".into()], found, missing, added: 0, revision: 1 };
+    app.on_msg(Msg::ScanDone { host: host.into(), result: Ok(scan) }, Instant::now())
+}
+
+/// m5: one llama-swap with a llama.cpp lane and an MTPLX lane. Opens the
+/// device and answers the engine read; returns the requests the open sent.
+fn m5_open(app: &mut App) -> Vec<Request> {
+    app.on_msg(Msg::Hosts(vec![snapshot("m5", mac_status("m5"), false)]), Instant::now());
+    let reqs = press(app, KeyCode::Enter);
+    let generation = reqs.iter().find_map(|r| match r { Request::EngineModels { generation, .. } => Some(*generation), _ => None }).expect("EngineModels");
+    let list = ModelList {
+        available: vec!["cpp-lane".into(), "qwen35b-m5".into()],
+        loaded: Some(vec![]),
+        supports_load: true,
+        lane_engines: [("cpp-lane".into(), "llama_cpp".into()), ("qwen35b-m5".into(), "mtplx".into())].into(),
+        ..Default::default()
+    };
+    let inv = EngineInventory { hosts: [("m5".into(), HostEngineInventory { services: [("llama-swap".into(), list)].into(), ..Default::default() })].into() };
+    app.on_msg(Msg::EngineModels { generation, kind: "llama_swap".into(), inventory: inv }, Instant::now());
+    reqs
+}
+
+fn m5_scan() -> Vec<llmctl_client::catalog::ScanFound> {
+    vec![
+        on_disk("models", "llama_cpp", "/Users/y/Models/gguf/spare", "/Users/y/Models/gguf/spare"),
+        on_disk("hf-cache", "mlx", "mlx-community/Qwen4-8B-4bit", "/hf/models--mlx-community--Qwen4-8B-4bit"),
+        on_disk("hf-cache", "vllm", "Qwen/Qwen4-8B", "/hf/models--Qwen--Qwen4-8B"),
+        on_disk("hf-cache", "none", "onnx/thing", "/hf/models--onnx--thing"),
+    ]
+}
+
+fn open_kind(app: &mut App, kind: &str) {
+    use llmctl_tui::app::hosts::HostRow;
+    if app.open_engine.is_some() {
+        press(app, KeyCode::Esc);
+    }
+    app.hosts_sel = app.host_rows().iter().position(|r| matches!(r, HostRow::Engine { kind: k, .. } if *k == kind)).unwrap_or_else(|| panic!("no engine {kind}"));
+    press(app, KeyCode::Enter);
+}
+
+#[test]
+fn weights_on_disk_list_dim_under_the_engine_that_runs_them() {
+    let mut app = App::new(vec!["m5".into()], false);
+    let reqs = m5_open(&mut app);
+    assert_eq!(reqs.iter().filter(|r| matches!(r, Request::ModelScan { host } if host == "m5")).count(), 1, "{reqs:?}");
+    scan_done(&mut app, "m5", m5_scan(), vec![]);
+    let engines = render(&app, 100, 30);
+    for row in ["llama.cpp   1 model · 0 running · 1 on disk", "MLX   1 model · 0 running · 1 on disk", "vLLM   0 models · 0 running · 1 on disk"] {
+        assert!(engines.contains(row), "missing {row}:\n{engines}");
+    }
+    open_kind(&mut app, "mlx");
+    assert_eq!(model_ids(&app), ["qwen35b-m5", "Qwen4-8B-4bit"]);
+    let mlx = render(&app, 100, 30);
+    assert!(mlx.contains("On disk, not set up (1)"), "{mlx}");
+    assert!(mlx.contains("Qwen4-8B-4bit  (hf-cache)") && mlx.contains("on disk, not set up"), "{mlx}");
+    // The `none` item lists on no engine (it waits for M5).
+    assert!(!app.on_disk["m5"].iter().any(|d| d.found.engine == "none"));
+}
+
+#[test]
+fn a_gguf_lists_only_where_llama_cpp_or_ds4_runs() {
+    let mut app = App::new(vec!["mbp2".into()], false);
+    let mut status = mac_status("mbp2");
+    let mut ollama = workload("ollama", "Running", "Ready", "running", None);
+    ollama.engine_kind = Some("ollama".into());
+    status.workloads = vec![ollama];
+    app.on_msg(Msg::Hosts(vec![snapshot("mbp2", status, false)]), Instant::now());
+    press(&mut app, KeyCode::Enter);
+    scan_done(&mut app, "mbp2", vec![on_disk("models", "llama_cpp", "/m/spare.gguf", "/m/spare.gguf")], vec![]);
+    let engines = render(&app, 100, 30);
+    assert!(!engines.contains("llama.cpp"), "owner decision M4.3: no llama.cpp row from on-disk weights alone\n{engines}");
+}
+
+#[test]
+fn a_weight_in_use_or_already_listed_is_not_an_on_disk_row() {
+    let mut app = App::new(vec!["mbp2".into()], false);
+    let mut status = mac_status("mbp2");
+    let mut ollama = workload("ollama", "Running", "Ready", "running", None);
+    ollama.engine_kind = Some("ollama".into());
+    let mut lms = workload("lm-studio", "Running", "Ready", "running", None);
+    lms.engine_kind = Some("lm_studio".into());
+    status.workloads = vec![ollama, lms];
+    app.on_msg(Msg::Hosts(vec![snapshot("mbp2", status, false)]), Instant::now());
+    let generation = press(&mut app, KeyCode::Enter).iter().find_map(|r| match r { Request::EngineModels { generation, .. } => Some(*generation), _ => None }).unwrap();
+    let list = |ids: &[&str]| ModelList { available: ids.iter().map(|s| s.to_string()).collect(), loaded: Some(vec![]), ..Default::default() };
+    let services = [("ollama".into(), list(&["qwen3:8b"])), ("lm-studio".into(), list(&["text-embedding-qwen3-embedding-8b"]))].into();
+    let inv = EngineInventory { hosts: [("mbp2".into(), HostEngineInventory { services, ..Default::default() })].into() };
+    app.on_msg(Msg::EngineModels { generation, kind: "ollama".into(), inventory: inv }, Instant::now());
+    let mut used = on_disk("models", "llama_cpp", "/m/used", "/m/used");
+    used.used_by = vec!["lane glm53-m5 of llama-swap runs it".into()];
+    let mut recorded = on_disk("hf-cache", "mlx", "mlx-community/Rec-4bit", "/hf/rec");
+    recorded.record = Some("m-1".into());
+    scan_done(&mut app, "mbp2", vec![
+        used,
+        recorded,
+        on_disk("ollama", "ollama", "qwen3:8b", "/o/qwen3/8b"),
+        on_disk("lms", "lmstudio", "Qwen/Qwen3-Embedding-8B-GGUF", "/lms/Qwen/Qwen3-Embedding-8B-GGUF"),
+        on_disk("ollama", "ollama", "kimi-k3:cloud", "/o/kimi/cloud"),
+        on_disk("hf-cache", "mlx", "Xenova/llama-3-tokenizer", "/hf/tok"),
+        on_disk("hf-cache", "mlx", "Qwen/Qwen3-ASR-1.7B", "/hf/asr"),
+    ], vec![]);
+    for kind in ["ollama", "lm_studio"] {
+        open_kind(&mut app, kind);
+        let rows = app.host_rows();
+        assert!(!rows.iter().any(|r| matches!(r, llmctl_tui::app::hosts::HostRow::Model(m) if m.state == "On disk")), "{kind}: {:?}", model_ids(&app));
+    }
+    // Only the Ollama and LM Studio items pass the scan filter; the live lists hide them.
+    let kept: Vec<_> = app.on_disk["mbp2"].iter().map(|d| d.found.source.as_str()).collect();
+    assert_eq!(kept, ["qwen3:8b", "Qwen/Qwen3-Embedding-8B-GGUF"]);
+}
+
+/// m5 with the MLX engine open and the on-disk MLX repo selected.
+fn m5_on_disk_selected(read_only: bool) -> App {
+    let mut app = App::new(vec!["m5".into()], read_only);
+    m5_open(&mut app);
+    scan_done(&mut app, "m5", m5_scan(), vec![]);
+    open_kind(&mut app, "mlx");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.host_rows().len(), 2);
+    assert_eq!(app.hosts_sel, 1);
+    app
+}
+
+#[test]
+fn r_adds_an_on_disk_weight_behind_a_confirmation() {
+    let mut app = m5_on_disk_selected(false);
+    assert!(press(&mut app, KeyCode::Char('R')).is_empty());
+    assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
+    assert!(press(&mut app, KeyCode::Char('n')).is_empty());
+    assert!(app.modal.is_none());
+    press(&mut app, KeyCode::Char('R'));
+    let reqs = press(&mut app, KeyCode::Char('y'));
+    let [Request::ModelAdd { host, found }] = reqs.as_slice() else { panic!("{reqs:?}") };
+    assert_eq!((host.as_str(), found.engine.as_str(), found.store.as_str(), found.path.as_str()), ("m5", "mlx", "hf-cache", "/hf/models--mlx-community--Qwen4-8B-4bit"));
+    let after = app.on_msg(Msg::SimpleWrite { host: "m5".into(), what: "add", result: Ok("recorded Qwen4-8B-4bit".into()) }, Instant::now());
+    assert!(matches!(after.first(), Some(Request::ModelScan { host }) if host == "m5"), "{after:?}");
+    assert!(after.iter().any(|r| matches!(r, Request::EngineModels { .. })), "{after:?}");
+    assert!(app.on_disk.get("m5").is_none(), "the old scan is dropped until the new one answers");
+}
+
+#[test]
+fn on_disk_rows_refuse_start_stop_and_read_only_add() {
+    let mut app = m5_on_disk_selected(false);
+    for c in ['p', 's', 'i', 'l'] {
+        assert!(press(&mut app, KeyCode::Char(c)).is_empty(), "{c}");
+        assert!(app.modal.is_none() && app.message.is_some(), "{c}");
+    }
+    assert!(press(&mut app, KeyCode::Char('*')).is_empty());
+    assert_eq!(app.message.as_deref(), Some("add it to the catalog first"));
+    assert!(app.favorites.is_empty());
+
+    let mut app = m5_on_disk_selected(true);
+    assert!(press(&mut app, KeyCode::Char('R')).is_empty());
+    assert!(app.modal.is_none());
+    assert!(app.message.as_deref().is_some_and(|m| m.contains("read-only")), "{:?}", app.message);
+
+    let mut app = m5_on_disk_selected(false);
+    app.on_msg(Msg::Hosts(vec![stale_snapshot("m5", mac_status("m5"))]), Instant::now());
+    assert!(press(&mut app, KeyCode::Char('R')).is_empty());
+    assert!(app.modal.is_none());
+    assert!(app.message.as_deref().is_some_and(|m| m.contains("does not answer")), "{:?}", app.message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f_scans_the_open_device_again_without_blocking() {
+    let mut fake = Fake::new("m5", mac_status("m5"));
+    fake.delay = Duration::from_millis(300);
+    let fake = Arc::new(fake);
+    let mut r = llmctl_tui::Runner::new(
+        vec![target(fake.clone(), false)],
+        &llmctl_tui::Options { read_only: false, timeout: Duration::from_secs(5) },
+        Terminal::new(TestBackend::new(100, 30)).unwrap(),
+    );
+    settle(&mut r, T, "hosts", |r| !r.app.hosts.is_empty()).await;
+    r.step(code(KeyCode::Enter)).unwrap();
+    settle(&mut r, T, "first scan", |r| r.app.scans.iter().any(|(h, s)| h == "m5" && s.is_ok())).await;
+    let reqs = r.app.on_key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::NONE), Instant::now());
+    assert!(matches!(reqs.as_slice(), [Request::ModelScan { host }] if host == "m5"), "{reqs:?}");
+    let before = fake.calls().iter().filter(|c| *c == "scan add=false").count();
+    let t = Instant::now();
+    r.step(key('F')).unwrap();
+    assert!(t.elapsed() < Duration::from_millis(150), "the key waited for the agent: {:?}", t.elapsed());
+    assert!(screen_text(&r).contains("m5: scanning the stores…"), "{}", screen_text(&r));
+    settle(&mut r, T, "second scan", |_| fake.calls().iter().filter(|c| *c == "scan add=false").count() > before).await;
+}
+
+#[test]
+fn opening_a_device_scans_once_per_session() {
+    let mut app = App::new(vec!["m5".into()], false);
+    let reqs = m5_open(&mut app);
+    assert_eq!(reqs.iter().filter(|r| matches!(r, Request::ModelScan { .. })).count(), 1);
+    scan_done(&mut app, "m5", vec![], vec![]);
+    press(&mut app, KeyCode::Esc);
+    let again = press(&mut app, KeyCode::Enter);
+    assert!(!again.iter().any(|r| matches!(r, Request::ModelScan { .. })), "{again:?}");
+}
+
+#[test]
+fn a_record_whose_engine_has_no_service_lists_under_its_engine() {
+    let mut app = App::new(vec!["mbp2".into()], false);
+    let mut status = mac_status("mbp2");
+    let mut ollama = workload("ollama", "Running", "Ready", "running", None);
+    ollama.engine_kind = Some("ollama".into());
+    let mut lms = workload("lm-studio", "Running", "Ready", "running", None);
+    lms.engine_kind = Some("lm_studio".into());
+    status.workloads.extend([ollama, lms]);
+    app.on_msg(Msg::Hosts(vec![snapshot("mbp2", status, false)]), Instant::now());
+    let generation = press(&mut app, KeyCode::Enter).iter().find_map(|r| match r { Request::EngineModels { generation, .. } => Some(*generation), _ => None }).unwrap();
+    let mut gpt = catalog_record("gpt-oss-120b-mxfp4", "llama_cpp", None);
+    gpt.path = Some("/home/yannik/models/gpt-oss-120b/gpt-oss-120b-MXFP4.gguf".into());
+    gpt.source = gpt.path.clone();
+    let inv = EngineInventory { hosts: [("mbp2".into(), HostEngineInventory { catalog: vec![gpt.clone()], ..Default::default() })].into() };
+    app.on_msg(Msg::EngineModels { generation, kind: "ollama".into(), inventory: inv }, Instant::now());
+    assert!(render(&app, 100, 30).contains("llama.cpp   1 model · 0 running"), "{}", render(&app, 100, 30));
+    scan_done(&mut app, "mbp2", vec![], vec![gpt]);
+    open_kind(&mut app, "llama_cpp");
+    let screen = render(&app, 100, 30);
+    assert!(screen.contains("weights not on this device"), "{screen}");
+}
+
+#[test]
+fn the_device_catalog_is_not_cut_to_the_open_engine() {
+    let mut app = App::new(vec!["mbp2".into()], false);
+    app.on_msg(Msg::Hosts(vec![snapshot("mbp2", mac_status("mbp2"), false)]), Instant::now());
+    let generation = press(&mut app, KeyCode::Enter).iter().find_map(|r| match r { Request::EngineModels { generation, .. } => Some(*generation), _ => None }).unwrap();
+    let catalog = vec![catalog_record("gguf-model", "llama_cpp", None), catalog_record("qwen3:8b", "ollama", Some("ollama"))];
+    let inv = EngineInventory { hosts: [("mbp2".into(), HostEngineInventory { catalog, ..Default::default() })].into() };
+    app.on_msg(Msg::EngineModels { generation, kind: "ollama".into(), inventory: inv }, Instant::now());
+    let cat = &app.engine_inventory.as_ref().unwrap().hosts["mbp2"].catalog;
+    assert!(cat.iter().any(|m| m.engine == "llama_cpp"), "{cat:?}");
+}
+
+#[test]
+fn selection_stays_on_the_model_when_on_disk_rows_arrive() {
+    let mut app = App::new(vec!["m5".into()], false);
+    m5_open(&mut app);
+    open_kind(&mut app, "mlx");
+    assert_eq!(model_ids(&app), ["qwen35b-m5"]);
+    scan_done(&mut app, "m5", m5_scan(), vec![]);
+    assert_eq!(model_ids(&app), ["qwen35b-m5", "Qwen4-8B-4bit"]);
+    assert_eq!(model_ids(&app)[app.hosts_sel], "qwen35b-m5");
 }
