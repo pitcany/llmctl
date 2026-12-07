@@ -318,6 +318,7 @@ impl App {
         let list = self.service_models.get(host).and_then(|m| m.get(service));
         Some(hosts::HostRow::Model(hosts::EngineModelRow {
             host,
+            kind: crate::kind::model_kind(id, &[]),
             id: id.to_string(),
             variant: None,
             state: if state == "loaded" { "Loaded" } else { "Serving" },

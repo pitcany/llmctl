@@ -235,6 +235,7 @@ impl App {
         };
         Some(hosts::HostRow::Model(hosts::EngineModelRow {
             host: owner.host,
+            kind: crate::kind::model_kind(&t.model, &[]),
             id: t.model.clone(),
             variant: None,
             state,

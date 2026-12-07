@@ -158,6 +158,7 @@ pub struct EngineModelRow<'a> {
     pub engine: String,
     pub supports_load: bool,
     pub supports_unload: bool,
+    pub kind: crate::kind::ModelKind,
 }
 
 #[derive(Debug)]
@@ -251,13 +252,25 @@ impl App {
             (Some(host), None) => return self.engine_summary_rows(host),
             _ => return self.host_summary_rows(),
         };
-        // Favorites first, then the last five started models (newest first); the rest keep their order.
+        // Favorites first, then the last five started models (newest first), then by kind group; the rest keep their order.
         let recent = self.recent_starts();
-        rows.sort_by_key(|r| match r {
-            HostRow::Model(m) => (!self.is_favorite(m), recent.iter().position(|s| s.matches(m)).unwrap_or(usize::MAX)),
-            _ => (true, usize::MAX),
+        // Cached: the key allocates (favorite lookup), and kinds make the sort compare far more.
+        rows.sort_by_cached_key(|r| match r {
+            HostRow::Model(m) => (
+                !self.is_favorite(m),
+                recent.iter().position(|s| s.matches(m)).unwrap_or(usize::MAX),
+                crate::kind::group(m.kind),
+            ),
+            _ => (true, usize::MAX, 0),
         });
         rows
+    }
+
+    /// The kind section a model row lists in; `None` above the sections (favorite or recent start).
+    /// `recent` is `recent_starts()`, passed in so a frame computes it once.
+    pub fn row_section(&self, m: &EngineModelRow<'_>, recent: &[RecentStart]) -> Option<u8> {
+        let pinned = self.is_favorite(m) || recent.iter().any(|s| s.matches(m));
+        (!pinned).then(|| crate::kind::group(m.kind))
     }
 
     pub fn is_favorite(&self, m: &EngineModelRow<'_>) -> bool {
@@ -572,6 +585,7 @@ impl App {
                     };
                     rows.push(HostRow::Model(EngineModelRow {
                         host,
+                        kind: crate::kind::model_kind(&id, &[]),
                         id,
                         variant: None,
                         state,
@@ -632,6 +646,7 @@ impl App {
                     };
                     rows.push(HostRow::Model(EngineModelRow {
                         host,
+                        kind: crate::kind::model_kind(id, &[]),
                         id: id.clone(),
                         variant: None,
                         state,
@@ -706,6 +721,7 @@ impl App {
                     };
                     rows.push(HostRow::Model(EngineModelRow {
                         host,
+                        kind: crate::kind::model_kind(&id, &[]),
                         id,
                         variant: Some(strata_variant_tag(&v.weights, v.pack.as_deref())),
                         state,
@@ -766,6 +782,7 @@ impl App {
                 };
                 rows.push(HostRow::Model(EngineModelRow {
                     host,
+                    kind: crate::kind::model_kind(&p.served_name, &[]),
                     id: p.served_name.clone(),
                     variant: Some(format!("preset {}", p.alias)),
                     state,
@@ -813,6 +830,7 @@ impl App {
                 }
                 rows.push(HostRow::Model(EngineModelRow {
                     host,
+                    kind: crate::kind::model_kind(&id, &[]),
                     id,
                     variant,
                     state: "Needs setup",
@@ -829,6 +847,27 @@ impl App {
                     supports_load: false,
                     supports_unload: false,
                 }));
+            }
+
+            // A catalog tag naming a kind overrides the name rule. Walk only tagged records
+            // (few), in reverse so the first matching record wins.
+            for c in host_catalog.iter().rev() {
+                let tags: Vec<String> = c.extra.get("tags").and_then(|t| t.as_array()).into_iter().flatten()
+                    .filter_map(|t| t.as_str().map(str::to_owned))
+                    .collect();
+                if tags.is_empty() {
+                    continue;
+                }
+                for row in &mut rows {
+                    let HostRow::Model(m) = row else { continue };
+                    let names_row = match &m.evidence {
+                        ModelEvidence::Catalog { source, path, .. } => &c.path == path && &c.source == source,
+                        _ => c.name == m.id || c.source.as_deref() == Some(m.id.as_str()),
+                    };
+                    if names_row {
+                        m.kind = crate::kind::model_kind(&m.id, &tags);
+                    }
+                }
             }
         }
 
@@ -857,6 +896,7 @@ impl App {
                         m.owner.as_ref().map(|w| w.workload.name.as_str()).unwrap_or(""),
                         m.preset.as_deref().unwrap_or(""),
                         m.lane_engine.as_deref().unwrap_or(""),
+                        crate::kind::label(m.kind),
                     ];
                     match &m.evidence {
                         ModelEvidence::Strata { weights, pack, configs, workloads } => {
@@ -1479,6 +1519,9 @@ impl App {
     /// `VRAM  needs … · free now …`: the measured use of this model (or the catalog
     /// estimate) beside the free memory now. Display only; the agent decides.
     pub fn vram_fit(&self, m: &EngineModelRow<'_>) -> Option<String> {
+        if crate::kind::is_cloud(&m.engine, &m.id) {
+            return None;
+        }
         let gib = |mib: u64| format!("{:.1} GiB", mib as f64 / 1024.0);
         let cards = |per: &std::collections::BTreeMap<u32, u64>| {
             per.iter().map(|(card, mib)| format!("{} on gpu {card}", gib(*mib))).collect::<Vec<_>>().join(", ")

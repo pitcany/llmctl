@@ -17,6 +17,7 @@ pub mod favorites;
 pub mod fleet;
 pub mod gateway;
 pub mod gguf_picker;
+pub mod kind;
 pub mod search;
 pub mod ui;
 pub mod worker;

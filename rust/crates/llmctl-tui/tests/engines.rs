@@ -547,3 +547,110 @@ async fn selection_stays_on_the_model_across_a_refresh() {
     for _ in 0..20 { r.step(None).unwrap(); tokio::time::sleep(Duration::from_millis(10)).await; }
     assert!(on_setup(&r));
 }
+
+/// Workstation with one running Ollama service that lists `models`; the Ollama engine is open.
+fn ollama_open(models: &[&str], catalog: Vec<llmctl_client::catalog::CatalogModel>) -> App {
+    let mut app = App::new(vec!["workstation".into()], false);
+    let mut status = workstation_status();
+    let mut ollama = workload("ollama", "Running", "Ready", "running", None);
+    ollama.engine_kind = Some("ollama".into());
+    status.workloads = vec![ollama];
+    app.on_msg(Msg::Hosts(vec![snapshot("workstation", status, true)]), Instant::now());
+    let generation = press(&mut app, KeyCode::Enter)
+        .iter()
+        .find_map(|r| match r { Request::EngineModels { generation, .. } => Some(*generation), _ => None })
+        .expect("EngineModels");
+    let list = ModelList {
+        available: models.iter().map(|m| m.to_string()).collect(),
+        loaded: Some(vec![]),
+        supports_load: true,
+        supports_unload: true,
+        ..Default::default()
+    };
+    let inv = EngineInventory {
+        hosts: [("workstation".into(), HostEngineInventory { services: [("ollama".into(), list)].into(), catalog, ..Default::default() })].into(),
+    };
+    app.on_msg(Msg::EngineModels { generation, kind: "ollama".into(), inventory: inv }, Instant::now());
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.open_engine.as_deref(), Some("ollama"));
+    app
+}
+
+fn model_ids(app: &App) -> Vec<String> {
+    use llmctl_tui::app::hosts::HostRow;
+    app.host_rows().iter().filter_map(|r| match r { HostRow::Model(m) => Some(m.id.clone()), _ => None }).collect()
+}
+
+/// A catalog record whose source is the Ollama tag, so it names the listed model.
+fn ollama_record(name: &str) -> llmctl_client::catalog::CatalogModel {
+    llmctl_client::catalog::CatalogModel { source: Some(name.into()), ..catalog_record(name, "ollama", None) }
+}
+
+const KINDS: [&str; 5] = ["a-chat", "qwen3-embedding:0.6b", "qwen3-reranker-0.6b", "whisper-x", "z-chat"];
+
+#[test]
+fn models_list_by_kind_under_favorites_and_recent_starts() {
+    let mut app = ollama_open(&["whisper-x", "qwen3-reranker-0.6b", "a-chat", "qwen3-embedding:0.6b", "z-chat"], vec![]);
+    assert_eq!(model_ids(&app), ["a-chat", "z-chat", "qwen3-reranker-0.6b", "qwen3-embedding:0.6b", "whisper-x"]);
+    let screen = render(&app, 100, 40);
+    for title in ["Embeddings and rerankers", "Speech, image and OCR"] {
+        assert!(screen.contains(title), "missing {title}:\n{screen}");
+    }
+    // The first section has no title of its own.
+    let chat_title = |s: &str| s.lines().any(|l| l.trim_matches(|c| c == '│' || c == ' ') == "Chat");
+    assert!(!chat_title(&screen), "{screen}");
+    assert!(screen.contains("Ollama · reranker · Available"), "{screen}");
+
+    app.favorites.insert(("workstation".into(), "qwen3-reranker-0.6b".into()));
+    assert_eq!(model_ids(&app), ["qwen3-reranker-0.6b", "a-chat", "z-chat", "qwen3-embedding:0.6b", "whisper-x"]);
+    // Below a favorite, the chat section gets its title.
+    let screen = render(&app, 100, 40);
+    assert!(chat_title(&screen), "{screen}");
+}
+
+#[test]
+fn a_section_title_is_not_a_row() {
+    let mut app = ollama_open(&KINDS, vec![]);
+    let rows = model_ids(&app);
+    assert_eq!(app.hosts_sel, 0);
+    for n in 0..rows.len() {
+        if n > 0 {
+            press(&mut app, KeyCode::Down);
+        }
+        assert_eq!(app.hosts_sel, n);
+        // The highlighted (reversed) line is the selected model's title line.
+        let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        term.draw(|f| llmctl_tui::ui::draw(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        let highlighted: Vec<String> = (0..buf.area.height)
+            .filter(|&y| (0..buf.area.width).any(|x| buf[(x, y)].modifier.contains(ratatui::style::Modifier::REVERSED)))
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        assert!(highlighted.first().is_some_and(|l| l.contains(&rows[n])), "row {n} {}: {highlighted:?}", rows[n]);
+    }
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.hosts_sel, rows.len() - 1);
+}
+
+#[test]
+fn ollama_cloud_models_have_a_cloud_tag_and_no_vram_line() {
+    let mut app = ollama_open(&["kimi-k3:cloud", "llama3.2:3b"], vec![ollama_record("kimi-k3:cloud"), ollama_record("llama3.2:3b")]);
+    assert_eq!(model_ids(&app), ["kimi-k3:cloud", "llama3.2:3b"]);
+    let screen = render(&app, 100, 40);
+    assert!(screen.contains("Ollama · cloud · Available"), "{screen}");
+    assert!(!screen.contains("VRAM"), "{screen}");
+    press(&mut app, KeyCode::Down);
+    let screen = render(&app, 100, 40);
+    assert!(screen.contains("VRAM     needs ~18.5 GiB (catalog estimate)"), "{screen}");
+}
+
+#[test]
+fn a_catalog_tag_sets_the_kind_of_a_row() {
+    let mut record = ollama_record("nomic-chatlike");
+    record.extra.insert("tags".into(), serde_json::json!(["embedding"]));
+    let app = ollama_open(&["nomic-chatlike", "a-chat"], vec![record]);
+    assert_eq!(model_ids(&app), ["a-chat", "nomic-chatlike"]);
+    let screen = render(&app, 100, 40);
+    assert!(screen.contains("Embeddings and rerankers"), "{screen}");
+    assert!(screen.contains("Ollama · embedding · Available"), "{screen}");
+}

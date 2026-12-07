@@ -1,6 +1,6 @@
 # TUI plan: device › engine › model (2026-12-06)
 
-Status: M1 and M2 done (2026-12-06), committed on main. M3 to M6 open. Nothing is pushed or deployed.
+Status: M1 and M2 done and deployed (`0d50a3c`). M3 done (2026-12-06), committed on main, not deployed. M4 to M6 open.
 M3 and M4 have an implementation plan (section "M3 and M4 implementation plan").
 
 ## Goal
@@ -45,7 +45,7 @@ the path as a breadcrumb. Esc goes up one level.
 |---|------|----------|
 | M1 ✓ `40e9225` | Rename the screen to Devices. Strict three levels. Breadcrumb title. Esc up one level. The engine-first view (`v`) is removed. | 3 h |
 | M2 ✓ `2e83a9c` | Real engines: single-model workloads under their engine kind; llama-swap entries classified from `cmd`; forwarders hidden on the forwarding device. | 5 h |
-| M3 | Model kind per row (catalog field, else name rule). Group by kind. `cloud` tag. | 3 h |
+| M3 ✓ (commit "group Devices models by kind") | Model kind per row (catalog tag, else name rule). Group by kind. `cloud` tag. | 3 h |
 | M4 | "On disk, not set up" rows from the scan, with an add key. Scan label from file format on Macs. | 4 h |
 | M5 | "Other weights" pseudo-engine per device. | 2 h |
 | M6 | Serving, Recent and favorites rows show the same `device › engine › model` text. | 1 h |
@@ -68,6 +68,28 @@ Total: about 18 h. Each milestone is one commit, deployed and documented.
 - Still hidden: a catalog record whose engine has no workload and no lane on
   that device. Today that is `gpt-oss-120b-mxfp4` (llama.cpp) on mbp2 and m5.
   M4 is the place for it.
+
+## M3 notes (2026-12-06)
+
+- The name rules are as planned; no rule changed. On the live workstation
+  Ollama list, every `qwen3-embedding*` tag and `nomic-embed-text` list under
+  "Embeddings and rerankers"; the eight `:cloud` / `-cloud` tags list as chat
+  with `· cloud` and no VRAM line.
+- `model_kind` lowercases the name into a 256-byte stack buffer and uses
+  `str::contains`, instead of comparing byte windows with
+  `eq_ignore_ascii_case`: the window scan cost about 0.7 µs per name. Still no
+  allocation for names up to 256 bytes.
+- `row_section` takes the frame's `recent_starts()` as a parameter
+  (`row_section(m, &recent)`): computing it per row sorts the operations once
+  per row.
+- `host_rows` sorts with `sort_by_cached_key` (stable). With kind groups the
+  sort compares more, and each key builds the favorite lookup tuple.
+- The catalog tag pass walks only records that have tags (in reverse, so the
+  first matching record wins), not every row times every record.
+- A service row (llama.cpp router, unread llama-swap) counts as the chat
+  section, so it does not repeat the "Chat" title between chat rows.
+- Cost, release build, 100 Ollama rows with 100 catalog records, best of 50
+  batches: `host_rows()` 63 µs (base 37 µs). Budget 100 µs. No kind cache.
 
 ## M3 and M4 implementation plan
 

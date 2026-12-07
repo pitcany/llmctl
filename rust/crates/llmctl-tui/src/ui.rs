@@ -385,7 +385,20 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
             )));
         }
         let recent = app.recent_starts();
+        let mut last_section = None;
         for (n, row) in rows.iter().enumerate() {
+            // A kind section title is a list item, not a row: `hosts_sel` still counts rows.
+            let section = match row {
+                HostRow::Model(m) => app.row_section(m, &recent),
+                // A service row (llama.cpp router, unread llama-swap) sorts with chat.
+                _ => Some(0),
+            };
+            if section != last_section {
+                if let Some(g) = section.filter(|g| n > 0 || *g != 0) {
+                    items.push(ListItem::new(Line::styled(format!("  {}", crate::kind::group_title(g)), DIM)));
+                }
+            }
+            last_section = section;
             if n == app.hosts_sel {
                 highlight = Some(items.len());
             }
@@ -420,6 +433,13 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                         None if is_swap => "engine unknown",
                         own => engine_label(own.unwrap_or(&m.engine)),
                     };
+                    let mut place = place.to_string();
+                    if m.kind != crate::kind::ModelKind::Chat {
+                        place.push_str(&format!(" · {}", crate::kind::label(m.kind)));
+                    }
+                    if crate::kind::is_cloud(&m.engine, &m.id) {
+                        place.push_str(" · cloud");
+                    }
                     let svc_suffix = match &m.owner {
                         Some(w) if is_swap && w.workload.name == "llama-swap" => " · via llama-swap".to_string(),
                         Some(w) if is_swap => format!(" · via llama-swap · service {}", w.workload.name),
