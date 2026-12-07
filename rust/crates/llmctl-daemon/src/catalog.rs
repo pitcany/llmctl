@@ -619,25 +619,40 @@ pub fn scan_store(st: &ModelStore, mac: bool) -> Vec<(String, String, String)> {
             }
         }
         StoreKind::Directory => {
+            // The engine of the weights at `d` (named `n`), or None when `d`
+            // holds no GGUF file and no config.json.
+            let weight = |d: &Path, n: &str| -> Option<&'static str> {
+                let files = if d.is_file() && n.ends_with(".gguf") {
+                    vec![n.to_string()]
+                } else if d.is_dir() {
+                    dirs(d).iter().map(|f| name_of(f)).collect()
+                } else {
+                    return None;
+                };
+                if !files.iter().any(|f| f == "config.json" || f.ends_with(".gguf")) {
+                    return None;
+                }
+                let config = std::fs::read_to_string(d.join("config.json")).ok();
+                engine_for(&files, config.as_deref(), n, mac)
+            };
             for d in dirs(root) {
                 let n = name_of(&d);
                 if n.starts_with('.') {
                     continue;
                 }
-                let files = if d.is_file() && n.ends_with(".gguf") {
-                    vec![n.clone()]
-                } else if d.is_dir() {
-                    dirs(&d).iter().map(|f| name_of(f)).collect()
-                } else {
-                    continue;
-                };
-                // Only a GGUF file, or a directory with config.json or a GGUF file.
-                if !files.iter().any(|f| f == "config.json" || f.ends_with(".gguf")) {
-                    continue;
-                }
-                let config = std::fs::read_to_string(d.join("config.json")).ok();
-                if let Some(engine) = engine_for(&files, config.as_deref(), &n, mac) {
+                if let Some(engine) = weight(&d, &n) {
                     out.push((engine.into(), d.display().to_string(), d.display().to_string()));
+                } else if d.is_dir() {
+                    // An `org/name` layout (huggingface-cli --local-dir): one level more.
+                    for sub in dirs(&d) {
+                        let s = name_of(&sub);
+                        if s.starts_with('.') {
+                            continue;
+                        }
+                        if let Some(engine) = weight(&sub, &format!("{n}/{s}")) {
+                            out.push((engine.into(), sub.display().to_string(), sub.display().to_string()));
+                        }
+                    }
                 }
             }
         }
@@ -809,6 +824,8 @@ mod tests {
         touch("dir/gg/model-Q4.gguf");
         touch("dir/solo.gguf");
         mk("dir/empty");
+        touch("dir/org/Nested-GGUF/n-Q4.gguf");
+        touch("dir/org/tok-only/tokenizer.json");
         touch("ol/manifests/registry.ollama.ai/library/qwen3/8b");
         touch("ol/manifests/hf.co/bartowski/x/latest");
         mk("lms/qwen/qwen3-4b");
@@ -823,7 +840,8 @@ mod tests {
         let got = |s: ModelStore| scan_store(&s, false).into_iter().map(|(e, src, _)| format!("{e} {src}")).collect::<Vec<_>>();
         assert_eq!(got(st("hf", StoreKind::HfCache)), vec!["vllm Qwen/Qwen3-8B", "llama_cpp unsloth/G-GGUF"]);
         let dir = got(st("dir", StoreKind::Directory));
-        assert_eq!(dir.len(), 3, "{dir:?}");
+        assert_eq!(dir.len(), 4, "{dir:?}");
+        assert!(dir.iter().any(|e| e.starts_with("llama_cpp ") && e.ends_with("org/Nested-GGUF")), "{dir:?}");
         assert!(dir[0].starts_with("vllm ") && dir[0].ends_with("Q-AWQ"), "{dir:?}");
         assert_eq!(got(st("ol", StoreKind::Ollama)), vec!["ollama hf.co/bartowski/x:latest", "ollama qwen3:8b"]);
         assert_eq!(got(st("lms", StoreKind::Lmstudio)), vec!["lmstudio qwen/qwen3-4b"]);
