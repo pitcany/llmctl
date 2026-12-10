@@ -1102,3 +1102,27 @@ vllm:spec_decode_num_draft_tokens_total{engine="0",model_name="qwen4-35b"} 500.0
         let _ = server.await;
     }
 }
+
+#[cfg(test)]
+mod real_vllm_capture {
+    /// A real `/metrics` body captured from a TP=2 vLLM server (2026-12-10), not hand-written.
+    #[test]
+    fn parses_a_captured_vllm_exposition() {
+        let s = super::parse_vllm_metrics(include_str!("../tests/fixtures/vllm-0.x-real-metrics.txt"));
+        let close = |a: Option<f64>, b: f64| (a.expect("field parsed") - b).abs() <= b.abs() * 1e-9 + 1e-9;
+        assert!(close(s.running, 1.0));
+        assert!(close(s.waiting, 0.0), "waiting_by_reason must not be summed in: {:?}", s.waiting);
+        assert!(close(s.kv_usage, 0.051813471502590636));
+        assert!(close(s.prefix_hits, 8.1827392e7));
+        assert!(close(s.prefix_queries, 9.857946e7));
+        assert!(close(s.prompt_tokens, 9.857946e7));
+        assert!(close(s.gen_tokens, 6.6475e6));
+        assert!(close(s.ttft_count, 11707.0));
+        assert!(close(s.ttft_sum, 1670.2524194717407));
+        assert!(close(s.e2e_count, 11706.0));
+        assert!(close(s.queue_sum, 60.56788185087498));
+        assert!(close(s.preemptions, 0.0));
+        assert!(close(s.spec_accepted, 4.375729e6));
+        assert!(close(s.spec_draft, 6.802071e6));
+    }
+}
