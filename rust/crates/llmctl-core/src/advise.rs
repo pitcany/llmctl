@@ -19,6 +19,8 @@ use crate::observation::ProcessState;
 pub const UNDER_DRIVEN_DUTY: f64 = 0.5;
 /// Mean running requests below which an engine is under-driven.
 pub const UNDER_DRIVEN_MEAN_RUNNING: f64 = 1.5;
+/// Mean waiting requests at or above this is queue pressure, not low demand.
+pub const UNDER_DRIVEN_MAX_WAITING: f64 = 0.5;
 /// KV cache use (fraction) below which the engine had room for more work.
 pub const UNDER_DRIVEN_KV: f64 = 0.30;
 /// KV cache use p95 (fraction) below which the reservation looks oversized.
@@ -208,6 +210,8 @@ struct Stats {
     gen_secs: f64,
     /// `None` when the engine exports no request counter.
     requests: Option<f64>,
+    /// Seconds covered by the request-counter deltas (apart from `gen_secs`).
+    req_secs: f64,
     prefix_hits: f64,
     prefix_queries: f64,
     energy_j: f64,
@@ -303,6 +307,7 @@ fn stats_for(
         }
         if let Some(c) = delta(a.data.e2e_count, b.data.e2e_count) {
             *st.requests.get_or_insert(0.0) += c;
+            st.req_secs += dt;
         }
         if let (Some(h), Some(q)) = (
             delta(a.data.prefix_hits, b.data.prefix_hits),
@@ -348,13 +353,15 @@ pub fn advise(input: &AdviseInput) -> Vec<Finding> {
             if st.n >= MIN_SAMPLES
                 && st.gen_tokens > 0.0
                 && kv < UNDER_DRIVEN_KV
+                && Stats::mean(&st.waiting).unwrap_or(0.0) < UNDER_DRIVEN_MAX_WAITING
                 && (duty < UNDER_DRIVEN_DUTY || mean_run < UNDER_DRIVEN_MEAN_RUNNING)
             {
                 let mut evidence = vec![
                     format!(
                         "{tok_s:.0} gen tok/s{} over {:.0} s of samples ({window_text})",
                         st.requests
-                            .map(|r| format!(" and {:.1} req/min", r / st.gen_secs * 60.0))
+                            .filter(|_| st.req_secs > 0.0)
+                            .map(|r| format!(" and {:.1} req/min", r / st.req_secs * 60.0))
                             .unwrap_or_default(),
                         st.gen_secs
                     ),
@@ -477,7 +484,9 @@ pub fn advise(input: &AdviseInput) -> Vec<Finding> {
         }
 
         // energy: a reference figure whenever power and tokens are known.
-        if let (Some(j), Some(p), Some(tok_s)) = (st.j_per_token(), st.mean_power(), st.tok_s()) {
+        // Throughput over the same power-covered intervals as the J/token figure.
+        let paired_tok_s = (st.energy_secs > 0.0).then(|| st.energy_tokens / st.energy_secs);
+        if let (Some(j), Some(p), Some(tok_s)) = (st.j_per_token(), st.mean_power(), paired_tok_s) {
             out.push(Finding {
                 id: "energy".into(),
                 severity: Severity::Info,
@@ -784,6 +793,28 @@ mod tests {
             r.data.kv_max_concurrency = None; // an engine that does not say: no advice to shrink
         }
         assert!(find(&advise(&input), "vram_overreserved").is_none());
+    }
+
+    #[test]
+    fn queued_requests_are_not_low_demand() {
+        let mut input = live();
+        for r in &mut input.engine {
+            r.data.waiting = Some(10.0); // e.g. max_num_seqs=1: work waits for the engine
+        }
+        assert!(find(&advise(&input), "under_driven").is_none());
+    }
+
+    #[test]
+    fn request_rate_and_energy_use_their_own_interval_coverage() {
+        let mut input = live();
+        input.engine[1].data.gen_tokens = None; // 2 gen intervals lost, request intervals intact
+        input.host[9].data.gpus.iter_mut().for_each(|g| g.power_w = None);
+        input.engine[9].data.gen_tokens = Some(1_000_000.0 + 108.0 * 60.0 * 8.0 + 60.0 * 10.0); // 10 tok/s, unpowered
+        let f = advise(&input);
+        let ud = find(&f, "under_driven").expect("under_driven").evidence.join("\n");
+        assert!(ud.contains("6.0 req/min"), "{ud}");
+        let e = &find(&f, "energy").expect("energy").evidence[0];
+        assert!(e.contains("for 108 gen tok/s"), "{e}");
     }
 
     #[test]

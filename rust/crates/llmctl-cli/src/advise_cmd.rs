@@ -4,7 +4,7 @@
 
 use llmctl_core::advise::Severity;
 
-use crate::{connect, Cli, CliError};
+use crate::{agent_lacks, connect, Cli, CliError};
 
 /// `90s`, `30m`, `1h`, `2d` or bare seconds (clap value parser).
 pub fn parse_window(raw: &str) -> Result<i64, String> {
@@ -22,7 +22,7 @@ pub fn parse_window(raw: &str) -> Result<i64, String> {
 }
 
 pub async fn cmd_advise(cli: &Cli, window_secs: i64, json: bool) -> Result<u8, CliError> {
-    let resp = connect(cli)?.advise(window_secs).await?;
+    let resp = connect(cli)?.advise(window_secs).await.map_err(|e| agent_lacks(e, "advise"))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&resp).unwrap());
         return Ok(0);

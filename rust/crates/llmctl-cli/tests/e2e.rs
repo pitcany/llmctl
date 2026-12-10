@@ -4683,8 +4683,13 @@ async fn a_temporary_stop_is_a_borrow_that_accept_observed_returns() {
     assert!(text.contains("re-run with --confirm"), "{text}");
     assert_eq!(d.client().list_operations().await.unwrap().operations.len(), before);
 
-    let out = cli(&d.socket, &["intent", "coder", "--accept-observed", "--confirm"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    // By unit name, as the read form accepts; --json is one document with the final operation.
+    let unit = view["unit"].as_str().unwrap().to_string();
+    let out = cli(&d.socket, &["intent", &unit, "--accept-observed", "--confirm", "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let resp: llmctl_client::wire::AcceptObservedResponse = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    assert_eq!(resp.operation.expect("operation").status, OpStatus::Succeeded);
     let ops = d.client().list_operations().await.unwrap().operations;
     let accepted: Vec<_> = ops.iter().filter(|o| o.kind == OpKind::AcceptObserved).collect();
     assert_eq!(accepted.len(), 1, "{ops:?}");
@@ -4753,6 +4758,13 @@ async fn accept_observed_records_the_running_unit_once_and_explains_it() {
     assert_eq!(op.kind, OpKind::AcceptObserved);
     assert_eq!(op.phases.len(), 1);
     assert_eq!(client.list_operations().await.unwrap().operations.len(), ops_before + 1);
+    // A retried confirm (lost reply) replays the operation although the intent now agrees.
+    let again = client
+        .accept_observed(&accept_req("coder", "accept-1", Some(DesiredIntent::Running)))
+        .await
+        .unwrap();
+    assert!(again.replayed);
+    assert_eq!(again.operation.unwrap().id, op.id);
     let intents = client.intents().await.unwrap();
     let coder = intents.intents.iter().find(|i| i.workload == "coder").unwrap();
     assert_eq!((coder.intent.as_str(), coder.manual_stop), ("running", false));
@@ -4762,6 +4774,29 @@ async fn accept_observed_records_the_running_unit_once_and_explains_it() {
         client.audit(None).await.unwrap().findings.is_empty(),
         "the accepted start is explained"
     );
+}
+
+/// The owner's `stop --temporary` records an ordinary stop even over an
+/// earlier manual stop (the eviction guard is for other operations).
+#[tokio::test]
+async fn a_temporary_stop_replaces_a_manual_stop() {
+    let d = spawn_managed().await;
+    let client = d.client();
+    run_to_success(&d, "coder", "tmp-setup").await;
+    let resp = client.admit(admit_req(OpKind::Stop, "coder", "tmp-stop")).await.unwrap();
+    assert_eq!(d.wait_terminal(&resp.operation.id).await.status, OpStatus::Succeeded);
+    foreign_flip(
+        &d,
+        "coder",
+        serde_json::json!({
+            "active": true, "pid": 49998, "ready_at": "2020-01-01T00:00:00Z", "model": "fake/coder"
+        }),
+    );
+    let out = cli(&d.socket, &["stop", "coder", "--temporary", "--wait"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let intents = client.intents().await.unwrap();
+    let coder = intents.intents.iter().find(|i| i.workload == "coder").unwrap();
+    assert_eq!((coder.intent.as_str(), coder.manual_stop), ("stopped", false));
 }
 
 #[tokio::test]

@@ -103,10 +103,13 @@ separate effects.
 
 A long GPU job that needs a serving workload's cards borrows it:
 
-1. `llmctl stop <workload> --temporary` stops it like `stop`, but records an
-   ordinary stop (`manual_stop: false`) instead of a manual one. Recovery still
-   leaves it down: it acts only on a running intent, so it does not fight the
-   job. Healers and switch rollbacks do not treat it as the owner's decision.
+1. `llmctl stop <workload> --temporary --wait` stops it like `stop`, but
+   records an ordinary stop (`manual_stop: false`) instead of a manual one,
+   even over an earlier manual stop. Keep `--wait`: without it the command
+   returns once the stop is admitted, before the cards are free. Recovery
+   still leaves it down: it acts only on a running intent, so it does not
+   fight the job. Healers and switch rollbacks do not treat it as the owner's
+   decision.
 2. If the job starts the unit again outside llmctl, the recorded intent no
    longer matches what serves: `health` fails and recovery does not cover it.
    At job end, run `llmctl intent <workload> --accept-observed`. It previews

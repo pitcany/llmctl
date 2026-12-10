@@ -2229,7 +2229,7 @@ async fn cmd_model(cli: &Cli, cmd: ModelCmd) -> Result<u8, CliError> {
 
 /// A route this agent does not have (404) means an older agent: say so
 /// instead of printing a bare HTTP error.
-fn agent_lacks(e: ClientError, what: &str) -> CliError {
+pub(crate) fn agent_lacks(e: ClientError, what: &str) -> CliError {
     match &e {
         ClientError::Api { status: 404, code, .. }
             if matches!(code.as_str(), "not_found" | "http_404") =>
@@ -2495,6 +2495,16 @@ async fn cmd_accept_observed(cli: &Cli, name: &str, confirm: bool, json: bool) -
     use llmctl_client::wire::AcceptObservedRequest;
     let client = connect(cli)?;
     ensure_protocol(&client).await?;
+    // Same name forms as the read-only `intent NAME`: workload, unit or label.
+    let bare = |s: &str| s.trim_end_matches(".service").to_string();
+    // Best effort: on failure the raw name goes through and the accept reports the error.
+    let resolved = client.intents().await.ok().and_then(|all| {
+        all.intents
+            .into_iter()
+            .find(|i| i.workload == name || bare(&i.unit) == bare(name))
+            .map(|i| i.workload)
+    });
+    let name = resolved.as_deref().unwrap_or(name);
     let key = format!("accept_observed-{}", uuid::Uuid::new_v4());
     let ask = |confirm| AcceptObservedRequest {
         protocol: PROTOCOL_VERSION,
@@ -2508,12 +2518,25 @@ async fn cmd_accept_observed(cli: &Cli, name: &str, confirm: bool, json: bool) -
         Some(i) => serde_json::to_string(i).unwrap_or_default(),
         None => "none".into(),
     };
-    let resp = match (confirm, preview.proposed) {
+    let mut resp = match (confirm, preview.proposed) {
         (true, Some(proposed)) => client.accept_observed(&ask(Some(proposed))).await.map_err(lacks)?,
         _ => preview,
     };
     if json {
+        // One JSON document on stdout: wait quietly, then print it with the final operation.
+        let mut code = 0;
+        if let Some(op) = resp.operation.take() {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+            let mut op = op;
+            while !op.status.is_terminal() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                op = client.operation(&op.id).await?;
+            }
+            code = if op.status.is_terminal() { exit_code_for_op(&op) } else { 1 };
+            resp.operation = Some(op);
+        }
         println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        return Ok(code);
     } else {
         println!(
             "{}: observed {}, intent {}",
@@ -2530,9 +2553,7 @@ async fn cmd_accept_observed(cli: &Cli, name: &str, confirm: bool, json: bool) -
     }
     match &resp.operation {
         Some(op) => {
-            if !json {
-                println!("admitted operation {} ({})", op.id, op.idempotency_key);
-            }
+            println!("admitted operation {} ({})", op.id, op.idempotency_key);
             watch_and_report(&client, &op.id, std::time::Duration::from_secs(60)).await
         }
         None => Ok(0),

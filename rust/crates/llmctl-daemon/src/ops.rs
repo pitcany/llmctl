@@ -388,6 +388,22 @@ impl OpManager {
             .and_then(|(_, j)| serde_json::from_str::<llmctl_core::DesiredIntent>(&j).ok())
     }
 
+    /// The recorded intent, failing closed: a db error or an undecodable
+    /// row is an error, not "never set" (accept-observed decides on it).
+    pub(crate) async fn intent_read(
+        &self,
+        workload: &WorkloadName,
+    ) -> Result<Option<llmctl_core::DesiredIntent>, OpsError> {
+        let all = self.db.get_intents().await?;
+        all.into_iter()
+            .find(|(w, _)| w == workload.as_str())
+            .map(|(_, j)| {
+                serde_json::from_str::<llmctl_core::DesiredIntent>(&j)
+                    .map_err(|e| OpsError::Invalid(format!("{workload}: stored intent is unreadable: {e}")))
+            })
+            .transpose()
+    }
+
     /// True when the recorded intent of `workload` is a manual stop.
     async fn manually_stopped(&self, workload: &WorkloadName) -> bool {
         self.intent_of(workload)
@@ -1164,7 +1180,7 @@ impl OpManager {
                     .ok_or_else(|| {
                         OpsError::Invalid("accept-observed admission needs the previewed intent".into())
                     })?;
-                let current = self.intent_of(&name).await;
+                let current = self.intent_read(&name).await?;
                 let plan = accept_observed_plan(&inv, &observations, def, current)?.ok_or_else(|| {
                     OpsError::InvalidState(format!(
                         "{name}: the recorded intent already matches the observation"
@@ -1566,7 +1582,11 @@ impl OpManager {
                 // owner stopped by hand — and something else started again —
                 // must not turn the manual stop into an ordinary one: the
                 // healers and this operation's own rollback rely on it.
+                // The owner's own `stop --temporary` of the target is not an
+                // eviction: it deliberately records an ordinary stop.
+                let owner_stop = row.kind == OpKind::Stop && *workload == row.workload;
                 if matches!(intent, llmctl_core::DesiredIntent::Stopped { manual: false })
+                    && !owner_stop
                     && self.manually_stopped(workload).await
                 {
                     set_phase(&mut row.phases, index, |p| {

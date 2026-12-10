@@ -188,9 +188,12 @@ async fn advise_route(
         let l = llmctl_client::lease::read_active(p, llmctl_client::lease::MAX_AGE_S)?;
         Some(LeaseFacts { holder: l.holder, pid: l.pid, swap: l.swap, unit: l.unit, lanes: l.lanes, age_s: l.age_s })
     });
-    input.vram = crate::vram::load(&crate::vram::store_path(&state.paths.data_dir))
-        .await
-        .into_values()
+    // The record for each workload's current model; a stale model's record is ignored.
+    let mut store = crate::vram::load(&crate::vram::store_path(&state.paths.data_dir)).await;
+    input.vram = inv
+        .workloads
+        .iter()
+        .filter_map(|d| store.remove(&crate::vram::key(d)))
         .map(|r| (r.workload, r.per_card))
         .collect();
 

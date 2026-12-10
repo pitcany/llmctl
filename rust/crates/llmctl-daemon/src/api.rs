@@ -658,8 +658,27 @@ async fn accept_observed(
     State(state): State<Arc<AppState>>,
     Json(req): Json<llmctl_client::wire::AcceptObservedRequest>,
 ) -> Result<Response, ApiError> {
+    check_protocol(req.protocol)?;
     let name = llmctl_core::WorkloadName::new(&req.workload)
         .map_err(|e| OpsError::Invalid(e.to_string()))?;
+    let params = req.confirm.map(|confirm| crate::ops::AdmitParams {
+        protocol: req.protocol,
+        idempotency_key: req.idempotency_key.clone(),
+        kind: llmctl_core::OpKind::AcceptObserved,
+        workload: req.workload.clone(),
+        expected_revision: None,
+        expected_stop_targets: None,
+        force: false,
+        profile: None,
+        plan_override: None,
+        request_payload: Some(json!({"intent": confirm})),
+    });
+    // A retried confirm replays (or conflicts) before the fresh plan, which
+    // is a no-op once the first accept persisted the intent.
+    let replay = match &params {
+        Some(p) => state.ops.check_idempotency(p).await?,
+        None => None,
+    };
     let inv = state.ops.inventory().await;
     let def = inv
         .workload(&name)
@@ -670,7 +689,7 @@ async fn accept_observed(
         .observe(&inv)
         .await
         .map_err(|e| OpsError::Engine(e.to_string()))?;
-    let intent = state.ops.intent_of(&name).await;
+    let intent = state.ops.intent_read(&name).await?;
     let plan = crate::ops::accept_observed_plan(&inv, &observations, def, intent)?;
     let proposed = plan.as_ref().and_then(|p| match p.steps.as_slice() {
         [llmctl_core::PlanStep::PersistIntent { intent, .. }] => Some(*intent),
@@ -689,24 +708,16 @@ async fn accept_observed(
         operation: None,
         replayed: false,
     };
-    let (Some(confirm), Some(plan)) = (req.confirm, plan) else {
-        return Ok(Json(body).into_response());
+    let outcome = match (replay, params, plan) {
+        (Some(replayed), _, _) => replayed,
+        (None, Some(params), Some(plan)) => {
+            state
+                .ops
+                .admit(crate::ops::AdmitParams { plan_override: Some(plan), ..params })
+                .await?
+        }
+        _ => return Ok(Json(body).into_response()),
     };
-    let outcome = state
-        .ops
-        .admit(crate::ops::AdmitParams {
-            protocol: req.protocol,
-            idempotency_key: req.idempotency_key,
-            kind: llmctl_core::OpKind::AcceptObserved,
-            workload: req.workload,
-            expected_revision: None,
-            expected_stop_targets: None,
-            force: false,
-            profile: None,
-            plan_override: Some(plan),
-            request_payload: Some(json!({"intent": confirm})),
-        })
-        .await?;
     let (row, replayed, status) = match outcome {
         AdmitOutcome::Admitted(row) => (row, false, StatusCode::ACCEPTED),
         AdmitOutcome::Replayed(row) => (row, true, StatusCode::OK),
