@@ -10,6 +10,9 @@
   evidence. Both use new agent routes (`/v1/stops/temporary`,
   `/v1/intents/accept-observed`); against an older agent the CLI says to
   upgrade. [Operations](docs/OPERATIONS.md#borrowing-a-workload).
+- `advise`: `vram_headroom` (a card with under 1 GiB free) and a KV-pool-sized
+  `vram_overreserved` that never suggests shrinking the pool below one max-context
+  sequence. Design and baseline: [control-plane intelligence](docs/CONTROL-PLANE-INTELLIGENCE.md).
 - Add `llmctl advise [--window 1h] [--json]`, a recommend-only analyzer. The
   agent now keeps a 14-day passive sample history: vLLM `/metrics` from verified
   loopback workloads, plus per-card GPU power, temperature, utilization and
