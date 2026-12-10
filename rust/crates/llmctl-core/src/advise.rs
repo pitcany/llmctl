@@ -31,6 +31,8 @@ pub const UTIL_BUSY_PCT: f64 = 90.0;
 pub const SWAP_THRASH_MIN: usize = 4;
 /// Host RAM available below this fraction of total is low.
 pub const LOW_RAM_FRACTION: f64 = 0.15;
+/// Free MiB on a card below which `vram_headroom` fires.
+pub const LOW_VRAM_FREE_MIB: f64 = 1024.0;
 /// Fewest samples a rate-based rule needs.
 pub const MIN_SAMPLES: usize = 3;
 
@@ -616,6 +618,36 @@ pub fn advise(input: &AdviseInput) -> Vec<Finding> {
         }
     }
 
+    // vram_headroom: a card with almost nothing free outside the engines' pools. vLLM still
+    // allocates transient buffers outside its pool; 2026-12-10 an engine OOM-crashed needing
+    // 512 MiB with 400 MiB free after an embedder was co-located on its card.
+    if let Some(h) = host_rows.iter().max_by_key(|r| r.ts) {
+        for g in &h.data.gpus {
+            if let (Some(used), Some(total)) = (g.mem_used_mib, g.mem_total_mib) {
+                let free = total - used;
+                if total > 0.0 && free < LOW_VRAM_FREE_MIB {
+                    out.push(Finding {
+                        id: "vram_headroom".into(),
+                        severity: Severity::Critical,
+                        workload: None,
+                        title: format!("GPU {} has {:.0} MiB free: an engine's next transient allocation can OOM", g.index, free),
+                        evidence: vec![format!(
+                            "GPU {}: {:.0} of {:.0} MiB used at {}",
+                            g.index,
+                            used,
+                            total,
+                            h.ts.format("%Y-%m-%d %H:%M UTC")
+                        )],
+                        suggestion: "`llmctl vram` shows who holds the card; move a co-located model off it \
+                                     or lower the serving engine's memory reservation"
+                            .into(),
+                        confidence: Confidence::Medium,
+                    });
+                }
+            }
+        }
+    }
+
     out.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| a.id.cmp(&b.id)));
     out
 }
@@ -852,6 +884,19 @@ mod tests {
         assert!(f[0].suggestion.contains("longjob, pid 4242"));
         input.lease.as_mut().unwrap().lanes = vec!["coder".into()];
         assert!(advise(&input).is_empty());
+    }
+
+    #[test]
+    fn vram_headroom_fires_on_a_nearly_full_card_only() {
+        let mut input = base();
+        input.host.push(host(t0(), 50.0, 200.0, 32207.0)); // 400 MiB free on both cards
+        let f = advise(&input);
+        let r: Vec<_> = f.iter().filter(|x| x.id == "vram_headroom").collect();
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].severity, Severity::Critical);
+        assert!(r[0].title.contains("400 MiB free"), "{}", r[0].title);
+        input.host.push(host(t0() + Duration::minutes(1), 50.0, 200.0, 29000.0));
+        assert!(find(&advise(&input), "vram_headroom").is_none());
     }
 
     #[test]
