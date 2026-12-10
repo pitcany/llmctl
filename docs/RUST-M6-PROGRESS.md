@@ -2,6 +2,29 @@
 
 Work log for [RUST-M6-PLAN.md](RUST-M6-PLAN.md). Newest status first.
 
+**Status 2026-12-10, 20:25 UTC:** **M6g count restarted** (owner: "Restart the
+M6g count now that jobs use the borrow fix"). Day 1 of 7 starts 2026-12-10
+20:25 UTC; the window matures 2026-12-17 20:25 UTC if every day stays clean.
+
+- Cause fixed: long GPU jobs now borrow a workload instead of writing around
+  the agent. `longjob` runs `llm-unit` with `LLM_UNIT_BORROW=1`
+  (workflow-skills `a4d7cd1`), so a job stop is `stop --temporary` and its
+  restore runs `intent --accept-observed` (`~/AI` `36a2cd6d`). The start wait is now
+  1800 s, so a cold two-card load no longer reports a false "restore failed".
+  The agent verbs shipped in PR 58 (`ba98b34`), deployed to all three hosts
+  2026-12-10.
+- Audit `--all --unexplained` since the 2026-12-05 record: mbp2 0, m5 0,
+  workstation 15. All 15 are qwen4-35b and ollama pid changes, stops and
+  restarts from 2026-12-05 20:50 to 2026-12-10 18:05. That was job and
+  tutor-ingest churn plus the 2026-12-10 GPU-embedder trial, and the last
+  row (18:05) is the vLLM OOM crash of that trial. Nothing is unexplained
+  after 18:05.
+- Still running across the restart: `tutor-lib-full-qwen4-r14` (started
+  10:46 PST with the old longjob). It holds only the router lease and stops
+  no engine, so it cannot add a stop/restart write.
+- Daily step 1 from here: one line per day under this entry (date,
+  workflows, operations, findings, any legacy tool).
+
 **Status 2026-12-05, 12:30:** **M6g exit record (assembled by Ramanujan at the
 owner's request; the daily one-line log of M6g step 1 was never started — this
 is the first in-window record entry).** Full `audit --all --unexplained` run
