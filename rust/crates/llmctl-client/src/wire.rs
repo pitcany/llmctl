@@ -639,6 +639,17 @@ pub struct VramRecordView {
     pub measured_at: DateTime<Utc>,
 }
 
+/// `GET /v1/advise?window_secs=N` — recommend-only findings over the
+/// sample history, journal, intents, lease and VRAM records.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdviseResponse {
+    pub host: String,
+    pub window_secs: i64,
+    /// Sample rows (engine + host) in the window.
+    pub samples: usize,
+    pub findings: Vec<llmctl_core::advise::Finding>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VramMeasureRequest {
     pub workload: String,

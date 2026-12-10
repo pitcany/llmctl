@@ -80,6 +80,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/lanes/{workload}", get(lanes_status))
         .route("/v1/logs", post(logs))
         .merge(crate::api_m5c::routes())
+        .merge(crate::advise::routes())
         .merge(crate::protected::routes())
         .merge(crate::llamacpp::routes())
         .layer(axum::middleware::from_fn(under_lease_scope))

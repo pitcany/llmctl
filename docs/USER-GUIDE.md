@@ -17,6 +17,7 @@ The native `llmctl-next` compatibility executable uses the same implementation.
 | Launch definitions | `preset`, `adopt`, `enroll`, `authority`, `own`, `release` | Definitions have an owner; drift is a refusal rather than silent rewriting. |
 | Runtime versions | `recipe`, `version`, `install`, `upgrade` | Stage versions separately, then promote deliberately. |
 | Mac model lanes | `lanes`, `llamacpp` | Manage the existing llama-swap/llama.cpp integration. |
+| Advice | `advise` | Recommend only: findings come from samples, the journal, intents and the lease, and each one names a command or an owner. Nothing is executed. |
 | Operation recovery | `cancel`, `ack` | Cancellation must be recorded by the executor; acknowledgment is explicit. |
 | Historical Python records | `history import`, `history list`, `catalog import` | Imported history is evidence, never authority to execute an operation. |
 
@@ -81,6 +82,40 @@ automatically):
 llmctl model get hf:org/repo --store weights --pick-gguf
 llmctl model get hf:org/repo@COMMIT --store weights --gguf-file 'Q4/model-00001-of-00003.gguf' --dry-run
 ```
+
+## llmctl advise
+
+`llmctl advise [--window 1h] [--json]` (with `--host HOST` for an enrolled host)
+reports findings about how the stack runs. It only recommends and never changes
+anything. Each finding has an id, a severity, a title, evidence lines (numbers
+with units and the time window they cover), a confidence, and either the exact
+command to run or `outside llmctl: <owner>` when llmctl is not the tool that
+fixes it.
+
+The agent builds up the evidence passively. Once a minute it reads `/metrics`
+from vLLM workloads whose served model it has verified (loopback only), and
+records per-card GPU power, temperature, utilization and memory, plus host RAM
+and load. Samples are kept for 14 days. Sampling never changes health or
+readiness, and never writes the operation journal. `advise` also reads the
+journal (the last 24 h of runs), intents, unexplained audit findings, the lane
+lease and VRAM records.
+
+Rules:
+
+| id | fires when | suggests |
+|---|---|---|
+| `under_driven` | tokens flowed, but the engine was busy in fewer than half of the samples (or mean running requests < 1.5) with KV cache use under 30% | outside llmctl: raise client concurrency or speed up the upstream stage |
+| `vram_overreserved` | KV cache use p95 < 20% while the workload's cards hold at least 85% of their memory | lower `--gpu-memory-utilization` in the launch profile, then `llmctl vram --measure W` |
+| `util_misleading` | nvidia-smi shows more than 90% utilization while 0 requests run in most samples (tensor-parallel spin) | no action; judge load by running requests and tok/s |
+| `intent_drift` | recorded intent and the observed process disagree (what makes `health` fail) | `llmctl intent W --accept-observed`, or the verb that restores the intent |
+| `swap_thrash` | at least 4 back-and-forth runs between workloads sharing a GPU within 24 h | outside llmctl: a minimum hold time in the switch caller, or co-location |
+| `lease_names_nothing` | an active lane lease names no unit, swap or lane, which freezes GPU operations and recovery | outside llmctl: the lease producer |
+| `low_host_ram` | available RAM is below 15% of total | outside llmctl: the largest RAM consumers |
+| `energy` | power and generated tokens are both known | a reference J-per-token figure |
+
+Rates come from differences between consecutive samples. An interval where a
+counter went backwards (the engine restarted), or a gap longer than three ticks,
+is dropped rather than estimated.
 
 ## Configuration and historical data
 

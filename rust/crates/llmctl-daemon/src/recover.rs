@@ -47,6 +47,7 @@ pub fn spawn(state: Arc<AppState>) {
     tokio::spawn(async move {
         let interval = watch_interval();
         tracing::info!(?interval, "recovery watcher started");
+        let mut last_sample = std::time::Instant::now();
         loop {
             tokio::time::sleep(interval).await;
             // One interval of grace after daemon start: observations must
@@ -56,6 +57,11 @@ pub fn spawn(state: Arc<AppState>) {
             }
             if let Err(e) = tick(&state).await {
                 tracing::error!(error = %e, "recovery watcher tick failed");
+            }
+            // Passive history for `advise`: its own gate, never part of recovery.
+            if last_sample.elapsed() >= crate::advise::sample_interval() {
+                last_sample = std::time::Instant::now();
+                crate::advise::sample(&state).await;
             }
         }
     });
