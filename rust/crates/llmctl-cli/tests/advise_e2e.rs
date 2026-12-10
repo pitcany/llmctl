@@ -69,7 +69,8 @@ fn advise_reports_injected_evidence_and_changes_nothing() {
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let engine = serde_json::json!({
             "running": if i % 4 == 0 { 1.0 } else { 0.0 }, "waiting": 0.0, "kv_usage": 0.05,
-            "gen_tokens": 1.0e6 + 6480.0 * i as f64, "e2e_count": 6.0 * i as f64, "gpus": [0, 1]
+            "gen_tokens": 1.0e6 + 6480.0 * i as f64, "e2e_count": 6.0 * i as f64, "gpus": [0, 1],
+            "kv_pool_tokens": 347430.0, "kv_max_concurrency": 2.65
         });
         let card = |idx: u32| serde_json::json!({"index": idx, "power_w": 158.5, "util_pct": 99.0,
                                                   "mem_used_mib": 31000.0, "mem_total_mib": 32607.0});
