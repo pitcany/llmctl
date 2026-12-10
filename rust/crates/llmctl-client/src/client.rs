@@ -267,6 +267,11 @@ impl ControlClient {
         self.get_json("/v1/vram").await
     }
 
+    /// Recommend-only findings over the last `window_secs` (`GET /v1/advise`).
+    pub async fn advise(&self, window_secs: i64) -> Result<crate::wire::AdviseResponse, ClientError> {
+        self.get_json(&format!("/v1/advise?window_secs={window_secs}")).await
+    }
+
     /// Measure a serving workload's VRAM now and remember it.
     pub async fn vram_measure(&self, workload: &str) -> Result<crate::wire::VramResponse, ClientError> {
         self.post_json(

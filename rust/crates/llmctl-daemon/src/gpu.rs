@@ -179,6 +179,42 @@ pub async fn free_mib_nvidia(timeout: std::time::Duration) -> Option<BTreeMap<u3
     parse_free_mib(&csv)
 }
 
+/// `nvidia-smi --query-gpu=index,power.draw,temperature.gpu,utilization.gpu,
+/// memory.used,memory.total --format=csv,noheader,nounits` rows:
+/// `0, 158.42, 55, 99, 31000, 32607`. A field the driver cannot read
+/// (`[N/A]`) is `None`; a row without a card index makes the answer `None`.
+pub fn parse_gpu_stats(csv: &str) -> Option<Vec<llmctl_core::advise::GpuStat>> {
+    let mut out = Vec::new();
+    for line in csv.lines().filter(|l| !l.trim().is_empty()) {
+        let f: Vec<&str> = line.split(',').map(str::trim).collect();
+        let num = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite());
+        out.push(llmctl_core::advise::GpuStat {
+            index: f.first()?.parse().ok()?,
+            power_w: num(1),
+            temp_c: num(2),
+            util_pct: num(3),
+            mem_used_mib: num(4),
+            mem_total_mib: num(5),
+        });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Power, temperature, utilization and memory per card for the sampler.
+#[cfg(all(unix, target_os = "linux", not(llmctl_macos)))]
+pub async fn gpu_stats_nvidia(timeout: std::time::Duration) -> Option<Vec<llmctl_core::advise::GpuStat>> {
+    let csv = run_nvidia(
+        &[
+            "--query-gpu=index,power.draw,temperature.gpu,utilization.gpu,memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ],
+        timeout,
+    )
+    .await
+    .ok()?;
+    parse_gpu_stats(&csv)
+}
+
 /// Probe the cards through nvidia-smi and map pids to their units through
 /// `/proc/<pid>/cgroup` (Linux only). Any probe failure is an error:
 /// callers must refuse rather than treat an unobservable card as free.
@@ -313,6 +349,16 @@ mod tests {
         );
         assert_eq!(super::parse_free_mib("0, [N/A]\n1, 31000\n"), None);
         assert_eq!(super::parse_free_mib(""), None);
+    }
+
+    #[test]
+    fn gpu_stats_parse_per_card_with_unreadable_fields_as_none() {
+        let s = super::parse_gpu_stats("0, 158.42, 55, 99, 31000, 32607\n1, [N/A], 60, 98, 30900, 32607\n").unwrap();
+        assert_eq!(s.len(), 2);
+        assert_eq!((s[0].index, s[0].power_w, s[0].util_pct), (0, Some(158.42), Some(99.0)));
+        assert_eq!((s[1].power_w, s[1].mem_total_mib), (None, Some(32607.0)));
+        assert_eq!(super::parse_gpu_stats("x, 1, 2\n"), None);
+        assert_eq!(super::parse_gpu_stats(""), None);
     }
 
     use super::*;

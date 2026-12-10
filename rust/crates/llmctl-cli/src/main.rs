@@ -16,6 +16,7 @@ use llmctl_client::{ClientError, ControlClient};
 use llmctl_core::{OpKind, Plan};
 
 mod admission;
+mod advise_cmd;
 mod enroll;
 mod catalog_cmds;
 mod config_cmds;
@@ -278,6 +279,16 @@ enum Command {
     Vram {
         #[arg(long, value_name = "NAME")]
         measure: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Recommend-only findings from the agent's sample history, journal,
+    /// intents, lease and VRAM records, each with the command to run or who
+    /// owns the fix. Never acts.
+    Advise {
+        /// How far back to look: 30m, 1h, 2d, or seconds.
+        #[arg(long, default_value = "1h", value_parser = advise_cmd::parse_window)]
+        window: i64,
         #[arg(long)]
         json: bool,
     },
@@ -1043,6 +1054,7 @@ async fn dispatch(cli: &Cli, command: Command) -> Result<u8, CliError> {
         Command::Catalog { cmd } => catalog_cmds::cmd_catalog(cli, cmd).await,
         Command::History { cmd } => catalog_cmds::cmd_history(cli, cmd).await,
         Command::Vram { measure, json } => cmd_vram(cli, measure.as_deref(), json).await,
+        Command::Advise { window, json } => advise_cmd::cmd_advise(cli, window, json).await,
         Command::Ops { json } => cmd_ops(cli, json).await,
         Command::Op { id, watch } => cmd_op(cli, &id, watch).await,
         Command::Cancel { id } => cmd_cancel(cli, &id).await,

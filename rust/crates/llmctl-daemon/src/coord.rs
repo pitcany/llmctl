@@ -62,7 +62,7 @@ pub fn is_gpu_operation(kind: OpKind, def: &WorkloadDefinition) -> bool {
         )
 }
 
-fn real_engine_on_linux(platform: &Platform, def: &WorkloadDefinition) -> bool {
+pub(crate) fn real_engine_on_linux(platform: &Platform, def: &WorkloadDefinition) -> bool {
     *platform == Platform::Linux && def.engine != "fake"
 }
 
