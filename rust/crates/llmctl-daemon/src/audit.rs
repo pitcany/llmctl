@@ -143,7 +143,10 @@ pub(crate) async fn record_effects(manager: &crate::ops::OpManager, row: &mut cr
         .chain(&row.plan.rollback)
         .zip(&row.phases)
         .filter(|(step, phase)| {
-            phase.status == PhaseStatus::Done
+            // An accepted observation is evidence too: the state it recorded
+            // as intent is the reference later passes compare with.
+            (row.kind == llmctl_core::OpKind::AcceptObserved && phase.status == PhaseStatus::Done)
+                || phase.status == PhaseStatus::Done
                 && !phase
                     .detail
                     .as_deref()

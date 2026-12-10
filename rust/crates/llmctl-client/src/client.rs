@@ -327,6 +327,21 @@ impl ControlClient {
         self.post_json("/v1/operations", &req).await
     }
 
+    /// `stop --temporary`: a stop that records an ordinary (not manual)
+    /// stop. A separate route so an agent without it refuses (404) instead
+    /// of silently recording a manual stop.
+    pub async fn stop_temporary(&self, req: AdmitRequest) -> Result<AdmitResponse, ClientError> {
+        self.post_json("/v1/stops/temporary", &req).await
+    }
+
+    /// `intent <w> --accept-observed`: preview, or admit with `confirm`.
+    pub async fn accept_observed(
+        &self,
+        req: &crate::wire::AcceptObservedRequest,
+    ) -> Result<crate::wire::AcceptObservedResponse, ClientError> {
+        self.post_json("/v1/intents/accept-observed", req).await
+    }
+
     pub async fn switch(&self, req: crate::wire::SwitchRequest) -> Result<AdmitResponse, ClientError> {
         self.post_json("/v1/switches", &req).await
     }

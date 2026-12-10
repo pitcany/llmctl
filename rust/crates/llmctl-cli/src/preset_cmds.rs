@@ -345,6 +345,6 @@ pub async fn run(
         Some(p) => println!("preset {name}: {} on {} (model {})", p.env_source, resp.workload, resp.model),
         None => println!("preset {name}: {} already renders it (model {})", resp.workload, resp.model),
     }
-    let code = cmd_mutate(cli, OpKind::Run, &resp.workload, dry_run, wait, key, force, profile).await?;
+    let code = cmd_mutate(cli, OpKind::Run, &resp.workload, dry_run, wait, key, force, profile, false).await?;
     Ok(Some(code))
 }

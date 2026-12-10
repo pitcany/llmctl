@@ -5,6 +5,7 @@ use llmctl_client::{ClientError, ControlClient};
 
 pub(crate) enum Admission {
     Lifecycle(AdmitRequest),
+    TemporaryStop(AdmitRequest),
     Load(LoadRequest),
     Unload(UnloadRequest),
 }
@@ -12,7 +13,7 @@ pub(crate) enum Admission {
 impl Admission {
     fn key(&self) -> &str {
         match self {
-            Self::Lifecycle(r) => &r.idempotency_key,
+            Self::Lifecycle(r) | Self::TemporaryStop(r) => &r.idempotency_key,
             Self::Load(r) => &r.idempotency_key,
             Self::Unload(r) => &r.idempotency_key,
         }
@@ -21,6 +22,7 @@ impl Admission {
     async fn send(&self, client: &ControlClient) -> Result<AdmitResponse, ClientError> {
         match self {
             Self::Lifecycle(r) => client.admit(r.clone()).await,
+            Self::TemporaryStop(r) => client.stop_temporary(r.clone()).await,
             Self::Load(r) => client.load(r).await,
             Self::Unload(r) => client.unload(r).await,
         }

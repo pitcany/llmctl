@@ -99,6 +99,35 @@ No deployment, host restart, model download or live acceptance happens merely
 because this checkout has changed. Use the existing rollout process for those
 separate effects.
 
+## Borrowing a workload
+
+A long GPU job that needs a serving workload's cards borrows it:
+
+1. `llmctl stop <workload> --temporary` stops it like `stop`, but records an
+   ordinary stop (`manual_stop: false`) instead of a manual one. Recovery still
+   leaves it down: it acts only on a running intent, so it does not fight the
+   job. Healers and switch rollbacks do not treat it as the owner's decision.
+2. If the job starts the unit again outside llmctl, the recorded intent no
+   longer matches what serves: `health` fails and recovery does not cover it.
+   At job end, run `llmctl intent <workload> --accept-observed`. It previews
+   what a fresh observation would record (running → running, stopped → an
+   ordinary stop). Add `--confirm` to admit a journaled `accept_observed`
+   operation. Its only step records that intent; it starts or stops nothing.
+   It is refused while another operation is in flight, when the observation is
+   unknown or stale, when the intent is `unmanaged`, or when the observation
+   changed since the preview. When the intent already matches, nothing is
+   admitted and it exits 0.
+
+The accepted operation appears in `llmctl ops`. Its post-step observation
+becomes audit evidence, so a transition first seen after the accept is not a
+finding. A finding that an earlier audit pass (a `status` call or the watcher)
+already recorded stays in `audit --unexplained`: findings are frozen when they
+are recorded. Accept soon after the outside start, or note the finding against
+the job.
+
+An agent older than this change answers 404 for both verbs. The CLI then
+reports that the agent does not support them, and nothing is recorded.
+
 ## Boundaries to preserve
 
 Desktop request policy belongs to llm-router; lifecycle effects belong to the

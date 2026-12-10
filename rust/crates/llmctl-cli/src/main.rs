@@ -156,6 +156,10 @@ enum Command {
         /// workloads this stops; cut them.
         #[arg(long)]
         force: bool,
+        /// Record an ordinary stop instead of a manual one — a borrow:
+        /// recovery and accept-observed may return it.
+        #[arg(long)]
+        temporary: bool,
     },
     /// Unload one model from a running vendor service (Ollama, LM Studio)
     /// without stopping it; confirmed through the engine's loaded list.
@@ -219,6 +223,14 @@ enum Command {
         name: Option<String>,
         #[arg(long)]
         json: bool,
+        /// Make the recorded intent match a fresh observation (running →
+        /// running, stopped → an ordinary stop), e.g. after a borrower
+        /// started the unit outside llmctl. A preview until --confirm.
+        #[arg(long, requires = "name")]
+        accept_observed: bool,
+        /// With --accept-observed: admit the journaled operation.
+        #[arg(long, requires = "accept_observed")]
+        confirm: bool,
     },
     /// Foreign-write findings (M5a): a managed workload's state changed
     /// and no admitted operation explains it. Read-only — the pilot day's
@@ -972,14 +984,15 @@ async fn dispatch(cli: &Cli, command: Command) -> Result<u8, CliError> {
                     .unwrap_or(env_source),
                 model,
             });
-            cmd_mutate(cli, OpKind::Run, &name, dry_run, wait, key, force, profile).await
+            cmd_mutate(cli, OpKind::Run, &name, dry_run, wait, key, force, profile, false).await
         }
         Command::Stop {
             name,
             wait,
             key,
             force,
-        } => cmd_mutate(cli, OpKind::Stop, &name, false, wait, key, force, None).await,
+            temporary,
+        } => cmd_mutate(cli, OpKind::Stop, &name, false, wait, key, force, None, temporary).await,
         Command::Unload {
             name,
             model,
@@ -1001,8 +1014,14 @@ async fn dispatch(cli: &Cli, command: Command) -> Result<u8, CliError> {
             wait,
             key,
             force,
-        } => cmd_mutate(cli, OpKind::Restart, &name, dry_run, wait, key, force, None).await,
-        Command::Intent { name, json } => cmd_intent(cli, name.as_deref(), json).await,
+        } => cmd_mutate(cli, OpKind::Restart, &name, dry_run, wait, key, force, None, false).await,
+        Command::Intent {
+            name: Some(name),
+            json,
+            accept_observed: true,
+            confirm,
+        } => cmd_accept_observed(cli, &name, confirm, json).await,
+        Command::Intent { name, json, .. } => cmd_intent(cli, name.as_deref(), json).await,
         Command::Audit {
             since,
             all,
@@ -1534,6 +1553,7 @@ async fn cmd_mutate(
     key: Option<String>,
     force: bool,
     profile: Option<ProfileRequest>,
+    temporary: bool,
 ) -> Result<u8, CliError> {
     let client = connect(cli)?;
     ensure_protocol(&client).await?;
@@ -1559,7 +1579,7 @@ async fn cmd_mutate(
     // revision alone; the M2 pilot showed why that is wrong: the revision
     // does not move when the world does, so a `run` after a crash replayed
     // the first run's success and changed nothing.)
-    let request = admission::Admission::Lifecycle(AdmitRequest {
+    let req = AdmitRequest {
         protocol: PROTOCOL_VERSION,
         idempotency_key: key.unwrap_or_else(|| format!("{kind}-{}", uuid::Uuid::new_v4())),
         kind,
@@ -1569,8 +1589,16 @@ async fn cmd_mutate(
         expected_stop_models: plan_resp.stop_models.clone(),
         force,
         profile,
-    });
-    let admit = request.deliver(cli, &client).await?;
+    };
+    let request = if temporary {
+        admission::Admission::TemporaryStop(req)
+    } else {
+        admission::Admission::Lifecycle(req)
+    };
+    let admit = request
+        .deliver(cli, &client)
+        .await
+        .map_err(|e| agent_lacks(e, "stop --temporary"))?;
     let op = admit.operation;
     if admit.replayed {
         println!(
@@ -2187,6 +2215,19 @@ async fn cmd_model(cli: &Cli, cmd: ModelCmd) -> Result<u8, CliError> {
     watch_and_report(&client, &op.id, std::time::Duration::from_secs(12 * 3600 + 300)).await
 }
 
+/// A route this agent does not have (404) means an older agent: say so
+/// instead of printing a bare HTTP error.
+fn agent_lacks(e: ClientError, what: &str) -> CliError {
+    match &e {
+        ClientError::Api { status: 404, code, .. }
+            if matches!(code.as_str(), "not_found" | "http_404") =>
+        {
+            CliError::Daemon(format!("{what} is not supported by this agent — upgrade the agent"))
+        }
+        _ => CliError::Client(e),
+    }
+}
+
 fn map_selected_agent_err(e: ClientError) -> CliError {
     match &e {
         ClientError::Api {
@@ -2434,6 +2475,56 @@ async fn cmd_intent(cli: &Cli, name: Option<&str>, json: bool) -> Result<u8, Cli
         );
     }
     Ok(0)
+}
+
+/// `intent NAME --accept-observed [--confirm]`: preview what accepting the
+/// fresh observation would record; with --confirm admit it and wait.
+async fn cmd_accept_observed(cli: &Cli, name: &str, confirm: bool, json: bool) -> Result<u8, CliError> {
+    use llmctl_client::wire::AcceptObservedRequest;
+    let client = connect(cli)?;
+    ensure_protocol(&client).await?;
+    let key = format!("accept_observed-{}", uuid::Uuid::new_v4());
+    let ask = |confirm| AcceptObservedRequest {
+        protocol: PROTOCOL_VERSION,
+        idempotency_key: key.clone(),
+        workload: name.to_string(),
+        confirm,
+    };
+    let lacks = |e| agent_lacks(e, "intent --accept-observed");
+    let preview = client.accept_observed(&ask(None)).await.map_err(lacks)?;
+    let shown = |i: &Option<llmctl_core::DesiredIntent>| match i {
+        Some(i) => serde_json::to_string(i).unwrap_or_default(),
+        None => "none".into(),
+    };
+    let resp = match (confirm, preview.proposed) {
+        (true, Some(proposed)) => client.accept_observed(&ask(Some(proposed))).await.map_err(lacks)?,
+        _ => preview,
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+    } else {
+        println!(
+            "{}: observed {}, intent {}",
+            resp.workload, resp.observed, shown(&resp.intent)
+        );
+        match &resp.proposed {
+            None => println!("intent already matches the observation; nothing to accept"),
+            Some(_) if resp.operation.is_none() => println!(
+                "would record intent {}; re-run with --confirm to admit it",
+                shown(&resp.proposed)
+            ),
+            Some(_) => {}
+        }
+    }
+    match &resp.operation {
+        Some(op) => {
+            if !json {
+                println!("admitted operation {} ({})", op.id, op.idempotency_key);
+            }
+            watch_and_report(&client, &op.id, std::time::Duration::from_secs(60)).await
+        }
+        None => Ok(0),
+    }
 }
 
 /// `audit [--since] [--all] [--unexplained] [--json]`: the foreign-write record.

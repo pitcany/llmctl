@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Borrowing a workload: `llmctl stop <w> --temporary` records an ordinary
+  stop (`manual_stop: false`) instead of a manual one, and
+  `llmctl intent <w> --accept-observed [--confirm]` records a fresh
+  observation as the intent through a journaled one-step `accept_observed`
+  operation, with no lifecycle effect. The accepted state counts as audit
+  evidence. Both use new agent routes (`/v1/stops/temporary`,
+  `/v1/intents/accept-observed`); against an older agent the CLI says to
+  upgrade. [Operations](docs/OPERATIONS.md#borrowing-a-workload).
 - The verified Rust cutover is the default product: `llmctl-next` provides the
   CLI, TUI and host daemon. The Python `llmctl` executable is an argv-preserving
   exec shim; `LLMCTL_NEXT_BIN` can select one Rust executable path.
