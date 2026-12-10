@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Borrowing a workload: `llmctl stop <w> --temporary` records an ordinary
+  stop (`manual_stop: false`) instead of a manual one, and
+  `llmctl intent <w> --accept-observed [--confirm]` records a fresh
+  observation as the intent through a journaled one-step `accept_observed`
+  operation, with no lifecycle effect. The accepted state counts as audit
+  evidence. Both use new agent routes (`/v1/stops/temporary`,
+  `/v1/intents/accept-observed`); against an older agent the CLI says to
+  upgrade. [Operations](docs/OPERATIONS.md#borrowing-a-workload).
+- `advise`: `vram_headroom` (a card with under 1 GiB free) and a KV-pool-sized
+  `vram_overreserved` that never suggests shrinking the pool below one max-context
+  sequence. Design and baseline: [control-plane intelligence](docs/CONTROL-PLANE-INTELLIGENCE.md).
+- Add `llmctl advise [--window 1h] [--json]`, a recommend-only analyzer. The
+  agent now keeps a 14-day passive sample history: vLLM `/metrics` from verified
+  loopback workloads, plus per-card GPU power, temperature, utilization and
+  memory, and host RAM and load, taken once a minute from the watcher loop. It
+  never changes health or readiness and never writes the journal. `GET
+  /v1/advise` combines those samples with the journal, intents, audit findings,
+  the lane lease and VRAM records, and returns findings with evidence and the
+  command to run. Rules: `under_driven`, `vram_overreserved`, `util_misleading`,
+  `intent_drift`, `swap_thrash`, `lease_names_nothing`, `low_host_ram`,
+  `energy`. See [the user guide](docs/USER-GUIDE.md#llmctl-advise).
+
 - The verified Rust cutover is the default product: `llmctl-next` provides the
   CLI, TUI and host daemon. The Python `llmctl` executable is an argv-preserving
   exec shim; `LLMCTL_NEXT_BIN` can select one Rust executable path.

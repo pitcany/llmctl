@@ -39,6 +39,11 @@ pub enum OpKind {
     /// Write a llama.cpp router preset rendered from model records, reload
     /// it (`GET /models?reload=1`) and confirm the model list (M5d).
     RouterWrite,
+    /// Record the freshly observed state as the desired intent (running →
+    /// running, stopped → an ordinary stop). One `PersistIntent` step, no
+    /// lifecycle effect: how a workload a borrower started outside llmctl
+    /// is taken back.
+    AcceptObserved,
 }
 
 impl std::fmt::Display for OpKind {
@@ -55,6 +60,7 @@ impl std::fmt::Display for OpKind {
             OpKind::Acquire => "acquire",
             OpKind::RouterModel => "router_model",
             OpKind::RouterWrite => "router_write",
+            OpKind::AcceptObserved => "accept_observed",
         })
     }
 }

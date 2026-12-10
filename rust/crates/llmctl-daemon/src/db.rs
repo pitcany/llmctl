@@ -128,7 +128,22 @@ enum DbMsg {
     SetSeen(String, String, DateTime<Utc>, oneshot::Sender<Result<(), DbError>>),
     /// Keep `audit_seen` rows only for these workloads (inventory left one).
     PruneSeen(Vec<String>, oneshot::Sender<Result<(), DbError>>),
+    /// One sampler tick: insert its rows and prune past retention, one transaction.
+    InsertSamples(Vec<SampleDbRow>, oneshot::Sender<Result<(), DbError>>),
+    SamplesSince(DateTime<Utc>, oneshot::Sender<Result<Vec<SampleDbRow>, DbError>>),
 }
+
+/// One passive observation sample (advise): `workload` is empty for the
+/// host row; `payload` is the JSON of an engine or host sample.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleDbRow {
+    pub ts: DateTime<Utc>,
+    pub workload: String,
+    pub payload: String,
+}
+
+/// Samples older than this are pruned on every tick.
+pub const SAMPLE_RETENTION_DAYS: i64 = 14;
 
 /// One foreign-write finding (M5a, decision 1): a managed workload's
 /// state changed and no admitted operation explains it.
@@ -463,6 +478,19 @@ impl Db {
         self.send(DbMsg::PruneSeen(keep, tx))?;
         rx.await.map_err(|_| DbError::Closed)?
     }
+
+    pub async fn insert_samples(&self, rows: Vec<SampleDbRow>) -> Result<(), DbError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::InsertSamples(rows, tx))?;
+        rx.await.map_err(|_| DbError::Closed)?
+    }
+
+    /// Samples at or after `since`, oldest first.
+    pub async fn samples_since(&self, since: DateTime<Utc>) -> Result<Vec<SampleDbRow>, DbError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::SamplesSince(since, tx))?;
+        rx.await.map_err(|_| DbError::Closed)?
+    }
 }
 
 /// One recorded recovery attempt.
@@ -541,6 +569,12 @@ CREATE TABLE IF NOT EXISTS audit_seen(
   state TEXT NOT NULL,
   at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS samples(
+  ts TEXT NOT NULL,
+  workload TEXT NOT NULL,
+  payload TEXT NOT NULL CHECK(json_valid(payload))
+);
+CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
 CREATE TABLE IF NOT EXISTS legacy_history(
   id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -1003,8 +1037,45 @@ fn handle(conn: &mut Connection, msg: DbMsg) -> Result<(), Box<dyn std::error::E
                 .map_err(DbError::from);
             let _ = tx.send(out);
         }
+        DbMsg::InsertSamples(rows, tx) => {
+            let out = (|| -> Result<(), DbError> {
+                let t = conn.transaction()?;
+                let cutoff = Utc::now() - chrono::Duration::days(SAMPLE_RETENTION_DAYS);
+                t.execute("DELETE FROM samples WHERE ts < ?1", params![sample_ts(cutoff)])?;
+                for r in rows {
+                    t.execute(
+                        "INSERT INTO samples(ts, workload, payload) VALUES(?1, ?2, ?3)",
+                        params![sample_ts(r.ts), r.workload, r.payload],
+                    )?;
+                }
+                t.commit()?;
+                Ok(())
+            })();
+            let _ = tx.send(out);
+        }
+        DbMsg::SamplesSince(since, tx) => {
+            let out = (|| -> Result<Vec<SampleDbRow>, DbError> {
+                let mut stmt = conn.prepare(
+                    "SELECT ts, workload, payload FROM samples WHERE ts >= ?1 ORDER BY ts, rowid",
+                )?;
+                let rows = stmt.query_map(params![sample_ts(since)], |r| {
+                    Ok(SampleDbRow {
+                        ts: parse_rfc3339(r.get(0)?),
+                        workload: r.get(1)?,
+                        payload: r.get(2)?,
+                    })
+                })?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })();
+            let _ = tx.send(out);
+        }
     }
     Ok(())
+}
+
+/// Fixed-width UTC timestamps so text order is time order.
+fn sample_ts(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 fn finding_row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<FindingRow> {
@@ -1146,6 +1217,33 @@ mod migration_tests {
         // Reopening an already migrated journal is safe too.
         let reopened = Db::open(&path).unwrap();
         assert!(reopened.get_op(id.as_str()).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_journal_without_samples_gains_the_table_and_ticks_prune_old_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite");
+        let start = SCHEMA.find("CREATE TABLE IF NOT EXISTS samples(").unwrap();
+        let end = SCHEMA.find("CREATE TABLE IF NOT EXISTS legacy_history(").unwrap();
+        let old_schema = format!("{}{}", &SCHEMA[..start], &SCHEMA[end..]);
+        Connection::open(&path).unwrap().execute_batch(&old_schema).unwrap();
+
+        let db = Db::open(&path).unwrap();
+        let now = Utc::now();
+        let row = |ts, w: &str| SampleDbRow { ts, workload: w.into(), payload: "{}".into() };
+        db.insert_samples(vec![row(now - chrono::Duration::days(20), "old")]).await.unwrap();
+        db.insert_samples(vec![row(now, ""), row(now, "qwen")]).await.unwrap();
+        let all = db.samples_since(now - chrono::Duration::days(30)).await.unwrap();
+        assert_eq!(
+            all.iter().map(|r| r.workload.as_str()).collect::<Vec<_>>(),
+            ["", "qwen"],
+            "the 20-day-old row was pruned by the next tick"
+        );
+        assert!(db.samples_since(now + chrono::Duration::seconds(1)).await.unwrap().is_empty());
+        // Malformed payloads are refused by the CHECK, and nothing of that tick lands.
+        let bad = SampleDbRow { ts: now, workload: "x".into(), payload: "not json".into() };
+        assert!(db.insert_samples(vec![row(now, "y"), bad]).await.is_err());
+        assert_eq!(db.samples_since(now - chrono::Duration::days(1)).await.unwrap().len(), 2);
     }
 
     #[tokio::test]

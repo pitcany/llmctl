@@ -273,6 +273,9 @@ struct UnitState {
     /// Models a fake vendor service holds in memory (tests write this).
     #[serde(default)]
     loaded: Vec<String>,
+    /// Test seam: the manager cannot be asked about this unit.
+    #[serde(default)]
+    unknown: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -370,6 +373,14 @@ impl FakeEngine {
     }
 
     fn probe_state(unit: &UnitState, faults: &Faults) -> UnitProbe {
+        if unit.unknown {
+            return UnitProbe {
+                process: ProcessState::Unknown,
+                readiness: Readiness::Unknown,
+                served_model: ServedModel::Unknown,
+                pid: None,
+            };
+        }
         if !unit.active {
             return UnitProbe {
                 process: ProcessState::Stopped,

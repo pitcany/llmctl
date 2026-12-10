@@ -267,6 +267,11 @@ impl ControlClient {
         self.get_json("/v1/vram").await
     }
 
+    /// Recommend-only findings over the last `window_secs` (`GET /v1/advise`).
+    pub async fn advise(&self, window_secs: i64) -> Result<crate::wire::AdviseResponse, ClientError> {
+        self.get_json(&format!("/v1/advise?window_secs={window_secs}")).await
+    }
+
     /// Measure a serving workload's VRAM now and remember it.
     pub async fn vram_measure(&self, workload: &str) -> Result<crate::wire::VramResponse, ClientError> {
         self.post_json(
@@ -325,6 +330,21 @@ impl ControlClient {
 
     pub async fn admit(&self, req: AdmitRequest) -> Result<AdmitResponse, ClientError> {
         self.post_json("/v1/operations", &req).await
+    }
+
+    /// `stop --temporary`: a stop that records an ordinary (not manual)
+    /// stop. A separate route so an agent without it refuses (404) instead
+    /// of silently recording a manual stop.
+    pub async fn stop_temporary(&self, req: AdmitRequest) -> Result<AdmitResponse, ClientError> {
+        self.post_json("/v1/stops/temporary", &req).await
+    }
+
+    /// `intent <w> --accept-observed`: preview, or admit with `confirm`.
+    pub async fn accept_observed(
+        &self,
+        req: &crate::wire::AcceptObservedRequest,
+    ) -> Result<crate::wire::AcceptObservedResponse, ClientError> {
+        self.post_json("/v1/intents/accept-observed", req).await
     }
 
     pub async fn switch(&self, req: crate::wire::SwitchRequest) -> Result<AdmitResponse, ClientError> {

@@ -357,6 +357,35 @@ pub struct IntentView {
     pub manual_stop: bool,
 }
 
+/// `intent <w> --accept-observed` (`POST /v1/intents/accept-observed`):
+/// make the recorded intent match a fresh observation. Without `confirm`
+/// it only previews; with `confirm` = the preview's `proposed` intent it
+/// admits a journaled operation whose only step records that intent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcceptObservedRequest {
+    pub protocol: u32,
+    pub idempotency_key: String,
+    pub workload: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<llmctl_core::DesiredIntent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcceptObservedResponse {
+    pub workload: String,
+    /// Observed process state (`Running`, `Stopped`).
+    pub observed: String,
+    /// The recorded intent now; `None` when never set.
+    pub intent: Option<llmctl_core::DesiredIntent>,
+    /// What accepting would record; `None` = the intent already agrees.
+    pub proposed: Option<llmctl_core::DesiredIntent>,
+    /// Set when `confirm` admitted (or replayed) an operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<OperationView>,
+    #[serde(default)]
+    pub replayed: bool,
+}
+
 /// One foreign-write finding (M5a, decision 1): a managed workload's
 /// state changed and no admitted operation explains it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -637,6 +666,17 @@ pub struct VramRecordView {
     pub model: String,
     pub per_card_mib: std::collections::BTreeMap<u32, u64>,
     pub measured_at: DateTime<Utc>,
+}
+
+/// `GET /v1/advise?window_secs=N` — recommend-only findings over the
+/// sample history, journal, intents, lease and VRAM records.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdviseResponse {
+    pub host: String,
+    pub window_secs: i64,
+    /// Sample rows (engine + host) in the window.
+    pub samples: usize,
+    pub findings: Vec<llmctl_core::advise::Finding>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

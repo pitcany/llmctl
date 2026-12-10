@@ -374,14 +374,17 @@ fn free_ram_gib() -> Option<f64> {
         return v.parse().ok();
     }
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kib: f64 = text
-        .lines()
-        .find(|l| l.starts_with("MemAvailable:"))?
+    Some(meminfo_kib(&text, "MemAvailable:")? as f64 / (1024.0 * 1024.0))
+}
+
+/// One `/proc/meminfo` field in KiB (`key` with its colon, e.g. `MemTotal:`).
+pub(crate) fn meminfo_kib(text: &str, key: &str) -> Option<u64> {
+    text.lines()
+        .find(|l| l.starts_with(key))?
         .split_whitespace()
         .nth(1)?
         .parse()
-        .ok()?;
-    Some(kib / (1024.0 * 1024.0))
+        .ok()
 }
 
 /// The pre-load guard's disk side: missing shards and live `.incomplete`

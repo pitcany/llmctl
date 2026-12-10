@@ -18,6 +18,7 @@
 
 pub mod acquire;
 pub mod adopt;
+pub mod advise;
 pub mod api;
 pub mod api_m5c;
 pub mod audit;

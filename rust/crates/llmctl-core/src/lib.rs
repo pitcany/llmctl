@@ -7,6 +7,7 @@
 //! use; unknown external state must stay representable.
 
 pub mod acquire;
+pub mod advise;
 pub mod catalog;
 pub mod error;
 pub mod fit;

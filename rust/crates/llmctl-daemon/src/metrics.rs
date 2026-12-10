@@ -32,7 +32,21 @@ pub struct ParsedMetrics {
 /// - Validates the optional trailing timestamp (either absent or a valid
 ///   integer) so trailing garbage fails closed.
 fn parse_single_gauge_token<'a>(body: &'a str, metric_name: &str) -> Option<&'a str> {
-    let mut found: Option<&'a str> = None;
+    // Multiple lines for the same metric are ambiguous -> unavailable.
+    series_tokens(body, metric_name).filter(|v| v.len() == 1)?.pop()
+}
+
+/// Sum of one metric across label sets (counters, request gauges): `None`
+/// when absent, or when any line is malformed, negative or not finite.
+fn sum_series(body: &str, metric_name: &str) -> Option<f64> {
+    let tokens = series_tokens(body, metric_name).filter(|v| !v.is_empty())?;
+    tokens.into_iter().map(parse_nonneg_f64).sum()
+}
+
+/// Value tokens of every sample line named exactly `metric_name` (any label
+/// set). `None` when any such line is malformed: fail closed, never skip.
+fn series_tokens<'a>(body: &'a str, metric_name: &str) -> Option<Vec<&'a str>> {
+    let mut found = Vec::new();
     for raw_line in body.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -56,10 +70,6 @@ fn parse_single_gauge_token<'a>(body: &'a str, metric_name: &str) -> Option<&'a 
             // Different metric that happens to share a prefix.
             continue;
         };
-        // Multiple lines for the same metric are ambiguous -> unavailable.
-        if found.is_some() {
-            return None;
-        }
         let mut tokens = after_labels.split_whitespace();
         let val_token = tokens.next()?;
         if let Some(ts) = tokens.next() {
@@ -67,9 +77,9 @@ fn parse_single_gauge_token<'a>(body: &'a str, metric_name: &str) -> Option<&'a 
                 return None;
             }
         }
-        found = Some(val_token);
+        found.push(val_token);
     }
-    found
+    Some(found)
 }
 
 /// Parse one non-negative finite floating-point gauge.
@@ -111,6 +121,67 @@ pub fn parse_llamacpp_metrics(body: &str) -> ParsedMetrics {
         active_slots,
         avg_gen_tok_s,
     }
+}
+
+/// Parse a vLLM `/metrics` exposition into one passive sample (`gpus` is
+/// left for the caller). Counters and request gauges are summed across label
+/// sets; the cache-usage gauge must be a single series or it is unknown.
+/// Newer names first, then the names older releases exported.
+pub fn parse_vllm_metrics(body: &str) -> llmctl_core::advise::EngineSample {
+    let sum = |names: &[&str]| names.iter().find_map(|n| sum_series(body, n));
+    let single = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|n| parse_single_gauge_token(body, n).and_then(parse_nonneg_f64))
+    };
+    llmctl_core::advise::EngineSample {
+        running: sum(&["vllm:num_requests_running"]),
+        waiting: sum(&["vllm:num_requests_waiting"]),
+        kv_usage: single(&["vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"]),
+        prefix_hits: sum(&["vllm:prefix_cache_hits_total", "vllm:gpu_prefix_cache_hits_total"]),
+        prefix_queries: sum(&["vllm:prefix_cache_queries_total", "vllm:gpu_prefix_cache_queries_total"]),
+        gen_tokens: sum(&["vllm:generation_tokens_total"]),
+        prompt_tokens: sum(&["vllm:prompt_tokens_total"]),
+        e2e_sum: sum(&["vllm:e2e_request_latency_seconds_sum"]),
+        e2e_count: sum(&["vllm:e2e_request_latency_seconds_count"]),
+        ttft_sum: sum(&["vllm:time_to_first_token_seconds_sum"]),
+        ttft_count: sum(&["vllm:time_to_first_token_seconds_count"]),
+        queue_sum: sum(&["vllm:request_queue_time_seconds_sum"]),
+        queue_count: sum(&["vllm:request_queue_time_seconds_count"]),
+        preemptions: sum(&["vllm:num_preemptions_total"]),
+        spec_accepted: sum(&["vllm:spec_decode_num_accepted_tokens_total"]),
+        spec_draft: sum(&["vllm:spec_decode_num_draft_tokens_total"]),
+        kv_pool_tokens: info_label(body, "vllm:cache_config_info", "kv_cache_size_tokens"),
+        kv_max_concurrency: info_label(body, "vllm:cache_config_info", "kv_cache_max_concurrency"),
+        gpu_mem_util: info_label(body, "vllm:cache_config_info", "gpu_memory_utilization"),
+        gpus: Vec::new(),
+    }
+}
+
+/// A numeric label of an info metric (`name{k="v",...} 1`). `None` unless exactly one
+/// sample line carries it with a finite non-negative value: fail closed.
+fn info_label(body: &str, metric_name: &str, label: &str) -> Option<f64> {
+    let mut found = None;
+    for line in body.lines().map(str::trim) {
+        let Some(labels) = line.strip_prefix(metric_name).and_then(|r| r.strip_prefix('{')) else {
+            continue;
+        };
+        let (labels, _) = labels.split_once('}')?;
+        let key = format!("{label}=\"");
+        let value = labels
+            .split(',')
+            .find_map(|kv| kv.trim().strip_prefix(key.as_str()))
+            .and_then(|v| v.strip_suffix('"'))
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        if value.is_some() {
+            if found.is_some() {
+                return None;
+            }
+            found = value;
+        }
+    }
+    found
 }
 
 /// RFC 3986 percent-encoding for a single query parameter value.
@@ -688,6 +759,69 @@ llamacpp:predicted_tokens_seconds 4.25e+01
         assert_eq!(g.avg_gen_tok_s, None);
     }
 
+    #[test]
+    fn vllm_exposition_sums_counters_over_labels_and_fails_closed() {
+        let body = r#"
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="qwen4-35b"} 1.0
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="0",model_name="qwen4-35b"} 0.0
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{engine="0",model_name="qwen4-35b"} 0.05
+# TYPE vllm:prefix_cache_queries counter
+vllm:prefix_cache_queries_total{engine="0",model_name="qwen4-35b"} 1000.0
+vllm:prefix_cache_queries_created{engine="0",model_name="qwen4-35b"} 1.7e9
+vllm:prefix_cache_hits_total{engine="0",model_name="qwen4-35b"} 830.0
+# TYPE vllm:generation_tokens counter
+vllm:generation_tokens_total{engine="0",model_name="qwen4-35b"} 1.25e6
+vllm:generation_tokens_created{engine="0",model_name="qwen4-35b"} 1.7e9
+vllm:prompt_tokens_total{engine="0",model_name="qwen4-35b"} 4.0e6
+vllm:num_preemptions_total{engine="0",model_name="qwen4-35b"} 0.0
+vllm:request_success_total{engine="0",finished_reason="stop",model_name="qwen4-35b"} 400.0
+vllm:e2e_request_latency_seconds_bucket{engine="0",le="1.0",model_name="qwen4-35b"} 10.0
+vllm:e2e_request_latency_seconds_sum{engine="0",model_name="qwen4-35b"} 2010.5
+vllm:e2e_request_latency_seconds_count{engine="0",model_name="qwen4-35b"} 402.0
+vllm:time_to_first_token_seconds_sum{engine="0",model_name="qwen4-35b"} 80.4
+vllm:time_to_first_token_seconds_count{engine="0",model_name="qwen4-35b"} 402.0
+vllm:request_queue_time_seconds_sum{engine="0",model_name="qwen4-35b"} 1.5
+vllm:request_queue_time_seconds_count{engine="0",model_name="qwen4-35b"} 402.0
+vllm:spec_decode_num_accepted_tokens_total{engine="0",model_name="qwen4-35b"} 300.0
+vllm:spec_decode_num_draft_tokens_total{engine="0",model_name="qwen4-35b"} 500.0
+"#;
+        let s = parse_vllm_metrics(body);
+        assert_eq!(s.running, Some(1.0));
+        assert_eq!(s.waiting, Some(0.0));
+        assert_eq!(s.kv_usage, Some(0.05));
+        assert_eq!((s.prefix_hits, s.prefix_queries), (Some(830.0), Some(1000.0)));
+        assert_eq!(s.gen_tokens, Some(1.25e6), "_created twin is not summed in");
+        assert_eq!(s.prompt_tokens, Some(4.0e6));
+        assert_eq!((s.e2e_sum, s.e2e_count), (Some(2010.5), Some(402.0)));
+        assert_eq!((s.ttft_sum, s.ttft_count), (Some(80.4), Some(402.0)));
+        assert_eq!((s.queue_sum, s.queue_count), (Some(1.5), Some(402.0)));
+        assert_eq!(s.preemptions, Some(0.0));
+        assert_eq!((s.spec_accepted, s.spec_draft), (Some(300.0), Some(500.0)));
+
+        // Two engines (data parallel): counters sum, the cache gauge is ambiguous.
+        let dp = "vllm:generation_tokens_total{engine=\"0\"} 10\n\
+                  vllm:generation_tokens_total{engine=\"1\"} 5\n\
+                  vllm:kv_cache_usage_perc{engine=\"0\"} 0.1\n\
+                  vllm:kv_cache_usage_perc{engine=\"1\"} 0.2\n";
+        let s = parse_vllm_metrics(dp);
+        assert_eq!(s.gen_tokens, Some(15.0));
+        assert_eq!(s.kv_usage, None);
+
+        // Older name; malformed, negative and trailing-garbage lines fail closed.
+        let old = "vllm:gpu_cache_usage_perc 0.3\n\
+                   vllm:num_requests_running{x=\"1\" 2\n\
+                   vllm:generation_tokens_total -1\n\
+                   vllm:prompt_tokens_total 7 garbage\n";
+        let s = parse_vllm_metrics(old);
+        assert_eq!(s.kv_usage, Some(0.3));
+        assert_eq!((s.running, s.gen_tokens, s.prompt_tokens), (None, None, None));
+        assert_eq!(parse_vllm_metrics(""), llmctl_core::advise::EngineSample::default());
+    }
+
     #[tokio::test]
     async fn loopback_probe_handles_both_single_zero_sci_404_oversized_and_timeout() {
         #[derive(Clone)]
@@ -995,5 +1129,32 @@ llamacpp:predicted_tokens_seconds 4.25e+01
 
         server.abort();
         let _ = server.await;
+    }
+}
+
+#[cfg(test)]
+mod real_vllm_capture {
+    /// A real `/metrics` body captured from a TP=2 vLLM server (2026-12-10), not hand-written.
+    #[test]
+    fn parses_a_captured_vllm_exposition() {
+        let s = super::parse_vllm_metrics(include_str!("../tests/fixtures/vllm-0.x-real-metrics.txt"));
+        let close = |a: Option<f64>, b: f64| (a.expect("field parsed") - b).abs() <= b.abs() * 1e-9 + 1e-9;
+        assert!(close(s.running, 1.0));
+        assert!(close(s.waiting, 0.0), "waiting_by_reason must not be summed in: {:?}", s.waiting);
+        assert!(close(s.kv_usage, 0.051813471502590636));
+        assert!(close(s.prefix_hits, 8.1827392e7));
+        assert!(close(s.prefix_queries, 9.857946e7));
+        assert!(close(s.prompt_tokens, 9.857946e7));
+        assert!(close(s.gen_tokens, 6.6475e6));
+        assert!(close(s.ttft_count, 11707.0));
+        assert!(close(s.ttft_sum, 1670.2524194717407));
+        assert!(close(s.e2e_count, 11706.0));
+        assert!(close(s.queue_sum, 60.56788185087498));
+        assert!(close(s.preemptions, 0.0));
+        assert!(close(s.spec_accepted, 4.375729e6));
+        assert!(close(s.spec_draft, 6.802071e6));
+        assert!(close(s.kv_pool_tokens, 347430.0));
+        assert!(close(s.kv_max_concurrency, 2.6506849315068495));
+        assert!(close(s.gpu_mem_util, 0.95));
     }
 }

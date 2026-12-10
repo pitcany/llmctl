@@ -378,14 +378,36 @@ impl OpManager {
         }
     }
 
-    /// True when the recorded intent of `workload` is a manual stop.
-    async fn manually_stopped(&self, workload: &WorkloadName) -> bool {
+    /// The recorded intent of `workload`; `None` when never set or unreadable.
+    pub(crate) async fn intent_of(&self, workload: &WorkloadName) -> Option<llmctl_core::DesiredIntent> {
         self.db
             .get_intents()
             .await
             .ok()
             .and_then(|all| all.into_iter().find(|(w, _)| w == workload.as_str()))
             .and_then(|(_, j)| serde_json::from_str::<llmctl_core::DesiredIntent>(&j).ok())
+    }
+
+    /// The recorded intent, failing closed: a db error or an undecodable
+    /// row is an error, not "never set" (accept-observed decides on it).
+    pub(crate) async fn intent_read(
+        &self,
+        workload: &WorkloadName,
+    ) -> Result<Option<llmctl_core::DesiredIntent>, OpsError> {
+        let all = self.db.get_intents().await?;
+        all.into_iter()
+            .find(|(w, _)| w == workload.as_str())
+            .map(|(_, j)| {
+                serde_json::from_str::<llmctl_core::DesiredIntent>(&j)
+                    .map_err(|e| OpsError::Invalid(format!("{workload}: stored intent is unreadable: {e}")))
+            })
+            .transpose()
+    }
+
+    /// True when the recorded intent of `workload` is a manual stop.
+    async fn manually_stopped(&self, workload: &WorkloadName) -> bool {
+        self.intent_of(workload)
+            .await
             .is_some_and(|i| matches!(i, llmctl_core::DesiredIntent::Stopped { manual: true }))
     }
 
@@ -878,6 +900,11 @@ impl OpManager {
                     "router models are planned by `llamacpp load/unload/set`".into(),
                 ))
             }
+            OpKind::AcceptObserved => {
+                return Err(OpsError::Unsupported(
+                    "intent acceptance is planned by `intent <workload> --accept-observed`".into(),
+                ))
+            }
         };
         let plan = planned.plan.take().expect("a lifecycle plan");
         self.guard_gpus(&inv, &plan, &planned.keep_units).await?;
@@ -1142,6 +1169,31 @@ impl OpManager {
                         crate::vendor_load::LoadPlanError::Refused(m) => OpsError::LoadRefused(m),
                     })?
             }
+            // Re-derived from the observation taken under the admission
+            // lock; it must still be the intent the caller's preview showed.
+            (OpKind::AcceptObserved, Some(_)) => {
+                let previewed = params
+                    .request_payload
+                    .as_ref()
+                    .and_then(|v| v.get("intent"))
+                    .and_then(|v| serde_json::from_value::<llmctl_core::DesiredIntent>(v.clone()).ok())
+                    .ok_or_else(|| {
+                        OpsError::Invalid("accept-observed admission needs the previewed intent".into())
+                    })?;
+                let current = self.intent_read(&name).await?;
+                let plan = accept_observed_plan(&inv, &observations, def, current)?.ok_or_else(|| {
+                    OpsError::InvalidState(format!(
+                        "{name}: the recorded intent already matches the observation"
+                    ))
+                })?;
+                if !matches!(plan.steps.as_slice(), [PlanStep::PersistIntent { intent, .. }] if *intent == previewed) {
+                    return Err(OpsError::StalePlan {
+                        reason: "the observation changed since the preview".into(),
+                        revised: Box::new(plan),
+                    });
+                }
+                plan
+            }
             (
                 OpKind::Upgrade
                 | OpKind::Unload
@@ -1150,7 +1202,8 @@ impl OpManager {
                 | OpKind::LaneSwap
                 | OpKind::Acquire
                 | OpKind::RouterModel
-                | OpKind::RouterWrite,
+                | OpKind::RouterWrite
+                | OpKind::AcceptObserved,
                 None,
             ) => {
                 return Err(OpsError::Invalid(format!(
@@ -1163,7 +1216,12 @@ impl OpManager {
                     .plan_lifecycle(&inv, &observations, def, *kind, params.profile.as_ref())
                     .await?;
                 keep_units = std::mem::take(&mut planned.keep_units);
-                planned.plan.take().expect("a lifecycle plan")
+                let mut plan = planned.plan.take().expect("a lifecycle plan");
+                let temporary = params.request_payload.as_ref().and_then(|v| v.get("temporary"));
+                if *kind == OpKind::Stop && temporary == Some(&json!(true)) {
+                    mark_temporary(&mut plan);
+                }
+                plan
             }
         };
         self.guard_gpus(&inv, &plan, &keep_units).await?;
@@ -1524,7 +1582,11 @@ impl OpManager {
                 // owner stopped by hand — and something else started again —
                 // must not turn the manual stop into an ordinary one: the
                 // healers and this operation's own rollback rely on it.
+                // The owner's own `stop --temporary` of the target is not an
+                // eviction: it deliberately records an ordinary stop.
+                let owner_stop = row.kind == OpKind::Stop && *workload == row.workload;
                 if matches!(intent, llmctl_core::DesiredIntent::Stopped { manual: false })
+                    && !owner_stop
                     && self.manually_stopped(workload).await
                 {
                     set_phase(&mut row.phases, index, |p| {
@@ -2749,6 +2811,82 @@ impl From<llmctl_core::Observation> for ObservationLite {
 }
 /// A planner refusal about the workload's current state (restart of a
 /// stopped unit) is a 409 state conflict, not a malformed request.
+/// `stop --temporary`: the stop records an ordinary stop, not a manual
+/// one, so it stays open to accept-observed, switch rollbacks and healers
+/// (recovery itself still acts only on a running intent).
+pub(crate) fn mark_temporary(plan: &mut Plan) {
+    for step in plan.steps.iter_mut() {
+        if let PlanStep::PersistIntent { workload, intent } = step {
+            if *workload == plan.target {
+                *intent = llmctl_core::DesiredIntent::Stopped { manual: false };
+            }
+        }
+    }
+}
+
+/// The accept-observed plan for `def`: one `PersistIntent` making the
+/// recorded intent match the fresh observation (running → running,
+/// stopped → an ordinary stop). `Ok(None)` when the intent already agrees.
+/// Refused for an unknown, missing or stale observation and for an
+/// unmanaged workload.
+pub(crate) fn accept_observed_plan(
+    inv: &HostInventory,
+    observations: &[llmctl_core::Observation],
+    def: &llmctl_core::WorkloadDefinition,
+    current: Option<llmctl_core::DesiredIntent>,
+) -> Result<Option<Plan>, OpsError> {
+    use llmctl_core::DesiredIntent;
+    if current == Some(DesiredIntent::Unmanaged) {
+        return Err(OpsError::InvalidState(format!(
+            "{}: intent is unmanaged; it is not llmctl's to accept",
+            def.name
+        )));
+    }
+    let obs = observations
+        .iter()
+        .find(|o| o.workload == def.name)
+        .ok_or_else(|| OpsError::InvalidState(format!("{}: no observation", def.name)))?;
+    if Utc::now() - obs.observed_at > chrono::Duration::seconds(60) {
+        return Err(OpsError::InvalidState(format!(
+            "{}: the observation is stale ({})",
+            def.name, obs.observed_at
+        )));
+    }
+    let intent = match obs.process {
+        ProcessState::Running => DesiredIntent::Running,
+        ProcessState::Stopped => DesiredIntent::Stopped { manual: false },
+        ProcessState::Unknown => {
+            return Err(OpsError::InvalidState(format!(
+                "{}: the process state is unknown; nothing to accept",
+                def.name
+            )))
+        }
+    };
+    // Any recorded stop already agrees with a stopped unit: turning a manual
+    // stop into an ordinary one is not what accepting an observation means.
+    let agrees = matches!(
+        (current, intent),
+        (Some(DesiredIntent::Running), DesiredIntent::Running)
+            | (Some(DesiredIntent::Stopped { .. }), DesiredIntent::Stopped { .. })
+    );
+    if agrees {
+        return Ok(None);
+    }
+    Ok(Some(Plan {
+        id: OperationId::generate(),
+        kind: OpKind::AcceptObserved,
+        target: def.name.clone(),
+        revision: inv.revision,
+        expected_model: def.model.clone(),
+        affected_gpus: Vec::new(),
+        steps: vec![PlanStep::PersistIntent {
+            workload: def.name.clone(),
+            intent,
+        }],
+        rollback: Vec::new(),
+    }))
+}
+
 pub(crate) fn plan_error(e: llmctl_core::CoreError) -> OpsError {
     match e {
         llmctl_core::CoreError::NotRunning { .. } => OpsError::InvalidState(e.to_string()),

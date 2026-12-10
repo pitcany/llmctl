@@ -4634,3 +4634,228 @@ async fn selected_gguf_refuses_older_agent_with_zero_calls_to_legacy_acquire() {
         "legacy /v1/models/acquire must receive ZERO calls on an older agent"
     );
 }
+
+// ---- borrowing a workload: stop --temporary, intent --accept-observed ------------
+
+fn accept_req(
+    workload: &str,
+    key: &str,
+    confirm: Option<llmctl_core::DesiredIntent>,
+) -> llmctl_client::wire::AcceptObservedRequest {
+    llmctl_client::wire::AcceptObservedRequest {
+        protocol: PROTOCOL_VERSION,
+        idempotency_key: key.into(),
+        workload: workload.into(),
+        confirm,
+    }
+}
+
+/// The borrow, through the CLI: a temporary stop is not a manual stop and
+/// recovery leaves it alone; the borrower starts the unit outside llmctl;
+/// accept-observed records it as running, health passes, and recovery
+/// covers it again.
+#[tokio::test]
+async fn a_temporary_stop_is_a_borrow_that_accept_observed_returns() {
+    let d = spawn_recovery_daemon(serde_json::json!({"max_attempts": 2, "window_secs": 3600}));
+    run_to_success(&d, "coder", "borrow-setup").await;
+
+    let out = cli(&d.socket, &["stop", "coder", "--temporary", "--wait"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = cli(&d.socket, &["intent", "coder", "--json"]);
+    let view: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(view["intent"], "stopped");
+    assert_eq!(view["manual_stop"], false, "a borrow is not a manual stop");
+
+    // The borrower holds the cards: recovery must not start it back.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let ops = d.client().list_operations().await.unwrap().operations;
+    assert!(!ops.iter().any(|o| o.idempotency_key.starts_with("recover-")), "{ops:?}");
+
+    // The borrower's script starts the unit itself: health fails.
+    start_fake_unit_outside(&d, "coder");
+    assert!(!cli(&d.socket, &["health"]).status.success());
+
+    // Preview only: nothing is admitted.
+    let before = d.client().list_operations().await.unwrap().operations.len();
+    let out = cli(&d.socket, &["intent", "coder", "--accept-observed"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("re-run with --confirm"), "{text}");
+    assert_eq!(d.client().list_operations().await.unwrap().operations.len(), before);
+
+    // By unit name, as the read form accepts; --json is one document with the final operation.
+    let unit = view["unit"].as_str().unwrap().to_string();
+    let out = cli(&d.socket, &["intent", &unit, "--accept-observed", "--confirm", "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let resp: llmctl_client::wire::AcceptObservedResponse = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    assert_eq!(resp.operation.expect("operation").status, OpStatus::Succeeded);
+    let ops = d.client().list_operations().await.unwrap().operations;
+    let accepted: Vec<_> = ops.iter().filter(|o| o.kind == OpKind::AcceptObserved).collect();
+    assert_eq!(accepted.len(), 1, "{ops:?}");
+    assert_eq!(accepted[0].status, OpStatus::Succeeded);
+    assert!(cli(&d.socket, &["health"]).status.success());
+
+    // A second accept finds nothing to do and admits nothing.
+    let out = cli(&d.socket, &["intent", "coder", "--accept-observed", "--confirm"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("already matches"));
+    assert_eq!(d.client().list_operations().await.unwrap().operations.len(), ops.len());
+
+    // Running intent again: recovery covers it.
+    kill_fake_unit(&d, "coder");
+    let ops = wait_for_ops(&d, |ops| {
+        ops.iter().any(|o| o.idempotency_key == "recover-coder-1" && o.status.is_terminal())
+    })
+    .await;
+    let recover = ops.iter().find(|o| o.idempotency_key == "recover-coder-1").unwrap();
+    assert_eq!(recover.status, OpStatus::Succeeded, "{recover:?}");
+}
+
+/// Accepting a unit started behind a manual stop: the preview admits
+/// nothing; the confirmation is one journaled PersistIntent operation, and
+/// the start it accepted is not counted as a foreign write afterwards.
+#[tokio::test]
+async fn accept_observed_records_the_running_unit_once_and_explains_it() {
+    use llmctl_core::DesiredIntent;
+    let d = spawn_managed().await;
+    let client = d.client();
+    client.status().await.unwrap();
+    run_to_success(&d, "coder", "accept-setup").await;
+    let resp = client.admit(admit_req(OpKind::Stop, "coder", "accept-stop")).await.unwrap();
+    assert_eq!(d.wait_terminal(&resp.operation.id).await.status, OpStatus::Succeeded);
+    client.status().await.unwrap();
+
+    // Started outside llmctl; no status pass between this and the accept.
+    foreign_flip(
+        &d,
+        "coder",
+        serde_json::json!({
+            "active": true, "pid": 49999, "ready_at": "2020-01-01T00:00:00Z", "model": "fake/coder"
+        }),
+    );
+
+    let ops_before = client.list_operations().await.unwrap().operations.len();
+    let preview = client.accept_observed(&accept_req("coder", "accept-1", None)).await.unwrap();
+    assert_eq!(preview.observed, "Running");
+    assert_eq!(preview.intent, Some(DesiredIntent::Stopped { manual: true }));
+    assert_eq!(preview.proposed, Some(DesiredIntent::Running));
+    assert!(preview.operation.is_none());
+    assert_eq!(client.list_operations().await.unwrap().operations.len(), ops_before);
+
+    // A confirmation that does not match the fresh observation is refused.
+    let stale = accept_req("coder", "accept-0", Some(DesiredIntent::Stopped { manual: false }));
+    match client.accept_observed(&stale).await {
+        Err(ClientError::Api { code, .. }) => assert_eq!(code, codes::STALE_PLAN),
+        other => panic!("expected stale_plan, got {other:?}"),
+    }
+
+    let resp = client
+        .accept_observed(&accept_req("coder", "accept-1", Some(DesiredIntent::Running)))
+        .await
+        .unwrap();
+    let op = d.wait_terminal(&resp.operation.unwrap().id).await;
+    assert_eq!(op.status, OpStatus::Succeeded, "{op:?}");
+    assert_eq!(op.kind, OpKind::AcceptObserved);
+    assert_eq!(op.phases.len(), 1);
+    assert_eq!(client.list_operations().await.unwrap().operations.len(), ops_before + 1);
+    // A retried confirm (lost reply) replays the operation although the intent now agrees.
+    let again = client
+        .accept_observed(&accept_req("coder", "accept-1", Some(DesiredIntent::Running)))
+        .await
+        .unwrap();
+    assert!(again.replayed);
+    assert_eq!(again.operation.unwrap().id, op.id);
+    let intents = client.intents().await.unwrap();
+    let coder = intents.intents.iter().find(|i| i.workload == "coder").unwrap();
+    assert_eq!((coder.intent.as_str(), coder.manual_stop), ("running", false));
+
+    client.status().await.unwrap();
+    assert!(
+        client.audit(None).await.unwrap().findings.is_empty(),
+        "the accepted start is explained"
+    );
+}
+
+/// The owner's `stop --temporary` records an ordinary stop even over an
+/// earlier manual stop (the eviction guard is for other operations).
+#[tokio::test]
+async fn a_temporary_stop_replaces_a_manual_stop() {
+    let d = spawn_managed().await;
+    let client = d.client();
+    run_to_success(&d, "coder", "tmp-setup").await;
+    let resp = client.admit(admit_req(OpKind::Stop, "coder", "tmp-stop")).await.unwrap();
+    assert_eq!(d.wait_terminal(&resp.operation.id).await.status, OpStatus::Succeeded);
+    foreign_flip(
+        &d,
+        "coder",
+        serde_json::json!({
+            "active": true, "pid": 49998, "ready_at": "2020-01-01T00:00:00Z", "model": "fake/coder"
+        }),
+    );
+    let out = cli(&d.socket, &["stop", "coder", "--temporary", "--wait"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let intents = client.intents().await.unwrap();
+    let coder = intents.intents.iter().find(|i| i.workload == "coder").unwrap();
+    assert_eq!((coder.intent.as_str(), coder.manual_stop), ("stopped", false));
+}
+
+#[tokio::test]
+async fn accept_observed_refuses_an_unknown_observation() {
+    let d = spawn_daemon();
+    let client = d.client();
+    run_to_success(&d, "coder", "unknown-setup").await;
+    foreign_flip(&d, "coder", serde_json::json!({"unknown": true}));
+    let before = client.list_operations().await.unwrap().operations.len();
+    for confirm in [None, Some(llmctl_core::DesiredIntent::Running)] {
+        match client.accept_observed(&accept_req("coder", "unknown-1", confirm)).await {
+            Err(ClientError::Api { code, message, .. }) => {
+                assert_eq!(code, codes::INVALID_STATE);
+                assert!(message.contains("unknown"), "{message}");
+            }
+            other => panic!("expected invalid_state, got {other:?}"),
+        }
+    }
+    assert_eq!(client.list_operations().await.unwrap().operations.len(), before);
+}
+
+/// An agent without the route answers 404: the CLI names the cause.
+#[tokio::test]
+async fn accept_observed_against_an_older_agent_says_upgrade() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("old-agent.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        let health = serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "supported_protocols": [PROTOCOL_VERSION],
+            "daemon_version": "0.1.0-old", "host": "old-host", "pid": 1,
+            "started_at": "2026-11-01T00:00:00Z"
+        })
+        .to_string();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let (status, body) = if buf[..n].starts_with(b"GET /v1/health ") {
+                ("200 OK", health.clone())
+            } else {
+                ("404 Not Found", String::new())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
+        .arg("--socket")
+        .arg(&socket)
+        .args(["intent", "coder", "--accept-observed"])
+        .output()
+        .await
+        .expect("run llmctl-next");
+    server.abort();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not supported by this agent"), "{stderr}");
+}
