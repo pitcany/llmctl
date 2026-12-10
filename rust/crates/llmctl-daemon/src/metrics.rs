@@ -151,8 +151,37 @@ pub fn parse_vllm_metrics(body: &str) -> llmctl_core::advise::EngineSample {
         preemptions: sum(&["vllm:num_preemptions_total"]),
         spec_accepted: sum(&["vllm:spec_decode_num_accepted_tokens_total"]),
         spec_draft: sum(&["vllm:spec_decode_num_draft_tokens_total"]),
+        kv_pool_tokens: info_label(body, "vllm:cache_config_info", "kv_cache_size_tokens"),
+        kv_max_concurrency: info_label(body, "vllm:cache_config_info", "kv_cache_max_concurrency"),
+        gpu_mem_util: info_label(body, "vllm:cache_config_info", "gpu_memory_utilization"),
         gpus: Vec::new(),
     }
+}
+
+/// A numeric label of an info metric (`name{k="v",...} 1`). `None` unless exactly one
+/// sample line carries it with a finite non-negative value: fail closed.
+fn info_label(body: &str, metric_name: &str, label: &str) -> Option<f64> {
+    let mut found = None;
+    for line in body.lines().map(str::trim) {
+        let Some(labels) = line.strip_prefix(metric_name).and_then(|r| r.strip_prefix('{')) else {
+            continue;
+        };
+        let (labels, _) = labels.split_once('}')?;
+        let key = format!("{label}=\"");
+        let value = labels
+            .split(',')
+            .find_map(|kv| kv.trim().strip_prefix(key.as_str()))
+            .and_then(|v| v.strip_suffix('"'))
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        if value.is_some() {
+            if found.is_some() {
+                return None;
+            }
+            found = value;
+        }
+    }
+    found
 }
 
 /// RFC 3986 percent-encoding for a single query parameter value.
@@ -1124,5 +1153,8 @@ mod real_vllm_capture {
         assert!(close(s.preemptions, 0.0));
         assert!(close(s.spec_accepted, 4.375729e6));
         assert!(close(s.spec_draft, 6.802071e6));
+        assert!(close(s.kv_pool_tokens, 347430.0));
+        assert!(close(s.kv_max_concurrency, 2.6506849315068495));
+        assert!(close(s.gpu_mem_util, 0.95));
     }
 }

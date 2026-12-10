@@ -105,7 +105,8 @@ Rules:
 | id | fires when | suggests |
 |---|---|---|
 | `under_driven` | tokens flowed, but the engine was busy in fewer than half of the samples (or mean running requests < 1.5) with KV cache use under 30% | outside llmctl: raise client concurrency or speed up the upstream stage |
-| `vram_overreserved` | KV cache use p95 < 20% while the workload's cards hold at least 85% of their memory | lower `--gpu-memory-utilization` in the launch profile, then `llmctl vram --measure W` |
+| `vram_overreserved` | KV cache use p95 < 20% while the workload's cards hold at least 85% of their memory, and the engine reports a KV pool of at least 1.5× its max context (vLLM `cache_config_info`) | shrink only the KV share, in small steps: the pool must keep ≥ 1× max context or the engine refuses to start, and each card needs ≥ 1 GiB free for transient allocations |
+| `vram_headroom` | a card has under 1 GiB free | move a co-located model off the card or lower the engine's reservation; an engine's next transient allocation can OOM |
 | `util_misleading` | nvidia-smi shows more than 90% utilization while 0 requests run in most samples (tensor-parallel spin) | no action; judge load by running requests and tok/s |
 | `intent_drift` | recorded intent and the observed process disagree (what makes `health` fail) | `llmctl intent W --accept-observed`, or the verb that restores the intent |
 | `swap_thrash` | at least 4 back-and-forth runs between workloads sharing a GPU within 24 h | outside llmctl: a minimum hold time in the switch caller, or co-location |

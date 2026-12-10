@@ -58,6 +58,12 @@ pub struct EngineSample {
     pub preemptions: Option<f64>,
     pub spec_accepted: Option<f64>,
     pub spec_draft: Option<f64>,
+    /// KV pool capacity in tokens (vLLM `cache_config_info` label `kv_cache_size_tokens`).
+    pub kv_pool_tokens: Option<f64>,
+    /// Pool ÷ max context: how many full-length sequences fit (`kv_cache_max_concurrency`).
+    pub kv_max_concurrency: Option<f64>,
+    /// The launch flag `--gpu-memory-utilization` as the engine reports it.
+    pub gpu_mem_util: Option<f64>,
     /// Cards the workload holds (from the inventory at sample time).
     pub gpus: Vec<u32>,
 }
@@ -394,9 +400,13 @@ pub fn advise(input: &AdviseInput) -> Vec<Finding> {
             }
         }
 
-        // vram_overreserved: the KV pool is mostly empty while the cards are full.
-        if let (Some(kv95), Some(mem)) = (p95(&st.kv), Stats::mean(&st.mem_fraction)) {
-            if st.n >= MIN_SAMPLES && kv95 < OVERRESERVED_KV_P95 && mem >= OVERRESERVED_MEM_FRACTION {
+        // vram_overreserved: the KV pool is mostly empty while the cards are full. Only the KV
+        // share can shrink (weights and CUDA graphs are fixed), and the pool must keep at least one
+        // max-context sequence: 2026-12-10, 0.95 -> 0.78 left 0.46 GiB of KV and vLLM refused to start.
+        let cache = rows.last().map(|r| &r.data);
+        let conc = cache.and_then(|c| c.kv_max_concurrency);
+        if let (Some(kv95), Some(mem), Some(conc)) = (p95(&st.kv), Stats::mean(&st.mem_fraction), conc) {
+            if st.n >= MIN_SAMPLES && kv95 < OVERRESERVED_KV_P95 && mem >= OVERRESERVED_MEM_FRACTION && conc >= 1.5 {
                 let mut evidence = vec![
                     format!("KV cache use p95 {:.0}% over {} samples ({window_text})", kv95 * 100.0, st.n),
                     format!(
@@ -405,6 +415,16 @@ pub fn advise(input: &AdviseInput) -> Vec<Finding> {
                         mem * 100.0
                     ),
                 ];
+                let pool = cache.and_then(|c| c.kv_pool_tokens);
+                let max_ctx = pool.map(|p| p / conc);
+                evidence.push(format!(
+                    "KV pool {} tokens = {:.2}× the max context{}{}: at most {:.0}% of the pool (not of VRAM) can go while one full-length sequence still fits",
+                    pool.map(|p| format!("{p:.0}")).unwrap_or_else(|| "?".into()),
+                    conc,
+                    max_ctx.map(|m| format!(" ({m:.0} tokens)")).unwrap_or_default(),
+                    cache.and_then(|c| c.gpu_mem_util).map(|u| format!(", launched at gpu-memory-utilization {u}")).unwrap_or_default(),
+                    (1.0 - 1.0 / conc) * 100.0
+                ));
                 if let Some(rec) = input.vram.get(*w) {
                     evidence.push(format!(
                         "measured hold: {}",
@@ -421,8 +441,10 @@ pub fn advise(input: &AdviseInput) -> Vec<Finding> {
                     title: format!("{w} reserves far more KV cache than it uses: VRAM is reclaimable for co-location"),
                     evidence,
                     suggestion: format!(
-                        "outside llmctl: the launch profile owner — lower --gpu-memory-utilization for {w}, \
-                         then `llmctl vram --measure {w}` to record the new hold"
+                        "outside llmctl: the launch profile owner — shrink only the KV share of {w}: lower \
+                         --gpu-memory-utilization in small steps, check after each start that the pool still holds \
+                         ≥ 1× max context (the engine refuses to start below it), leave ≥ 1 GiB free per card for \
+                         transient allocations, then `llmctl vram --measure {w}`"
                     ),
                     confidence: conf,
                 });
@@ -710,6 +732,9 @@ mod tests {
                     prefix_queries: Some(1000.0 * i as f64),
                     gen_tokens: Some(1_000_000.0 + 108.0 * 60.0 * i as f64),
                     e2e_count: Some(500.0 + 6.0 * i as f64),
+                    kv_pool_tokens: Some(347430.0),
+                    kv_max_concurrency: Some(2.6506849315068495),
+                    gpu_mem_util: Some(0.95),
                     gpus: vec![0, 1],
                     ..Default::default()
                 },
@@ -743,6 +768,22 @@ mod tests {
         let v = find(&f, "vram_overreserved").expect("vram_overreserved");
         assert!(v.evidence[0].contains("p95 5%"), "{:?}", v.evidence);
         assert!(v.suggestion.contains("llmctl vram --measure qwen4-35b"));
+        assert!(v.evidence[2].contains("347430 tokens = 2.65× the max context (131072 tokens)"), "{:?}", v.evidence);
+        assert!(v.evidence[2].contains("at most 62% of the pool"), "{:?}", v.evidence);
+        assert!(v.suggestion.contains("≥ 1× max context"));
+    }
+
+    #[test]
+    fn overreserved_needs_a_pool_with_room_for_more_than_one_full_sequence() {
+        let mut input = live();
+        for r in &mut input.engine {
+            r.data.kv_max_concurrency = Some(1.2);
+        }
+        assert!(find(&advise(&input), "vram_overreserved").is_none());
+        for r in &mut input.engine {
+            r.data.kv_max_concurrency = None; // an engine that does not say: no advice to shrink
+        }
+        assert!(find(&advise(&input), "vram_overreserved").is_none());
     }
 
     #[test]
