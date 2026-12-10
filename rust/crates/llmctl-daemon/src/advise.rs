@@ -173,7 +173,8 @@ async fn advise_route(
         .collect();
     input.runs = ops
         .iter()
-        .filter(|o| o.kind == OpKind::Run && !active(o.status))
+        // Succeeded only: acknowledging a failed run bumps `updated_at` hours later.
+        .filter(|o| o.kind == OpKind::Run && o.status == OpStatus::Succeeded)
         .map(|o| RunRecord { workload: o.workload.to_string(), started: o.created_at, finished: o.updated_at })
         .collect();
 
@@ -199,4 +200,92 @@ async fn advise_route(
         samples,
         findings: llmctl_core::advise::advise(&input),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// A loopback vLLM stand-in: counts `/metrics` hits.
+    async fn fake_vllm(hits: Arc<AtomicUsize>) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let hits = hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let Ok(n) = sock.read(&mut buf).await else { return };
+                    if String::from_utf8_lossy(&buf[..n]).starts_with("GET /metrics ") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let body = "vllm:num_requests_running{model_name=\"m\"} 1\nvllm:generation_tokens_total{model_name=\"m\"} 4096\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (port, server)
+    }
+
+    #[tokio::test]
+    async fn sampler_scrapes_only_verified_vllm_and_leaves_the_journal_empty() {
+        let (served_hits, idle_hits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (served_port, s1) = fake_vllm(served_hits.clone()).await;
+        let (idle_port, s2) = fake_vllm(idle_hits.clone()).await;
+        let wl = |name: &str, port: u16, gpu: u32| {
+            serde_json::json!({
+                "name": name, "engine": "fake", "engine_kind": "vllm", "model": format!("org/{name}"),
+                "gpus": [{"host": "ws", "index": gpu}], "port": port,
+                "unit": {"scope": "user", "name": format!("{name}.service")},
+                "authority": {"kind": "systemd_unit", "scope": "user", "unit": format!("{name}.service")},
+                "ownership": {"kind": "external"}
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let inv = serde_json::json!({"inventory": {
+            "host": "ws", "platform": "linux",
+            "gpus": [{"host": "ws", "index": 0}, {"host": "ws", "index": 1}],
+            "workloads": [wl("served", served_port, 0), wl("idle", idle_port, 1)],
+            "stores": [], "revision": 1
+        }});
+        std::fs::write(dir.path().join("inventory.json"), inv.to_string()).unwrap();
+        let state = AppState::open(crate::app::DevPaths::new(dir.path(), None), None).await.unwrap();
+        let inv = state.ops.inventory().await;
+        let def = inv.workload(&llmctl_core::WorkloadName::new("served").unwrap()).unwrap();
+        state
+            .ops
+            .engine()
+            .apply(crate::engine::Effect::StartUnit {
+                workload: def.name.clone(),
+                unit: def.unit.clone(),
+                model: def.model.clone(),
+                gpus: def.gpus.clone(),
+            })
+            .await
+            .unwrap();
+
+        sample(&state).await;
+
+        let rows = state.ops.db().samples_since(Utc::now() - Duration::minutes(1)).await.unwrap();
+        assert_eq!(rows.iter().map(|r| r.workload.as_str()).collect::<Vec<_>>(), ["served", ""]);
+        assert_eq!(rows[0].ts, rows[1].ts, "one tick, one timestamp");
+        let s: EngineSample = serde_json::from_str(&rows[0].payload).unwrap();
+        assert_eq!((s.running, s.gen_tokens, s.gpus), (Some(1.0), Some(4096.0), vec![0]));
+        let h: HostSample = serde_json::from_str(&rows[1].payload).unwrap();
+        assert!(h.gpus.is_empty(), "a fake engine never runs nvidia-smi");
+        assert_eq!((served_hits.load(Ordering::SeqCst), idle_hits.load(Ordering::SeqCst)), (1, 0));
+        assert!(state.ops.db().list_ops(50).await.unwrap().is_empty());
+        assert!(state.ops.db().list_findings(None, 50, false).await.unwrap().is_empty());
+        s1.abort();
+        s2.abort();
+    }
 }

@@ -198,7 +198,8 @@ struct Stats {
     kv: Vec<f64>,
     gen_tokens: f64,
     gen_secs: f64,
-    requests: f64,
+    /// `None` when the engine exports no request counter.
+    requests: Option<f64>,
     prefix_hits: f64,
     prefix_queries: f64,
     energy_j: f64,
@@ -293,7 +294,7 @@ fn stats_for(
             }
         }
         if let Some(c) = delta(a.data.e2e_count, b.data.e2e_count) {
-            st.requests += c;
+            *st.requests.get_or_insert(0.0) += c;
         }
         if let (Some(h), Some(q)) = (
             delta(a.data.prefix_hits, b.data.prefix_hits),
@@ -343,8 +344,10 @@ pub fn advise(input: &AdviseInput) -> Vec<Finding> {
             {
                 let mut evidence = vec![
                     format!(
-                        "{tok_s:.0} gen tok/s and {:.1} req/min over {:.0} s of samples ({window_text})",
-                        st.requests / st.gen_secs * 60.0,
+                        "{tok_s:.0} gen tok/s{} over {:.0} s of samples ({window_text})",
+                        st.requests
+                            .map(|r| format!(" and {:.1} req/min", r / st.gen_secs * 60.0))
+                            .unwrap_or_default(),
                         st.gen_secs
                     ),
                     format!(
@@ -519,12 +522,19 @@ pub fn advise(input: &AdviseInput) -> Vec<Finding> {
     let mut dead_s = 0.0f64;
     let mut involved: BTreeSet<&str> = BTreeSet::new();
     let mut shared: BTreeSet<u32> = BTreeSet::new();
-    for pair in runs.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        let (Some(ga), Some(gb)) = (gpus_of.get(a.workload.as_str()), gpus_of.get(b.workload.as_str())) else {
+    for (i, b) in runs.iter().enumerate() {
+        let Some(gb) = gpus_of.get(b.workload.as_str()) else {
             continue;
         };
-        if a.workload == b.workload || ga.is_disjoint(gb) {
+        // Compare with the latest earlier run on a shared card, so a run
+        // elsewhere (a CPU service restart) between A and B hides nothing.
+        let Some((a, ga)) = runs[..i].iter().rev().find_map(|a| {
+            let ga = gpus_of.get(a.workload.as_str())?;
+            (!ga.is_disjoint(gb)).then_some((a, ga))
+        }) else {
+            continue;
+        };
+        if a.workload == b.workload {
             continue;
         }
         switches += 1;
@@ -810,6 +820,8 @@ mod tests {
             WorkloadFacts { gpus: vec![2], ..facts("c", None, None) },
         ];
         input.runs = (0..6).map(|i| run(if i % 2 == 0 { "a" } else { "b" }, i * 60, 180)).collect();
+        // A run on another card between each switch does not hide it.
+        input.runs.extend((0..5).map(|i| run("c", i * 60 + 30, 10)));
         let f = advise(&input);
         let s = find(&f, "swap_thrash").expect("thrash");
         assert!(s.evidence[0].starts_with("5 switches between workloads sharing gpus 0,1"), "{:?}", s.evidence);
