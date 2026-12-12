@@ -378,3 +378,20 @@ def test_dtype_and_trust_remote_code_reach_the_env(
         assert line in body.splitlines()
     for key in absent:
         assert key not in body
+
+
+def test_preset_gpus_win_and_are_checked() -> None:
+    from llmctl.presets.schema import Model, PresetSchemaError
+    from llmctl.services.preset_loader import model_to_launch_spec
+
+    base = dict(
+        alias="awq", served_name="awq", model_id="/m", quantization="awq",
+        vllm_quantization_flag="awq", tensor_parallel_size=1, max_model_len=4096,
+    )
+    spec = model_to_launch_spec(Model(**base, gpus=(1,)), VLLMDefaultsConfig(gpus="0"))
+    assert spec.gpus == "1"
+    assert model_to_launch_spec(Model(**base)).gpus == "0"
+    with pytest.raises(PresetSchemaError):
+        Model(**base, gpus=(0, 1))
+    with pytest.raises(PresetSchemaError):
+        Model(**base, gpus=(-1,))

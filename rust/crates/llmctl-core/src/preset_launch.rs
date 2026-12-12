@@ -33,6 +33,7 @@ pub const PRESET_FIELDS: &[&str] = &[
     "quantization",
     "vllm_quantization_flag",
     "tensor_parallel_size",
+    "gpus",
     "max_model_len",
     "family",
     "param_count_b",
@@ -66,6 +67,10 @@ pub struct Preset {
     pub quantization: String,
     pub vllm_quantization_flag: String,
     pub tensor_parallel_size: i64,
+    /// Physical GPU indexes this preset runs on (`CUDA_VISIBLE_DEVICES`),
+    /// one per tensor-parallel rank. Absent → the workload's first cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpus: Option<Vec<u32>>,
     pub max_model_len: i64,
     #[serde(default)]
     pub family: Option<String>,
@@ -168,6 +173,17 @@ impl Preset {
                 "tensor_parallel_size must be in 1..8; got {}",
                 self.tensor_parallel_size
             ));
+        }
+        if let Some(g) = &self.gpus {
+            let mut seen = g.clone();
+            seen.sort_unstable();
+            seen.dedup();
+            if g.len() as i64 != self.tensor_parallel_size || seen.len() != g.len() {
+                return Err(format!(
+                    "gpus must list {} distinct GPU index(es), one per tensor-parallel rank; got {g:?}",
+                    self.tensor_parallel_size
+                ));
+            }
         }
         if let Some(u) = self.gpu_memory_utilization {
             if !(u > 0.0 && u <= 1.0) {
@@ -341,10 +357,11 @@ pub fn launch_spec(p: &Preset, d: &VllmDefaults, port_override: Option<i64>) -> 
         model: p.model_id.clone(),
         served_name: p.served_name.clone(),
         tensor_parallel: p.tensor_parallel_size,
-        gpus: d
+        gpus: p
             .gpus
-            .clone()
-            .filter(|g| !g.is_empty())
+            .as_ref()
+            .map(|g| g.iter().map(u32::to_string).collect::<Vec<_>>().join(","))
+            .or_else(|| d.gpus.clone().filter(|g| !g.is_empty()))
             .unwrap_or_else(|| gpus_for(p.tensor_parallel_size)),
         port: port_override.unwrap_or(d.port),
         host: p.host.clone().filter(|h| !h.is_empty()).unwrap_or_else(|| d.host.clone()),

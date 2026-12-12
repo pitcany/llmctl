@@ -102,8 +102,8 @@ def model_to_launch_spec(
       come from the preset; the launch posture demands they be
       explicit.
     * ``tensor_parallel`` — preset's ``tensor_parallel_size`` wins.
-    * ``gpus`` — preset has no ``gpus`` field; ``defaults.gpus`` wins, and
-      when that is unset the first ``tensor_parallel_size`` cards are used.
+    * ``gpus`` — the preset's ``gpus`` wins; then ``defaults.gpus``; when
+      both are unset the first ``tensor_parallel_size`` cards are used.
     * ``port`` — ``port_override`` (e.g. the managed-unit's
       ``default_port``) wins, then ``defaults.port``; the preset's
       own ``port`` is treated as a stale template default and ignored.
@@ -148,7 +148,11 @@ def model_to_launch_spec(
         model=model.model_id,
         served_name=model.served_name,
         tensor_parallel=model.tensor_parallel_size,
-        gpus=defaults.gpus or gpus_for(model.tensor_parallel_size),
+        gpus=(
+            ",".join(str(g) for g in model.gpus)
+            if model.gpus
+            else defaults.gpus or gpus_for(model.tensor_parallel_size)
+        ),
         port=port,
         host=model.host or defaults.host,
         max_model_len=model.max_model_len,
