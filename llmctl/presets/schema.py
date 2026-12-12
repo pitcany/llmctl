@@ -172,7 +172,9 @@ class Model(BaseModel):
     @model_validator(mode="after")
     def _validate_gpus(self) -> Model:
         if self.gpus is not None and (
-            len(self.gpus) != self.tensor_parallel_size or len(set(self.gpus)) != len(self.gpus)
+            len(self.gpus) != self.tensor_parallel_size
+            or len(set(self.gpus)) != len(self.gpus)
+            or any(g < 0 or g > 0xFFFFFFFF for g in self.gpus)  # Rust reads u32
         ):
             raise ValueError(
                 f"gpus must list {self.tensor_parallel_size} distinct GPU index(es), "

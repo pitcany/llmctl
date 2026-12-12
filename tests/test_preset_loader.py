@@ -393,3 +393,5 @@ def test_preset_gpus_win_and_are_checked() -> None:
     assert model_to_launch_spec(Model(**base)).gpus == "0"
     with pytest.raises(PresetSchemaError):
         Model(**base, gpus=(0, 1))
+    with pytest.raises(PresetSchemaError):
+        Model(**base, gpus=(-1,))
