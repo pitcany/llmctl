@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from llmctl.presets.paths import validate_alias
 
@@ -30,6 +30,9 @@ class Model(BaseModel):
     quantization: str
     vllm_quantization_flag: str
     tensor_parallel_size: int
+    #: Physical GPU indexes (CUDA_VISIBLE_DEVICES), one per tensor-parallel
+    #: rank. None uses the workload's (or settings') first cards.
+    gpus: tuple[int, ...] | None = None
     max_model_len: int
 
     family: str | None = None
@@ -165,6 +168,17 @@ class Model(BaseModel):
             except ValueError as exc:
                 raise PresetSchemaError(str(exc)) from exc
         return value
+
+    @model_validator(mode="after")
+    def _validate_gpus(self) -> Model:
+        if self.gpus is not None and (
+            len(self.gpus) != self.tensor_parallel_size or len(set(self.gpus)) != len(self.gpus)
+        ):
+            raise ValueError(
+                f"gpus must list {self.tensor_parallel_size} distinct GPU index(es), "
+                f"one per tensor-parallel rank; got {list(self.gpus)}"
+            )
+        return self
 
     @field_validator("quantization")
     @classmethod

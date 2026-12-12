@@ -346,7 +346,15 @@ fn env_matches(active: &str, rendered: &str) -> bool {
 /// Render a preset with the selected workload's port and assigned GPUs.
 pub fn render_for(p: &Preset, def: &WorkloadDefinition) -> Result<String, PresetsError> {
     let mut defaults = vllm_defaults()?;
-    if !def.gpus.is_empty() {
+    if let (Some(want), false) = (&p.gpus, def.gpus.is_empty()) {
+        if let Some(g) = want.iter().find(|g| !def.gpus.iter().any(|a| a.index == **g)) {
+            return Err(PresetsError::Refused(format!(
+                "preset {} asks for GPU {g} but {} is assigned GPU(s) {}",
+                p.alias, def.name,
+                def.gpus.iter().map(|a| a.index.to_string()).collect::<Vec<_>>().join(","),
+            )));
+        }
+    } else if !def.gpus.is_empty() {
         let tp = p.tensor_parallel_size as usize;
         if tp > def.gpus.len() {
             return Err(PresetsError::Refused(format!(
@@ -800,11 +808,20 @@ mod tests {
     use super::*;
 
     fn render_gpu_fixture(cards: &[u32], tp: i64) -> Result<String, PresetsError> {
-        let preset = serde_json::from_value(serde_json::json!({
+        render_gpu_fixture_with(cards, tp, None)
+    }
+
+    fn render_gpu_fixture_with(cards: &[u32], tp: i64, pinned: Option<&[u32]>) -> Result<String, PresetsError> {
+        let mut preset = serde_json::json!({
             "alias": "awq", "served_name": "awq", "model_id": "/models/awq",
             "quantization": "awq", "vllm_quantization_flag": "compressed-tensors",
             "tensor_parallel_size": tp, "max_model_len": 131072, "python_root": "/opt/vllm",
-        })).unwrap();
+        });
+        if let Some(g) = pinned {
+            preset["gpus"] = serde_json::json!(g);
+        }
+        let preset: pl::Preset = serde_json::from_value(preset).unwrap();
+        preset.validate().map_err(PresetsError::Invalid)?;
         let gpus: Vec<_> = cards.iter()
             .map(|index| serde_json::json!({"host": "workstation", "index": index}))
             .collect();
@@ -815,6 +832,17 @@ mod tests {
             "authority": {"kind": "systemd_unit", "scope": "user", "unit": "vllm-engine2.service"},
         })).unwrap();
         render_for(&preset, &workload)
+    }
+
+    #[test]
+    fn preset_gpus_pick_cards_within_the_workload() {
+        let r = render_gpu_fixture_with(&[0, 1], 1, Some(&[1])).unwrap();
+        assert!(r.lines().any(|l| l == "CUDA_VISIBLE_DEVICES=1"), "{r}");
+        let r = render_gpu_fixture_with(&[0, 1], 2, Some(&[1, 0])).unwrap();
+        assert!(r.lines().any(|l| l == "CUDA_VISIBLE_DEVICES=1,0"), "{r}");
+        assert!(matches!(render_gpu_fixture_with(&[0], 1, Some(&[1])), Err(PresetsError::Refused(_))));
+        assert!(matches!(render_gpu_fixture_with(&[0, 1], 2, Some(&[1])), Err(PresetsError::Invalid(_))));
+        assert!(matches!(render_gpu_fixture_with(&[0, 1], 2, Some(&[1, 1])), Err(PresetsError::Invalid(_))));
     }
 
     #[test]
