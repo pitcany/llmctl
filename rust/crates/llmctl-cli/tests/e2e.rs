@@ -1280,7 +1280,7 @@ fn cli_logs_is_an_explicit_capability_error_on_the_fake_engine() {
     assert_eq!(out.status.code(), Some(5));
 
     let out = cli(&d.socket, &["logs", "coder", "-n", "0"]);
-    assert_eq!(out.status.code(), Some(6));
+    assert_eq!(out.status.code(), Some(4));
 }
 
 #[test]

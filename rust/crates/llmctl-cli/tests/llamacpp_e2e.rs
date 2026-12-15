@@ -592,7 +592,7 @@ fn serve_verb_loads_and_unloads_a_router_model() {
     assert!(text.contains("decision: load — fits"), "{text}");
     assert_eq!(s.stand.state("small"), "unloaded", "a dry run loads nothing");
 
-    // The fit says no: the router decision `refuse` is exit 4 here (1 on the old verb).
+    // The fit says no: the router decision `refuse` is exit 4, as on the old verb.
     cli(sock, &["llamacpp", "need", "router", "big", "--mib", "0=40000"]);
     let (c, text) = code(&["serve", "big"]);
     assert_eq!(c, Some(4), "{text}");

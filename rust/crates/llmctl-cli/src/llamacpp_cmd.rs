@@ -283,7 +283,7 @@ async fn edit(
             println!("  INVALID: {v}");
         }
         if !plan.validation.is_empty() {
-            return Ok(1);
+            return Ok(4);
         }
         if !plan.bytes_changed {
             println!("  the file already says this; nothing to write");
@@ -345,7 +345,7 @@ pub async fn cmd_llamacpp(cli: &Cli, cmd: LlamacppCmd) -> Result<u8, CliError> {
                 if r.argv_problems.is_empty() && r.validation.is_empty() {
                     println!("save: add --confirm {d}");
                 } else {
-                    return Ok(1);
+                    return Ok(4);
                 }
             } else {
                 return Ok(1);
@@ -370,7 +370,7 @@ pub async fn cmd_llamacpp(cli: &Cli, cmd: LlamacppCmd) -> Result<u8, CliError> {
             evict,
             force,
             key,
-        } => load(cli, workload, model, false, dry_run, wait, evict, force, key, 1).await,
+        } => load(cli, workload, model, false, dry_run, wait, evict, force, key).await,
         LlamacppCmd::Unload {
             workload,
             model,
@@ -378,7 +378,7 @@ pub async fn cmd_llamacpp(cli: &Cli, cmd: LlamacppCmd) -> Result<u8, CliError> {
             wait,
             force,
             key,
-        } => load(cli, workload, model, true, dry_run, wait, false, force, key, 1).await,
+        } => load(cli, workload, model, true, dry_run, wait, false, force, key).await,
         LlamacppCmd::Set {
             workload,
             model,
@@ -613,7 +613,7 @@ async fn lane_write(
             println!("  INVALID: {v}");
         }
         if !plan.validation.is_empty() {
-            return Ok(1);
+            return Ok(4);
         }
         println!("apply: add --confirm {}", plan.plan_digest);
         return Ok(0);
@@ -633,8 +633,8 @@ async fn lane_write(
     watch_and_report(&client, &op.id, std::time::Duration::from_secs(5 * 60)).await
 }
 
-/// `llamacpp load` / `unload`. `refuse_code` is the exit code of a
-/// `refuse` decision: 1 for the old verbs, 4 for `serve` / `unserve`.
+/// `llamacpp load` / `unload`, and `serve` / `unserve` on a router.
+/// A `refuse` decision exits 4, as every refusal does.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn load(
     cli: &Cli,
@@ -646,7 +646,6 @@ pub(crate) async fn load(
     evict: bool,
     force: bool,
     key: Option<String>,
-    refuse_code: u8,
 ) -> Result<u8, CliError> {
     let client = connect(cli)?;
     ensure_protocol(&client).await?;
@@ -676,7 +675,7 @@ pub(crate) async fn load(
         println!("  hook: {h}");
     }
     match r.decision.as_str() {
-        "refuse" => return Ok(refuse_code),
+        "refuse" => return Ok(4),
         "already_loaded" | "not_loaded" => return Ok(0),
         _ => {}
     }

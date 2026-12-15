@@ -186,12 +186,12 @@ fn catalog_import_verbs_scan_and_export() {
     let (code, _, err) = cli(&a, &["model", "add", "mylocal", "--engine", "vllm", "--path", "/x/y"]);
     assert_eq!(code, 4, "same engine and name: {err}");
     let (code, _, err) = cli(&a, &["model", "add", "x", "--engine", "tensorrt", "--source", "a"]);
-    assert_eq!(code, 6, "{err}");
+    assert_eq!(code, 4, "{err}");
     let edited = json(&a, &["model", "edit", "mylocal", "--set", "quantization=fp8", "--unset", "max_context", "--json"]);
     assert!(edited["model"]["extra"].get("max_context").is_none());
     assert_eq!(edited["model"]["extra"]["quantization"], "fp8");
     let (code, _, err) = cli(&a, &["model", "edit", "mylocal", "--set", "bogus=1"]);
-    assert_eq!(code, 6, "{err}");
+    assert_eq!(code, 4, "{err}");
     let (code, _, err) = cli(&a, &["model", "edit", "nope", "--set", "notes=x"]);
     assert_eq!(code, 5, "{err}");
     let (code, out, err) = cli(&a, &["model", "disable", "mylocal"]);

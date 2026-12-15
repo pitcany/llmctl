@@ -115,11 +115,11 @@ fn enroll_an_unadoptable_record_and_change_authority_by_verb() {
 
     // 2. Refusals: the name is taken; no port; a vendor app on Linux.
     let (code, text) = cli(&a, &enroll);
-    assert_eq!(code, 6, "{text}");
+    assert_eq!(code, 4, "{text}");
     let (code, text) = cli(&a, &["enroll", "x", "--observe", "http://h/v1", "--engine-kind", "vllm", "--model", "m", "--engine", "fake"]);
-    assert!(code == 6 && text.contains("names no port"), "{text}");
+    assert!(code == 4 && text.contains("names no port"), "{text}");
     let (code, text) = cli(&a, &["enroll", "app", "--start", "/usr/bin/open -a App", "--stop", "/usr/bin/osascript -e quit", "--port", "9200", "--engine-kind", "ollama", "--model", "m", "--engine", "fake"]);
-    assert!(code == 6 && text.contains("launchd adapter only"), "{text}");
+    assert!(code == 4 && text.contains("launchd adapter only"), "{text}");
 
     // 3. Authority: coder becomes observe-only, then a unit again.
     let (code, text) = cli(&a, &["authority", "coder", "--observe", "http://127.0.0.1:8100"]);
@@ -128,13 +128,13 @@ fn enroll_an_unadoptable_record_and_change_authority_by_verb() {
     let t = token(&text);
     //    A token made before the inventory moved is refused.
     let (code, text) = cli(&a, &["authority", "coder", "--observe", "http://127.0.0.1:8100", "--confirm", "sha256:stale"]);
-    assert_eq!(code, 6, "{text}");
+    assert_eq!(code, 4, "{text}");
     let (code, text) = cli(&a, &["authority", "coder", "--observe", "http://127.0.0.1:8100", "--confirm", &t]);
     assert_eq!(code, 0, "{text}");
     let (code, text) = cli(&a, &["run", "coder", "--dry-run"]);
     assert_ne!(code, 0, "observe-only now: {text}");
     let (code, text) = cli(&a, &["authority", "coder", "--observe", "http://127.0.0.1:9999"]);
-    assert!(code == 6 && text.contains("not the record's port"), "{text}");
+    assert!(code == 4 && text.contains("not the record's port"), "{text}");
     let (code, text) = cli(&a, &["authority", "coder", "--systemd-unit", "llmctl-next-fake-coder.service"]);
     assert_eq!(code, 0, "{text}");
     let t = token(&text);
@@ -145,7 +145,7 @@ fn enroll_an_unadoptable_record_and_change_authority_by_verb() {
 
     // 4. An adopted workload keeps the unit adoption pinned.
     let (code, text) = cli(&a, &["authority", "big", "--observe", "http://127.0.0.1:8102"]);
-    assert!(code == 6 && text.contains("release big"), "{text}");
+    assert!(code == 4 && text.contains("release big"), "{text}");
     let (code, text) = cli(&a, &["authority", "nope", "--observe", "http://127.0.0.1:1"]);
     assert_eq!(code, 5, "{text}");
 }

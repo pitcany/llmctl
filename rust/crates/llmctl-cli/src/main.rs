@@ -848,41 +848,6 @@ enum InstallCmd {
     Plan { name: String },
 }
 
-fn exit_code_for_client_error(e: &ClientError) -> u8 {
-    match e {
-        ClientError::Unreachable { .. } => 3,
-        ClientError::Api { code, .. } => match code.as_str() {
-            codes::UNKNOWN_WORKLOAD | codes::UNKNOWN_OPERATION => 5,
-            llmctl_client::catalog::codes::UNKNOWN_PRESET
-            | llmctl_client::catalog::codes::UNKNOWN_MODEL => 5,
-            llmctl_client::catalog::codes::PRESET_REFUSED
-            | llmctl_client::catalog::codes::PRESET_DRIFT
-            | llmctl_client::catalog::codes::CATALOG_REFUSED => 4,
-            codes::LOAD_REFUSED => 4,
-            codes::INVALID_REQUEST | codes::PROTOCOL_MISMATCH => 6,
-            codes::STALE_PLAN
-            | codes::OVERLAPPING_OPERATION
-            | codes::IDEMPOTENCY_CONFLICT
-            | codes::BLOCKED_NEEDS_ATTENTION
-            | codes::INVALID_STATE
-            | codes::DEFINITION_DRIFT
-            | codes::GPU_OCCUPIED
-            | codes::GPU_PROBE_FAILED
-            | codes::STALE_ADOPTION
-            | codes::ADOPTION_REFUSED
-            | codes::ADOPTION_UNVERIFIED
-            | codes::OWNERSHIP_REFUSED
-            | codes::UPGRADE_REFUSED
-            | codes::HOST_LOCK_BUSY
-            | codes::LANE_LEASED
-            | codes::REQUESTS_IN_FLIGHT
-            | codes::UNSUPPORTED => 4,
-            _ => 1,
-        },
-        ClientError::Disconnected(_) | ClientError::BadResponse(_) => 1,
-    }
-}
-
 fn socket_path(cli: &Cli) -> PathBuf {
     if let Some(s) = &cli.socket {
         return s.clone();
@@ -974,7 +939,7 @@ async fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: {e}");
             let code = match &e {
-                CliError::Client(c) => exit_code_for_client_error(c),
+                CliError::Client(c) => serve_cmd::exit_code(c),
                 CliError::Daemon(_) => 1,
             };
             if let CliError::Client(ClientError::Unreachable { path, .. }) = &e {
@@ -3258,7 +3223,7 @@ async fn cmd_lanes(cli: &Cli, cmd: LanesCmd) -> Result<u8, CliError> {
         }
         if !p.validation.is_empty() {
             println!("  REFUSED by validation: {}", p.validation.join("; "));
-            return Ok(1);
+            return Ok(4);
         }
         if p.reload_restarts.is_empty() {
             println!("  reload restarts: nothing running");

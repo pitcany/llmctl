@@ -196,7 +196,7 @@ fn presets_list_run_sync_edit_new_and_settle() {
     assert!(out.contains("VLLM_MAX_SEQS: file 4 | preset 8"), "{out}");
     //    An invalid edit never reaches the file.
     let (code, _, err) = cli(&a, &["preset", "edit", "alpha", "--set", "gpu_memory_utilization=1.5"]);
-    assert_eq!(code, 6, "{err}");
+    assert_eq!(code, 4, "{err}");
     assert_eq!(read(&a.root.join("presets/alpha.yaml")), yaml);
     let (code, _, err) = cli(&a, &["preset", "edit", "alpha", "--set", "alias=other"]);
     assert_ne!(code, 0, "{err}");
@@ -235,7 +235,7 @@ fn presets_list_run_sync_edit_new_and_settle() {
     let (code, _, err) = cli(&a, &["preset", "new", "beta", "--from", "alpha"]);
     assert_eq!(code, 4, "exists: {err}");
     let (code, _, err) = cli(&a, &["preset", "new", "gamma", "--set", "alias=gamma"]);
-    assert_eq!(code, 6, "missing required keys: {err}");
+    assert_eq!(code, 4, "missing required keys: {err}");
     let show = json(&a, &["preset", "show", "beta", "--json"]);
     assert!(show["rendered_env"].as_str().unwrap().contains("VLLM_SERVED_NAME=fake/beta\n"));
 

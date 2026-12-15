@@ -37,20 +37,21 @@ pub struct ServeArgs {
     pub key: Option<String>,
 }
 
-/// Exit codes of `serve` / `unserve` (the old verbs keep theirs): 0 done
-/// or nothing to do, 1 the operation failed, 3 no agent, 4 refused,
-/// 5 not found, 6 the command line is not enough.
+/// Exit codes of every verb: 0 done or nothing to do, 1 the operation
+/// failed, 2 a bad argument, 3 no agent, 4 refused (nothing changed),
+/// 5 not found, 6 the command line is not enough or the protocols differ.
 pub(crate) fn exit_code(e: &ClientError) -> u8 {
     match e {
         ClientError::Unreachable { .. } => 3,
         ClientError::Api { code, .. } => match code.as_str() {
             codes::UNKNOWN_WORKLOAD
+            | codes::UNKNOWN_OPERATION
             | llmctl_client::catalog::codes::UNKNOWN_PRESET
             | llmctl_client::catalog::codes::UNKNOWN_MODEL => 5,
             codes::PROTOCOL_MISMATCH => 6,
             codes::DAEMON_ERROR => 1,
-            // After resolution every request carries the agent's own names:
-            // any other API error refuses the action (INVALID_REQUEST included).
+            // The agent refuses before it admits an operation, so nothing
+            // changed: any other API error is a refusal (INVALID_REQUEST included).
             _ => 4,
         },
         ClientError::Disconnected(_) | ClientError::BadResponse(_) => 1,
@@ -333,7 +334,7 @@ async fn dispatch(cli: &Cli, client: &ControlClient, args: &ServeArgs, action: A
             super::lane_swap(client, workload, lane, unload, dry_run, wait, key, force).await
         }
         Action::RouterLoad { workload, model, unload } => {
-            super::llamacpp_cmd::load(cli, workload, model, unload, dry_run, wait, false, force, key, 4).await
+            super::llamacpp_cmd::load(cli, workload, model, unload, dry_run, wait, false, force, key).await
         }
         Action::VendorLoad { workload, model } | Action::VendorUnload { workload, model } => {
             if force {
@@ -401,11 +402,12 @@ mod tests {
     fn the_exit_mapper_gives_one_code_per_meaning() {
         assert_eq!(exit_code(&ClientError::Unreachable { path: "s".into(), source: std::io::Error::other("x") }), 3);
         for code in [codes::INVALID_REQUEST, codes::LANES_REFUSED, codes::LOAD_REFUSED, codes::REQUESTS_IN_FLIGHT,
-                     codes::LANE_LEASED, codes::GPU_OCCUPIED, codes::UNSUPPORTED,
+                     codes::LANE_LEASED, codes::GPU_OCCUPIED, codes::UNSUPPORTED, codes::UPGRADE_REFUSED,
                      llmctl_client::catalog::codes::PRESET_REFUSED, llmctl_client::catalog::codes::PRESET_DRIFT] {
             assert_eq!(exit_code(&api(code)), 4, "{code}");
         }
         assert_eq!(exit_code(&api(codes::UNKNOWN_WORKLOAD)), 5);
+        assert_eq!(exit_code(&api(codes::UNKNOWN_OPERATION)), 5);
         assert_eq!(exit_code(&api(codes::PROTOCOL_MISMATCH)), 6);
         assert_eq!(exit_code(&api(codes::DAEMON_ERROR)), 1);
         assert_eq!(exit_code(&ClientError::Disconnected("x".into())), 1);
