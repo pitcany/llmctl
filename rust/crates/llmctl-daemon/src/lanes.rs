@@ -1057,7 +1057,10 @@ pub async fn memory(
     let changed = before != (store.budget_gib, store.peaks_gib.clone());
     if changed {
         let mut saved = store.clone();
-        if req.budget_gib.is_none() {
+        if matches!(crate::pool::host_budget(state).await, Some(Some(_))) {
+            // A Mac's budget lives on the host only (ADR-147 M4); unset, the stores keep theirs (Q1).
+            saved.budget_gib = None;
+        } else if req.budget_gib.is_none() {
             saved.budget_gib = own_budget;
         }
         save_store(&path, &saved).await.map_err(LanesError::Io)?;

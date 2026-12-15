@@ -292,6 +292,10 @@ impl AppState {
         } else {
             inv
         };
+        // After the copy above: the stores keep no budget of their own on a Mac.
+        for store in crate::pool::strip_store_budgets(&paths.data_dir, &inv).await {
+            tracing::info!(%store, "store memory budget removed: the host keeps it");
+        }
         // An explicitly named agent owns its inventory's host name too
         // (mbp2's carried the drill harness's `drill-mac`).
         let inv = if host_id.is_some() && inv.host != host {

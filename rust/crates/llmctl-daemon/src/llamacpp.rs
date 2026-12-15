@@ -97,7 +97,7 @@ pub(crate) async fn read_store(path: &Path) -> Result<Option<RouterStore>, Lanes
     }
 }
 
-async fn save_store(path: &Path, store: &RouterStore) -> Result<(), String> {
+pub(crate) async fn save_store(path: &Path, store: &RouterStore) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(store).map_err(|e| e.to_string())?;
     write_atomic(path, &bytes).await
 }
@@ -637,6 +637,10 @@ pub async fn facts(state: &AppState, req: RouterFactsRequest) -> Result<RouterMo
     }
     if req.budget_gib.is_some() || req.clear.iter().any(|c| c == "budget") {
         crate::pool::follow_store_budget(state, store.budget_gib).await?;
+        // A Mac's budget lives on the host only (ADR-147 M4); unset, the store keeps its own.
+        if matches!(crate::pool::host_budget(state).await, Some(Some(_))) {
+            store.budget_gib = None;
+        }
     } else {
         // Not a budget change: the store keeps its own figure (a Mac read the host's).
         store.budget_gib = read_store(&path).await?.and_then(|s| s.budget_gib);

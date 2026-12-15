@@ -24,7 +24,7 @@ pub(crate) async fn use_host_budget(state: &AppState, store_budget: &mut Option<
 }
 
 /// After a writer changed a store's budget: on a Mac, the host takes the
-/// new value (the store field stays as a mirror until ADR-147 M4).
+/// new value; the writer then saves the store with none (ADR-147 M4).
 pub(crate) async fn follow_store_budget(state: &AppState, store_budget: Option<u64>) -> Result<(), OpsError> {
     match host_budget(state).await {
         Some(host) if host != store_budget => set_host_budget(state, store_budget).await,
@@ -88,6 +88,49 @@ pub(crate) async fn migrated(data_dir: &Path, inv: &HostInventory) -> Option<Hos
     let mut next = inv.clone();
     next.memory_budget_gib = Some(budget?);
     Some(next)
+}
+
+/// Load-time step on a Mac with a host budget (ADR-147 M4): remove the
+/// budget copies the lane and router stores kept, so a cleared host
+/// budget is never taken back from them by `migrated`. Returns the stores changed.
+pub(crate) async fn strip_store_budgets(data_dir: &Path, inv: &HostInventory) -> Vec<String> {
+    let mut out = Vec::new();
+    if inv.platform != Platform::Macos || inv.memory_budget_gib.is_none() {
+        return out;
+    }
+    for (dir, router) in [("lanes", false), ("llamacpp", true)] {
+        let Ok(mut entries) = tokio::fs::read_dir(data_dir.join(dir)).await else { continue };
+        while let Ok(Some(e)) = entries.next_entry().await {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".json") || name.ends_with(".hooks.json") {
+                continue;
+            }
+            let saved = if router {
+                match crate::llamacpp::read_store(&path).await.ok().flatten() {
+                    Some(mut s) if s.budget_gib.is_some() => {
+                        s.budget_gib = None;
+                        Some(crate::llamacpp::save_store(&path, &s).await)
+                    }
+                    _ => None,
+                }
+            } else {
+                match crate::lanes::read_store(&path).await.ok().flatten() {
+                    Some(mut s) if s.budget_gib.is_some() => {
+                        s.budget_gib = None;
+                        Some(crate::lanes::save_store(&path, &s).await)
+                    }
+                    _ => None,
+                }
+            };
+            match saved {
+                Some(Ok(())) => out.push(path.display().to_string()),
+                Some(Err(e)) => tracing::warn!(store = %path.display(), "store budget not removed: {e}"),
+                None => {}
+            }
+        }
+    }
+    out
 }
 
 // ---- what holds the pool (M2) --------------------------------------------------------
@@ -487,12 +530,12 @@ mod tests {
         // A peaks-only write leaves the store's own figure alone.
         crate::lanes::memory(&state, &memory("other", None, Some(10.0))).await.unwrap();
         assert_eq!(own_budget(&state, "other").await, None);
-        // A budget write moves the host (one commit) and the mirror.
+        // A budget write moves the host (one commit); the store keeps no copy (M4).
         let before = state.ops.inventory().await.revision;
         crate::lanes::memory(&state, &memory("swap", Some(96), None)).await.unwrap();
         let inv = state.ops.inventory().await;
         assert_eq!((inv.memory_budget_gib, inv.revision), (Some(96), before + 1));
-        assert_eq!(own_budget(&state, "swap").await, Some(96));
+        assert_eq!(own_budget(&state, "swap").await, None);
     }
 
     #[tokio::test]
@@ -508,5 +551,22 @@ mod tests {
         let r = crate::lanes::memory(&state, &memory("swap", None, Some(10.0))).await.unwrap();
         assert_eq!(r.budget_gib, None, "the host budget is unset");
         assert_eq!(own_budget(&state, "swap").await, Some(104), "still there for the owner to pick");
+    }
+
+    #[tokio::test]
+    async fn store_budgets_are_removed_only_on_a_mac_with_a_host_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::open(crate::app::DevPaths::new(dir.path(), None), None).await.unwrap();
+        lane_store(&state, dir.path(), "swap", Some(104)).await;
+        let linux = (*state.ops.inventory().await).clone();
+        let mut mac = linux.clone();
+        mac.platform = Platform::Macos;
+        assert!(strip_store_budgets(&state.paths.data_dir, &linux).await.is_empty(), "Linux keeps its stores");
+        assert!(strip_store_budgets(&state.paths.data_dir, &mac).await.is_empty(), "unset: the stores are the record");
+        assert_eq!(own_budget(&state, "swap").await, Some(104));
+        mac.memory_budget_gib = Some(104);
+        assert_eq!(strip_store_budgets(&state.paths.data_dir, &mac).await.len(), 1);
+        assert_eq!(own_budget(&state, "swap").await, None);
+        assert!(strip_store_budgets(&state.paths.data_dir, &mac).await.is_empty(), "idempotent");
     }
 }

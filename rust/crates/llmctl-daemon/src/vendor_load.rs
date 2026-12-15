@@ -347,7 +347,7 @@ mod tests {
         let (mut inv, obs, catalog) = mac();
         inv.memory_budget_gib = None;
         let m = refusal(mac_plan(&inv, &obs, &catalog, Some(&[]), "qwen3:8b"));
-        assert!(m.contains("no memory budget is set") && m.contains("lanes memory"), "{m}");
+        assert!(m.contains("no memory budget is set") && m.contains("llmctl memory --budget"), "{m}");
         // And no need known: names the catalog way out.
         let (inv, obs, mut catalog) = mac();
         catalog.models[0].extra.clear();
