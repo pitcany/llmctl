@@ -1632,7 +1632,9 @@ impl App {
                             Ok(Action::Run { .. }) | Err(Refusal::ServerStopped { .. }) => {
                                 return Ok(RowAction::Run(o.host.to_owned(), o.workload.name.clone(), o.stale));
                             }
-                            Ok(Action::RouterLoad { workload, model, .. }) if m.supports_load => {
+                            // The router load goes through `/v1/llamacpp/loads`, not the engine load verb:
+                            // `supports_load` (true for Ollama only) does not gate it.
+                            Ok(Action::RouterLoad { workload, model, .. }) => {
                                 return Ok(RowAction::Load(o.host.to_owned(), workload, model));
                             }
                             Ok(Action::LaneSwap { workload, lane, .. }) => {

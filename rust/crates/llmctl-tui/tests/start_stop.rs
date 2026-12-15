@@ -612,3 +612,24 @@ lm_studio Available Stopped: start=Ok(Run("workstation", "lm-studio", false)) st
 llama_swap preview-ready: start=Ok(Confirm("workstation", LaneSwap { workload: "llama-swap", lane: "m", unload: false }))"#;
     assert_eq!(got, want, "\n{got}");
 }
+
+/// A real agent reports `supports_load: false` for a llama.cpp router (the
+/// engine load verb is Ollama's). Enter on an Available router model still
+/// opens the router load preview (serve/unserve plan M6).
+#[test]
+fn enter_loads_a_router_model_when_the_engine_report_says_no_load_verb() {
+    use llmctl_tui::app::hosts::{EngineModelRow, ModelEvidence};
+    use llmctl_tui::app::hosts::RowAction;
+    use llmctl_tui::app::WorkloadRow;
+    let app = App::new(vec!["workstation".into()], false);
+    let mut router = workload("router", "Running", "Ready", "running", None);
+    router.engine_kind = Some("llama_cpp_router".into());
+    let row = EngineModelRow {
+        host: "workstation", id: "small".into(), variant: None, state: "Available", state_detail: None,
+        owner: Some(WorkloadRow { host: "workstation", workload: &router, stale: false }), preset: None,
+        evidence: ModelEvidence::Service, lane_engine: None, engine: "llama_cpp".into(), supports_load: false,
+        supports_unload: true, kind: llmctl_tui::kind::ModelKind::Chat,
+    };
+    let actions = app.row_actions(&HostRow::Model(row));
+    assert_eq!(actions.enter(), Ok(RowAction::Load("workstation".into(), "router".into(), "small".into())));
+}
