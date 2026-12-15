@@ -650,7 +650,8 @@ pub(crate) async fn query_with_timeout(
             }
             Ok(resp)
         }
-        EngineKind::Other(k) if matches!(k.as_str(), "llama_swap" | "llama-swap") => {
+        // An adopted llama-swap may carry engine_kind=launchd: the name decides, as everywhere.
+        k if llmctl_core::recipe::workload_kind(Some(&k.to_string()), "", def.name.as_str()) == "llama_swap" => {
             // Only bind a llama-swap lane when its lane record is unchanged,
             // confirmed running, declares llama_cpp with an explicit static
             // loopback proxy port, AND that loopback port's /models or
