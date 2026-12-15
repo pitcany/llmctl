@@ -566,6 +566,7 @@ impl OpManager {
         def: &llmctl_core::WorkloadDefinition,
         kind: OpKind,
         profile: Option<&llmctl_client::wire::ProfileRequest>,
+        pool_check: bool,
     ) -> Result<Planned, OpsError> {
         let name = &def.name;
         let swap = match (kind, profile) {
@@ -585,6 +586,11 @@ impl OpManager {
         // only known once it has served.
         let mut planned = Planned::default();
         let fit_applies = swap.is_none() && matches!(kind, OpKind::Run | OpKind::Restart);
+        if fit_applies && pool_check && inv.platform == llmctl_core::Platform::Macos {
+            if let Some(note) = self.pool_fit_run(inv, observations, def).await? {
+                planned.notes.push(note);
+            }
+        }
         let keep = if fit_applies {
             let fit = self.fit_beside(inv, observations, def).await;
             if let Some((decision, neighbours, units)) = fit {
@@ -620,6 +626,26 @@ impl OpManager {
             .map_err(plan_error)?,
         );
         Ok(planned)
+    }
+
+    /// A Mac (ADR-147 M3, Q2): a start with a recorded pool need fits
+    /// beside every other holder of the pool, or is refused naming each
+    /// holder and the verb that frees it. No record: the start proceeds.
+    async fn pool_fit_run(
+        &self,
+        inv: &HostInventory,
+        observations: &[llmctl_core::Observation],
+        def: &llmctl_core::WorkloadDefinition,
+    ) -> Result<Option<String>, OpsError> {
+        let Some(ctx) = &self.own_ctx else { return Ok(None) };
+        let vram = crate::vram::load(&crate::vram::store_path(&ctx.paths.data_dir)).await;
+        // shortcut: nothing records a run's pool need on a Mac yet, so only a hand-made record applies; record one after a run when a Mac measure exists.
+        let Some(need) = vram.get(&crate::vram::key(def)).and_then(|r| r.pool_gib()) else { return Ok(None) };
+        let holders = crate::pool::held(&ctx.paths.data_dir, inv, observations, &self.engine, &vram, (def.name.as_str(), "")).await;
+        let budget = inv.memory_budget_gib;
+        crate::pool::fit(def.name.as_str(), budget, Some(need), &holders)
+            .map(Some)
+            .map_err(|why| OpsError::LoadRefused(crate::pool::refusal(why, budget, &holders)))
     }
 
     /// The fit question for a start of `def`: `None` when the start has no
@@ -862,7 +888,7 @@ impl OpManager {
         let observations = self.observe_for(&inv, kind, def).await?;
         let mut planned = match kind {
             OpKind::Run | OpKind::Stop | OpKind::Restart => {
-                self.plan_lifecycle(&inv, &observations, def, kind, profile)
+                self.plan_lifecycle(&inv, &observations, def, kind, profile, true)
                     .await?
             }
             // Upgrade plans are built by the upgrade module and admitted
@@ -1223,7 +1249,15 @@ impl OpManager {
             }
             (kind, _) => {
                 let mut planned = self
-                    .plan_lifecycle(&inv, &observations, def, *kind, params.profile.as_ref())
+                    .plan_lifecycle(
+                        &inv,
+                        &observations,
+                        def,
+                        *kind,
+                        params.profile.as_ref(),
+                        // A forced run and a recovery run skip the pool fit: a refused recovery leaves the workload down.
+                        !params.force && !params.idempotency_key.starts_with(crate::recover::KEY_PREFIX),
+                    )
                     .await?;
                 keep_units = std::mem::take(&mut planned.keep_units);
                 let mut plan = planned.plan.take().expect("a lifecycle plan");

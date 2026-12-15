@@ -155,7 +155,7 @@ async fn list_models_at(port: u16, path: &str, timeout: Duration) -> Option<Vec<
     }
 }
 
-fn holding(rows: &[RouterModelStatus]) -> Vec<String> {
+pub(crate) fn holding(rows: &[RouterModelStatus]) -> Vec<String> {
     rows.iter().filter(|r| r.state.holds_memory()).map(|r| r.id.clone()).collect()
 }
 
@@ -916,15 +916,21 @@ pub async fn load(
     } else {
         let facts = store.facts.get(&req.model).cloned().unwrap_or_default();
         let free = state.ops.engine().gpu_free_mib(&def.gpus).await;
+        // A Mac (ADR-147 M3): the router's own models and every other holder of the pool.
+        let pool = if inv.platform == Platform::Macos {
+            let mut h = crate::pool::held_now(state, &inv, (def.name.as_str(), "")).await;
+            let peaks = store.facts.iter().filter_map(|(m, f)| Some((m.clone(), f.peak_gib?))).collect();
+            let own = crate::pool::Reading::Router { loaded: rows.as_deref().map(holding), peaks };
+            h.extend(crate::pool::assemble(&[(req.workload.clone(), own)], (&req.workload, &req.model)));
+            h
+        } else {
+            Vec::new()
+        };
         let memory = |free: Option<CardMib>| match inv.platform {
             Platform::Macos => MemoryCheck::Budget {
                 budget_gib: store.budget_gib,
                 need_gib: facts.peak_gib,
-                loaded: loaded_now
-                    .iter()
-                    .filter(|id| **id != req.model)
-                    .map(|id| (id.clone(), store.facts.get(id).and_then(|f| f.peak_gib)))
-                    .collect(),
+                loaded: pool.iter().map(|h| (h.id.clone(), h.gib)).collect(),
             },
             _ => MemoryCheck::Cards {
                 need: facts.need_mib.clone(),
@@ -964,6 +970,12 @@ pub async fn load(
             }
         }
         resp.reason = decision.reason().to_string();
+        if let LoadDecision::Refuse(r) = &decision {
+            // A pool refusal names each holder and the verb that frees it.
+            if inv.platform == Platform::Macos && crate::pool::fit(&req.model, store.budget_gib, facts.peak_gib, &pool).as_ref().err() == Some(r) {
+                resp.reason = crate::pool::refusal(r.clone(), store.budget_gib, &pool);
+            }
+        }
         resp.evicts = evicted.iter().map(|w| w.name.to_string()).collect();
         match &decision {
             LoadDecision::AlreadyLoaded(_) => {

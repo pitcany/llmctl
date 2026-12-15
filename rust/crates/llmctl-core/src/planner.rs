@@ -24,6 +24,11 @@ pub fn gpu_conflicts<'a>(
     let Some(def) = inventory.workload(target) else {
         return Vec::new();
     };
+    // A Mac is one memory pool (ADR-147): its GPU ids say nothing, so a
+    // run stops nothing by rule; the pool fit refuses instead.
+    if inventory.platform == crate::inventory::Platform::Macos {
+        return Vec::new();
+    }
     // An on-demand target claims nothing at start; an on-demand neighbour
     // is never stopped for someone else's start (M4c).
     if !def.gpu_claim.is_at_start() {
@@ -70,7 +75,7 @@ pub fn on_demand_unloads<'a>(
     let Some(def) = inventory.workload(target) else {
         return Vec::new();
     };
-    if !def.gpu_claim.is_at_start() {
+    if !def.gpu_claim.is_at_start() || inventory.platform == crate::inventory::Platform::Macos {
         return Vec::new();
     }
     let mut out: Vec<(&crate::inventory::WorkloadDefinition, Vec<String>)> = inventory

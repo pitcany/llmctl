@@ -244,12 +244,16 @@ fn workload(name: &str, kind: &str, claim: Option<&str>, model: &str, port: u16)
 }
 
 fn spawn(dir: &Path, port: u16) -> Daemon {
+    spawn_on(dir, port, "linux")
+}
+
+fn spawn_on(dir: &Path, port: u16, platform: &str) -> Daemon {
     std::fs::create_dir_all(dir).unwrap();
     let socket = dir.join("control.sock");
     let inv = serde_json::json!({
         "inventory": {
             "host": "workstation",
-            "platform": "linux",
+            "platform": platform,
             "gpus": [{"host": "workstation", "index": 0}, {"host": "workstation", "index": 1}],
             "workloads": [
                 workload("router", "llama_cpp_router", Some("on_demand"), "llamacpp-router", port),
@@ -306,6 +310,10 @@ struct Setup {
 }
 
 fn setup(vram: &[(&str, i64)]) -> Setup {
+    setup_on("linux", vram)
+}
+
+fn setup_on(platform: &str, vram: &[(&str, i64)]) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let models = dir.path().join("models");
     std::fs::create_dir_all(&models).unwrap();
@@ -322,7 +330,7 @@ fn setup(vram: &[(&str, i64)]) -> Setup {
         agent.join("gpu_free.json"),
         vram.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
     );
-    let d = spawn(&agent, stand.port);
+    let d = spawn_on(&agent, stand.port, platform);
     let p = preset.to_str().unwrap().to_string();
     let (ok, text) = cli(&d.socket, &["llamacpp", "import", "router", "--preset", &p]);
     assert!(ok, "{text}");
@@ -603,4 +611,53 @@ fn serve_verb_loads_and_unloads_a_router_model() {
     assert_eq!(s.stand.state("small"), "unloaded");
     let (c, text) = code(&["unserve", "small"]);
     assert!(c == Some(0) && text.contains("small is not loaded: nothing to stop"), "{text}");
+}
+
+/// ADR-147 M3: on a Mac a router load fits the whole pool: its own
+/// models and every other running engine, each named with its way out.
+#[test]
+fn a_mac_router_load_counts_every_holder_of_the_pool() {
+    let s = setup_on("macos", &[]);
+    let sock = &s.d.socket;
+    for args in [
+        &["llamacpp", "need", "router", "--budget", "10"][..],
+        &["llamacpp", "need", "router", "small", "--peak", "4"],
+        &["llamacpp", "need", "router", "big", "--peak", "8"],
+        &["run", "vllm", "--wait"],
+    ] {
+        let (ok, text) = cli(sock, args);
+        assert!(ok, "{args:?}: {text}");
+    }
+    // Another engine with no figure: unknown never fits.
+    let (ok, text) = cli(sock, &["llamacpp", "load", "router", "small", "--dry-run"]);
+    assert!(text.contains("vllm holds memory and has no peak figure"), "{ok} {text}");
+    assert!(text.contains("vllm unknown: vllm has no measured need: `llmctl stop vllm`"), "{text}");
+    assert_eq!(s.stand.state("small"), "unloaded");
+
+    let (ok, text) = cli(sock, &["stop", "vllm", "--wait"]);
+    assert!(ok, "{text}");
+    let (ok, text) = cli(sock, &["llamacpp", "load", "router", "small", "--wait"]);
+    assert!(ok && text.contains("fits the memory budget: 4G of 10G at peak"), "{text}");
+    assert_eq!(s.stand.state("small"), "loaded");
+    // The router's own model holds against the next load and is named.
+    let (_, text) = cli(sock, &["llamacpp", "load", "router", "big", "--dry-run"]);
+    assert!(text.contains("over the memory budget: 12G at peak > 10G (router/small loaded)"), "{text}");
+    assert!(text.contains("router/small 4.0G: `llmctl llamacpp unload router small`"), "{text}");
+
+    // A run with a recorded pool need fits the same pool and stops nothing.
+    let (ok, text) = cli(sock, &["run", "router", "--wait"]);
+    assert!(ok, "{text}");
+    let need = |mib: u64| {
+        let rec = serde_json::json!({"vllm|fake/vllm": {
+            "workload": "vllm", "model": "fake/vllm", "per_card": {}, "pool_mib": mib, "measured_at": "2026-12-15T00:00:00Z"
+        }});
+        std::fs::write(s.agent.join("vram.json"), rec.to_string()).unwrap();
+    };
+    need(8 * 1024);
+    let (ok, text) = cli(sock, &["run", "vllm", "--dry-run"]);
+    assert!(!ok && text.contains("over the memory budget: 12G at peak > 10G (router/small loaded)"), "{text}");
+    assert!(text.contains("router/small 4.0G: `llmctl llamacpp unload router small`"), "{text}");
+    need(5 * 1024);
+    let (ok, text) = cli(sock, &["run", "vllm", "--dry-run"]);
+    assert!(ok && text.contains("fits the memory budget: 9G of 10G at peak") && text.contains("stops nothing"), "{text}");
 }

@@ -203,22 +203,10 @@ fn pool_fit(inputs: &LoadInputs<'_>, model: &str, need_gib: Option<f64>) -> Resu
     let holders = inputs.pool.ok_or_else(|| {
         LoadPlanError::Refused("what holds this Mac's memory was not read; unknown never fits (retry)".into())
     })?;
-    let loaded: Vec<(String, Option<f64>)> = holders.iter().map(|h| (h.id.clone(), h.gib)).collect();
     let budget = inputs.inventory.memory_budget_gib;
-    let why = match llmctl_core::llamacpp::pool_fit(model, budget, Some(need), &loaded) {
-        Ok(_) => return Ok(()),
-        Err(why) => why,
-    };
-    let mut lines = vec![why];
-    if budget.is_none() {
-        // shortcut: only a llama-swap host has a verb that sets the budget; ADR-147 M4 adds one for every Mac.
-        lines.push("set it with `llmctl lanes memory <llama-swap workload> --budget <GiB>`".into());
-    }
-    for h in holders {
-        let gib = h.gib.map(|g| format!("{g:.1}G")).unwrap_or_else(|| "unknown".into());
-        lines.push(format!("{} {gib}: {}", h.id, h.way_out));
-    }
-    Err(LoadPlanError::Refused(lines.join("; ")))
+    crate::pool::fit(model, budget, Some(need), holders)
+        .map(|_| ())
+        .map_err(|why| LoadPlanError::Refused(crate::pool::refusal(why, budget, holders)))
 }
 
 /// The VRAM need a finished load records for the next plan. The engine's

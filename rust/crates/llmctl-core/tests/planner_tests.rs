@@ -990,3 +990,25 @@ fn hook_declarations_are_validated() {
     let json = serde_json::to_value(&inventory().workloads[0]).unwrap();
     assert!(json.get("hooks").is_none(), "{json}");
 }
+
+/// ADR-147 M3: a Mac is one memory pool. Equal GPU ids are not a conflict
+/// there, so a run stops nothing and unloads nothing; the pool fit refuses.
+#[test]
+fn mac_run_stops_nothing_even_with_equal_ids() {
+    let mut inv = inventory_with_on_demand_helper();
+    inv.platform = Platform::Macos;
+    let observations = [
+        obs("coder", &[0], true),
+        obs_loaded("helper", &[0, 1], &["qwen3:8b"]),
+        obs("big", &[], false),
+    ];
+    let plan = plan_run(&inv, &observations, &wn("big")).unwrap();
+    assert_eq!(
+        labels(&plan.steps),
+        vec!["record intent: big → Running", "start big", "wait for big readiness", "verify big serves fake/big"]
+    );
+    assert_eq!(labels(&plan.rollback), vec!["stop big"]);
+    // Linux still evicts and unloads on the same inventory.
+    inv.platform = Platform::Linux;
+    assert!(labels(&plan_run(&inv, &observations, &wn("big")).unwrap().steps).contains(&"stop coder".to_string()));
+}

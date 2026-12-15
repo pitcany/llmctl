@@ -112,8 +112,8 @@ pub enum Reading {
     Ollama(Option<Vec<(String, u64)>>),
     /// LM Studio: loaded on this machine (it reports no sizes); `None` = no answer.
     LmStudio(Option<Vec<String>>),
-    /// A llama.cpp router: its holdings are read from M3 on.
-    Router,
+    /// A llama.cpp router: models holding memory (`None` = no answer) and their peaks.
+    Router { loaded: Option<Vec<String>>, peaks: std::collections::BTreeMap<String, f64> },
     /// Anything else: its measured pool need, if any.
     Other(Option<f64>),
 }
@@ -124,7 +124,10 @@ pub fn assemble(readings: &[(String, Reading)], target: (&str, &str)) -> Vec<Hol
     let mut out = Vec::new();
     for (w, r) in readings {
         match r {
-            Reading::Lanes { running: None, .. } | Reading::Ollama(None) | Reading::LmStudio(None) => out.push(Holder {
+            Reading::Lanes { running: None, .. }
+            | Reading::Ollama(None)
+            | Reading::LmStudio(None)
+            | Reading::Router { loaded: None, .. } => out.push(Holder {
                 id: w.clone(),
                 gib: None,
                 way_out: format!("{w} did not say what it holds: retry, or `llmctl stop {w}`"),
@@ -160,11 +163,19 @@ pub fn assemble(readings: &[(String, Reading)], target: (&str, &str)) -> Vec<Hol
                     });
                 }
             }
-            Reading::Router => out.push(Holder {
-                id: w.clone(),
-                gib: None,
-                way_out: format!("router holdings are not read yet (ADR-147 M3): `llmctl stop {w}`"),
-            }),
+            Reading::Router { loaded: Some(models), peaks } => {
+                for m in models.iter().filter(|m| !(w == target.0 && *m == target.1)) {
+                    let gib = peaks.get(m).copied();
+                    out.push(Holder {
+                        id: format!("{w}/{m}"),
+                        gib,
+                        way_out: match gib {
+                            Some(_) => format!("`llmctl llamacpp unload {w} {m}`"),
+                            None => format!("`llmctl llamacpp need {w} {m} --peak <GiB>` gives it a figure"),
+                        },
+                    });
+                }
+            }
             Reading::Other(gib) => out.push(Holder {
                 id: w.clone(),
                 gib: *gib,
@@ -178,6 +189,27 @@ pub fn assemble(readings: &[(String, Reading)], target: (&str, &str)) -> Vec<Hol
     out
 }
 
+/// The fit of `need_gib` beside `holders` against `budget`, no headroom.
+/// A refusal names every holder and the verb that frees it (Q2).
+pub fn fit(model: &str, budget: Option<u64>, need_gib: Option<f64>, holders: &[Holder]) -> Result<String, String> {
+    let loaded: Vec<(String, Option<f64>)> = holders.iter().map(|h| (h.id.clone(), h.gib)).collect();
+    llmctl_core::llamacpp::pool_fit(model, budget, need_gib, &loaded)
+}
+
+/// [`fit`]'s refusal with each holder and its way out appended.
+pub fn refusal(why: String, budget: Option<u64>, holders: &[Holder]) -> String {
+    let mut lines = vec![why];
+    if budget.is_none() {
+        // shortcut: only a llama-swap host has a verb that sets the budget; ADR-147 M4 adds one for every Mac.
+        lines.push("set it with `llmctl lanes memory <llama-swap workload> --budget <GiB>`".into());
+    }
+    for h in holders {
+        let gib = h.gib.map(|g| format!("{g:.1}G")).unwrap_or_else(|| "unknown".into());
+        lines.push(format!("{} {gib}: {}", h.id, h.way_out));
+    }
+    lines.join("; ")
+}
+
 /// `GET /v1/memory`: the budget and every holder of a Mac's pool. On
 /// Linux: no budget and no holders (its budgets are per store).
 pub(crate) async fn report(state: &AppState) -> llmctl_client::wire::MemoryResponse {
@@ -186,18 +218,23 @@ pub(crate) async fn report(state: &AppState) -> llmctl_client::wire::MemoryRespo
     if inv.platform != Platform::Macos {
         return MemoryResponse { budget_gib: None, holders: Vec::new(), held_gib: Some(0.0) };
     }
-    let holders = match state.ops.engine().observe(&inv).await {
-        Ok(obs) => {
-            let vram = crate::vram::load(&crate::vram::store_path(&state.paths.data_dir)).await;
-            held(&state.paths.data_dir, &inv, &obs, state.ops.engine(), &vram, ("", "")).await
-        }
-        Err(e) => vec![Holder { id: inv.host.to_string(), gib: None, way_out: format!("the agent could not observe its workloads: {e}") }],
-    };
+    let holders = held_now(state, &inv, ("", "")).await;
     let held_gib = held_sum(&holders);
     MemoryResponse {
         budget_gib: inv.memory_budget_gib,
         holders: holders.into_iter().map(|h| MemoryHolderView { id: h.id, gib: h.gib, way_out: h.way_out }).collect(),
         held_gib,
+    }
+}
+
+/// [`held`] from a fresh observation; a failed observation is one unknown holder.
+pub(crate) async fn held_now(state: &AppState, inv: &HostInventory, target: (&str, &str)) -> Vec<Holder> {
+    match state.ops.engine().observe(inv).await {
+        Ok(obs) => {
+            let vram = crate::vram::load(&crate::vram::store_path(&state.paths.data_dir)).await;
+            held(&state.paths.data_dir, inv, &obs, state.ops.engine(), &vram, target).await
+        }
+        Err(e) => vec![Holder { id: inv.host.to_string(), gib: None, way_out: format!("the agent could not observe its workloads: {e}") }],
     }
 }
 
@@ -210,6 +247,8 @@ pub fn held_sum(holders: &[Holder]) -> Option<f64> {
 
 /// Read what every running workload on a Mac holds. Reads run at once,
 /// each bounded by `timeout`; one that does not answer is unknown.
+/// `target` (workload, model) is the load being planned; with an empty
+/// model the whole workload is the target (a run) and is not read.
 pub(crate) async fn held(
     data_dir: &Path,
     inv: &HostInventory,
@@ -224,7 +263,7 @@ pub(crate) async fn held(
         let running = observations
             .iter()
             .any(|o| o.workload == def.name && o.process == llmctl_core::ProcessState::Running);
-        if !running {
+        if !running || (target.1.is_empty() && def.name.as_str() == target.0) {
             continue;
         }
         let name = def.name.to_string();
@@ -232,6 +271,7 @@ pub(crate) async fn held(
         let kind = llmctl_core::recipe::workload_kind(Some(&kind), &def.engine, &name).to_string();
         let port = def.port;
         let lanes_path = crate::lanes::store_path_in(data_dir, &name);
+        let router_path = data_dir.join("llamacpp").join(format!("{name}.json"));
         let engine = engine.clone();
         let def = def.clone();
         let other = vram.get(&crate::vram::key(&def)).and_then(|r| r.pool_gib());
@@ -251,7 +291,16 @@ pub(crate) async fn held(
                     }
                     None => Reading::Other(other),
                 },
-                "llama_cpp_router" => Reading::Router,
+                "llama_cpp_router" => {
+                    let peaks = crate::llamacpp::read_store(&router_path)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|s| s.facts.into_iter().filter_map(|(m, f)| Some((m, f.peak_gib?))).collect())
+                        .unwrap_or_default();
+                    let loaded = crate::llamacpp::list_models(port, timeout).await.map(|rows| crate::llamacpp::holding(&rows));
+                    Reading::Router { loaded, peaks }
+                }
                 "ollama" => Reading::Ollama(
                     crate::engine_api::get_json(port, "/api/ps", timeout).await.ok().and_then(|ps| {
                         ps.get("models")?
@@ -357,6 +406,29 @@ mod tests {
         // No answer is unknown, never empty.
         let h = assemble(&[("ollama".to_string(), Reading::Ollama(None))], ("ollama", "x"));
         assert_eq!((h[0].id.as_str(), h[0].gib), ("ollama", None));
+    }
+
+    #[test]
+    fn a_router_holds_its_loaded_models_at_their_peaks() {
+        let router = Reading::Router {
+            loaded: Some(vec!["gpt-oss-20b".into(), "qwen3-coder".into(), "gemma".into()]),
+            peaks: [("gpt-oss-20b".to_string(), 14.0), ("qwen3-coder".to_string(), 20.0)].into(),
+        };
+        let readings = vec![("router".to_string(), router)];
+        // The model being loaded does not hold against itself.
+        let h = assemble(&readings, ("router", "qwen3-coder"));
+        let ids: Vec<(&str, Option<f64>)> = h.iter().map(|h| (h.id.as_str(), h.gib)).collect();
+        assert_eq!(ids, vec![("router/gpt-oss-20b", Some(14.0)), ("router/gemma", None)]);
+        assert_eq!(h[0].way_out, "`llmctl llamacpp unload router gpt-oss-20b`");
+        assert_eq!(h[1].way_out, "`llmctl llamacpp need router gemma --peak <GiB>` gives it a figure");
+        let why = fit("big", Some(20), Some(10.0), &h[..1]).unwrap_err();
+        assert_eq!(
+            refusal(why, Some(20), &h[..1]),
+            "over the memory budget: 24G at peak > 20G (router/gpt-oss-20b loaded); router/gpt-oss-20b 14.0G: `llmctl llamacpp unload router gpt-oss-20b`"
+        );
+        // A router that does not answer is unknown.
+        let h = assemble(&[("router".to_string(), Reading::Router { loaded: None, peaks: Default::default() })], ("", ""));
+        assert_eq!((h[0].id.as_str(), h[0].gib), ("router", None));
     }
 
     /// A lane store for `workload` with its own budget.

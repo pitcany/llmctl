@@ -17,6 +17,9 @@
 //!   holds the card, an operation is active or unacknowledged, or the
 //!   daemon just started (one interval of grace).
 
+/// Recovery runs are admitted under keys with this prefix.
+pub(crate) const KEY_PREFIX: &str = "recover-";
+
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
@@ -153,7 +156,7 @@ async fn maybe_recover(
     }
 
     if (recent.len() as u32) < max_attempts {
-        let key = format!("recover-{}-{}", def.name, total + 1);
+        let key = format!("{KEY_PREFIX}{}-{}", def.name, total + 1);
         match ops
             .admit(AdmitParams {
                 protocol: PROTOCOL_VERSION,
