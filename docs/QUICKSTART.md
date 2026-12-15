@@ -59,12 +59,9 @@ serve flash-m5 → host m5 · workload llama-swap · lane · same as: llmctl --h
   preset alias.
 - Refused: exit 4. A stopped model server is not started: run
   `llmctl run W` first.
-- A lane, router model or Ollama/LM Studio model that is already loaded
-  (`serve`) or not loaded (`unserve`): exit 0, nothing is sent. A preset that
-  does not serve: `unserve` sends nothing.
-- A workload name, a served id or a preset always sends `run`, as `run` does.
-  On a workload that serves now, the agent can plan a stop and a start: read
-  the `--dry-run` plan first.
+- Already serving or loaded (`serve`), or not serving or loaded (`unserve`):
+  exit 0, nothing is sent. This holds for workloads and presets too: `serve`
+  of a workload that serves does not restart it (`run` can).
 - `unserve` of a workload name stops the workload, with all its models.
 - An Ollama or LM Studio `--dry-run` sends nothing: the agent checks the VRAM
   fit only at admission.

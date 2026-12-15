@@ -162,10 +162,12 @@ async fn serve(cli: &Cli, args: &ServeArgs, unserve: bool) -> Result<u8, CliErro
         }
     };
     let decided = match (c.origin, unserve) {
+        // Owner decision 2026-12-14: serve of what already serves is a no-op (exit 0),
+        // not the restart that `run` plans.
+        (Origin::Unit | Origin::Preset, false) if c.state == "Serving" => Err(Refusal::AlreadyActive),
         // A workload name or a served id is the alias of `run` / `stop`: the agent decides.
         (Origin::Unit, false) => Ok(Action::Run { workload: c.workload.clone() }),
         (Origin::Unit, true) => Ok(Action::Stop { workload: c.workload.clone() }),
-        // A preset run of a serving preset is the agent's no-op plan, as `run ALIAS`.
         (Origin::Preset, false) => Ok(Action::PresetRun { alias: c.preset.clone().unwrap_or_default() }),
         (_, false) => start_action(&c.facts()),
         (_, true) => stop_action(&c.facts()),

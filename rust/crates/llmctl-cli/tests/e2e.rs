@@ -4903,6 +4903,12 @@ fn serve_verb_runs_and_stops_a_unit_by_workload_name_and_served_id() {
     let out = cli(&d.socket, &["serve", "fake/coder", "--wait"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     assert!(text(&out).contains("Succeeded"), "{}", text(&out));
+    // Already serving: no restart, exit 0, nothing admitted (owner decision 2026-12-14).
+    let before = ops_json(&d.socket);
+    let out = cli(&d.socket, &["serve", "coder"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(text(&out).contains("already serving: nothing to do"), "{}", text(&out));
+    assert_eq!(ops_json(&d.socket), before, "serve of a serving unit admitted something");
     let out = cli(&d.socket, &["unserve", "fake/coder", "--wait"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     assert!(text(&out).contains("same as: llmctl stop coder"), "{}", text(&out));

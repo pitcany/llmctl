@@ -283,9 +283,13 @@ fn serve_verb_runs_a_preset_by_alias_and_served_name_and_unserve_stops_only_a_se
 
     let (code, out, err) = cli(&a, &["run", "alpha", "--sync", "--wait"]);
     assert_eq!(code, 0, "{out}{err}");
-    let (code, out, err) = cli(&a, &["serve", "fake/alpha", "--dry-run"]);
+    // Already serving: a no-op, not a restart (owner decision 2026-12-14).
+    let before = ops();
+    let (code, out, err) = cli(&a, &["serve", "fake/alpha"]);
     assert_eq!(code, 0, "{out}{err}");
-    assert!(out.contains("serve fake/alpha → host") && out.contains("· preset · same as: llmctl run alpha"), "{out}");
+    assert!(out.contains("serve fake/alpha → host") && out.contains("· preset ·"), "{out}");
+    assert!(out.contains("already serving: nothing to do"), "{out}");
+    assert_eq!(ops(), before, "serve of a serving preset admitted something");
     let (code, out, err) = cli(&a, &["unserve", "fake/alpha", "--wait"]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("same as: llmctl stop coder") && out.contains("Succeeded"), "{out}");

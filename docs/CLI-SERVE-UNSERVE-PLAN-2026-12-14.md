@@ -444,3 +444,5 @@ Implemented on branch `feat/serve-unserve` (M0-M6 and the repo docs of M7). Thes
    no-op plan". Live on 2026-12-14, `run basalt --dry-run` on a serving basalt planned `stop basalt`, `start basalt`.
    `serve` keeps the alias of `run` (check 1 needs the same plan), so `serve basalt` restarts a serving basalt.
    Owner decision: keep, or make `serve` of a Serving unit/preset a local no-op (exit 0).
+   **Closed 2026-12-14:** the owner chose the no-op. `serve` of a unit or preset in state `Serving` exits 0 and sends
+   nothing (`serve_cmd.rs`); `run` keeps its own behaviour.
