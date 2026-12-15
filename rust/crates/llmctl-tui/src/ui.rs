@@ -1439,7 +1439,8 @@ fn draw_gpu(f: &mut Frame, app: &App, area: Rect) {
                 .iter()
                 .flatten()
                 .filter_map(|lane| l.peaks.get(lane))
-                .sum();
+                // fold from +0.0: an empty f64 `sum()` is -0.0 and printed "-0.0".
+                .fold(0.0, |a, b| a + b);
             let budget = match l.budget_gib {
                 Some(b) => format!("budget {b} GiB, loaded peaks {sum:.1} GiB"),
                 None => "no memory budget set".into(),

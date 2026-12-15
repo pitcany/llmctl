@@ -917,3 +917,22 @@ async fn lm_studio_explains_load_and_unloads_through_a_confirm_box() {
     settle(&mut r, T, "unload admitted", move |_| !ops.ops.lock().unwrap().is_empty()).await;
     assert!(fake.calls().iter().any(|c| c == "engine-unload ollama-gpu1 m1"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gpu_screen_prints_zero_loaded_peaks_without_a_sign() {
+    let mut mac = Fake::new("m5", mac_status("m5"));
+    *mac.lanes.get_mut().unwrap() = Some(LaneFixture {
+        workload: "llama-swap".into(),
+        lanes: vec!["qwen3-30b".into()],
+        budget: Some(96),
+        peaks: [("qwen3-30b".to_string(), 38.5)].into_iter().collect(),
+        running: vec![],
+    });
+    let mut r = runner(vec![target(Arc::new(mac), false)], false, T);
+    settle(&mut r, T, "hosts", |r| r.app.hosts.len() == 1).await;
+    r.step(key('g')).unwrap();
+    settle(&mut r, T, "gpu", |r| r.app.gpu.len() == 1 && screen_text(r).contains("loaded peaks")).await;
+    let text = screen_text(&r);
+    assert!(text.contains("budget 96 GiB, loaded peaks 0.0 GiB"), "{text}");
+    assert!(!text.contains("-0.0"), "{text}");
+}
