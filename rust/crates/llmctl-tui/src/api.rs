@@ -17,7 +17,7 @@ use llmctl_client::wire::{
     AdmitRequest, AdmitResponse, AuditResponse, EngineReport, HealthResponse, LaneLogsRequest,
     LaneLogsResponse, LaneMemoryRequest, LaneMemoryResponse, LaneStatusResponse,
     LaneSwapRequest, LaneSwapResponse, LoadRequest, UnloadRequest, LogsRequest, LogsResponse, OperationListResponse,
-    OperationView, PlanRequest, PlanResponse, StatusResponse, VramResponse,
+    MemoryResponse, OperationView, PlanRequest, PlanResponse, StatusResponse, VramResponse,
     WorkloadMetricsResponse, PROTOCOL_VERSION,
 };
 use llmctl_client::{ClientError, ControlClient};
@@ -119,6 +119,8 @@ pub trait AgentApi: Send + Sync {
     fn logs(&self, req: LogsRequest) -> BoxFut<'_, LogsResponse>;
     fn lane_logs(&self, req: LaneLogsRequest) -> BoxFut<'_, LaneLogsResponse>;
     fn vram(&self) -> BoxFut<'_, VramResponse>;
+    /// A Mac's pool: budget, holders, held (ADR-147).
+    fn memory(&self) -> BoxFut<'_, MemoryResponse>;
     fn audit(&self) -> BoxFut<'_, AuditResponse>;
     fn lanes_status(&self, workload: String) -> BoxFut<'_, LaneStatusResponse>;
     /// The memory budget and peaks, read only (a request with no setters
@@ -210,6 +212,9 @@ impl AgentApi for ClientApi {
     }
     fn vram(&self) -> BoxFut<'_, VramResponse> {
         call!(self.0.vram())
+    }
+    fn memory(&self) -> BoxFut<'_, MemoryResponse> {
+        call!(self.0.memory())
     }
     fn audit(&self) -> BoxFut<'_, AuditResponse> {
         call!(self.0.audit(None))
@@ -346,6 +351,7 @@ impl AgentApi for Unreachable {
         logs(req: LogsRequest) -> LogsResponse;
         lane_logs(req: LaneLogsRequest) -> LaneLogsResponse;
         vram() -> VramResponse;
+        memory() -> MemoryResponse;
         audit() -> AuditResponse;
         lanes_status(workload: String) -> LaneStatusResponse;
         lanes_memory(workload: String) -> LaneMemoryResponse;

@@ -1312,23 +1312,10 @@ async fn cmd_status(cli: &Cli, json: bool) -> Result<u8, CliError> {
     }
     // A Mac is one memory pool (ADR-147): its budget and holders, not cards.
     if let Some(m) = &status.memory {
-        let budget = match m.budget_gib {
-            Some(b) => format!("memory budget {b}G"),
-            None => "memory budget unset (`llmctl lanes memory <workload> --budget <GiB>`)".to_string(),
-        };
         // An agent before ADR-147 M2 has no /v1/memory: the budget alone.
-        let Ok(r) = client.memory().await else {
-            println!("{budget}");
-            return Ok(0);
-        };
-        let gib = |g: f64| format!("{}G", g.ceil() as u64);
-        match (r.held_gib, m.budget_gib) {
-            (Some(h), Some(b)) => println!("{budget} held {} free {}", gib(h), gib((b as f64 - h).max(0.0))),
-            (Some(h), None) => println!("{budget} held {}", gib(h)),
-            (None, _) => println!("{budget} held unknown (the sum is a lower bound)"),
-        }
-        for h in &r.holders {
-            println!("  {:<36} {:>6}  {}", h.id, h.gib.map(gib).unwrap_or_else(|| "?".into()), h.way_out);
+        let r = client.memory().await.ok();
+        for line in llmctl_client::wire::MemoryResponse::lines(m.budget_gib, r.as_ref()) {
+            println!("{line}");
         }
         return Ok(0);
     }

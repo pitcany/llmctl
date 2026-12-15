@@ -92,8 +92,9 @@ pub fn mac_status(host: &str) -> StatusResponse {
         inventory_revision: 7,
         generated_at: t0() - chrono::Duration::seconds(3),
         workloads: vec![workload("llama-swap", "Running", "Ready", "running", None)],
-        gpus: vec![],
-        memory: None,
+        // The live shape: a Mac agent still sends its old GPU id (ADR-147 M4 drops it).
+        gpus: vec![GpuView { index: 0, enrolled: vec!["llama-swap".into()], foreign: vec![], error: None }],
+        memory: Some(llmctl_client::wire::MemoryView { budget_gib: Some(104) }),
     }
 }
 
@@ -407,6 +408,24 @@ impl AgentApi for Fake {
             lines: vec![format!("{} line 1", req.lane), format!("{} line 2", req.lane)],
             available: 2,
         }))
+    }
+    fn memory(&self) -> BoxFut<'_, llmctl_client::wire::MemoryResponse> {
+        use llmctl_client::wire::{MemoryHolderView, MemoryResponse};
+        fake!(self, "memory".into(), {
+            if self.host == "workstation" {
+                Ok(MemoryResponse { budget_gib: None, holders: vec![], held_gib: Some(0.0) })
+            } else {
+                Ok(MemoryResponse {
+                    budget_gib: Some(104),
+                    holders: vec![MemoryHolderView {
+                        id: "llama-swap/qwen3-30b".into(),
+                        gib: Some(38.5),
+                        way_out: "`llmctl lanes stop llama-swap qwen3-30b`".into(),
+                    }],
+                    held_gib: Some(39.0),
+                })
+            }
+        })
     }
     fn vram(&self) -> BoxFut<'_, VramResponse> {
         fake!(self, "vram".into(), {

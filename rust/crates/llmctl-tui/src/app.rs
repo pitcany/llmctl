@@ -13,7 +13,7 @@ use llmctl_client::catalog::{
 };
 use llmctl_client::wire::{
     AuditFinding, EngineReport, LaneSwapResponse, LogEntry, LogSource, OpStatus, OperationView,
-    PlanResponse, ProfileRequest, VramResponse, WorkloadMetricsResponse, WorkloadView,
+    MemoryResponse, PlanResponse, ProfileRequest, VramResponse, WorkloadMetricsResponse, WorkloadView,
 };
 use llmctl_core::OpKind;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -269,6 +269,8 @@ pub struct LaneHost {
 pub struct HostGpu {
     pub host: String,
     pub vram: Option<Result<VramResponse, String>>,
+    /// A Mac's pool (ADR-147 M3); `None` when not asked or no answer.
+    pub memory: Option<MemoryResponse>,
     pub lanes: Vec<LaneHost>,
     /// Engines that can say what they have loaded (Ollama, LM Studio, a
     /// llama.cpp router): one extra row per loaded model.

@@ -308,6 +308,28 @@ pub struct MemoryResponse {
     pub held_gib: Option<f64>,
 }
 
+impl MemoryResponse {
+    /// The status lines of a Mac's pool: the summary, then one per holder.
+    /// `memory` = `None` is an agent before ADR-147 M2: the budget alone.
+    pub fn lines(budget_gib: Option<u64>, memory: Option<&MemoryResponse>) -> Vec<String> {
+        let budget = match budget_gib {
+            Some(b) => format!("memory budget {b}G"),
+            None => "memory budget unset (`llmctl lanes memory <workload> --budget <GiB>`)".to_string(),
+        };
+        let Some(r) = memory else { return vec![budget] };
+        let gib = |g: f64| format!("{}G", g.ceil() as u64);
+        let mut out = vec![match (r.held_gib, budget_gib) {
+            (Some(h), Some(b)) => format!("{budget} held {} free {}", gib(h), gib((b as f64 - h).max(0.0))),
+            (Some(h), None) => format!("{budget} held {}", gib(h)),
+            (None, _) => format!("{budget} held unknown (the sum is a lower bound)"),
+        }];
+        for h in &r.holders {
+            out.push(format!("  {:<36} {:>6}  {}", h.id, h.gib.map(gib).unwrap_or_else(|| "?".into()), h.way_out));
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryHolderView {
     /// `workload/model`, or the workload alone.
@@ -1364,6 +1386,24 @@ pub mod codes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_memory_lines_fall_back_to_the_budget_and_mark_unknowns() {
+        let unknown = MemoryResponse {
+            budget_gib: Some(46),
+            holders: vec![MemoryHolderView { id: "lm-studio/gemma".into(), gib: None, way_out: "w".into() }],
+            held_gib: None,
+        };
+        assert_eq!(MemoryResponse::lines(Some(46), None), vec!["memory budget 46G"]);
+        assert_eq!(
+            MemoryResponse::lines(Some(46), Some(&unknown)),
+            vec![
+                "memory budget 46G held unknown (the sum is a lower bound)".to_string(),
+                format!("  {:<36} {:>6}  w", "lm-studio/gemma", "?"),
+            ]
+        );
+        assert!(MemoryResponse::lines(None, None)[0].starts_with("memory budget unset"));
+    }
 
     #[test]
     fn linux_status_has_no_memory_key_and_old_status_parses() {

@@ -53,6 +53,7 @@ fn base_app() -> App {
                 supports_unload: true,
                 supports_load: false,
             }],
+            memory: None,
             error: None,
         },
         HostGpu {
@@ -68,6 +69,15 @@ fn base_app() -> App {
                 running: Some(vec!["qwen3-30b".into()]),
             }],
             engines: vec![],
+            memory: Some(llmctl_client::wire::MemoryResponse {
+                budget_gib: Some(104),
+                holders: vec![llmctl_client::wire::MemoryHolderView {
+                    id: "llama-swap/qwen3-30b".into(),
+                    gib: Some(38.5),
+                    way_out: "`llmctl lanes stop llama-swap qwen3-30b`".into(),
+                }],
+                held_gib: Some(39.0),
+            }),
             error: None,
         },
     ];

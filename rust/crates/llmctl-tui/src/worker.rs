@@ -728,6 +728,15 @@ async fn host_engine_inventory(
 }
 
 async fn gpu_of(api: Arc<dyn AgentApi>, host: String, workloads: Vec<String>, limit: Duration) -> HostGpu {
+    // Asked beside the rest and bounded under the host's limit: the agent
+    // waits up to 12 s on LM Studio, and a slow answer must not blank the host.
+    let memory_limit = limit.saturating_sub(Duration::from_secs(1)).max(Duration::from_secs(1));
+    let (memory, mut g) = tokio::join!(bounded(memory_limit, api.memory()), gpu_rest(api.clone(), host, workloads, limit));
+    g.memory = memory.ok();
+    g
+}
+
+async fn gpu_rest(api: Arc<dyn AgentApi>, host: String, workloads: Vec<String>, limit: Duration) -> HostGpu {
     let vram = Some(bounded(limit, api.vram()).await.map_err(|e| e.to_string()));
     let mut lanes = Vec::new();
     let mut engines = Vec::new();
@@ -756,5 +765,5 @@ async fn gpu_of(api: Arc<dyn AgentApi>, host: String, workloads: Vec<String>, li
             }
         }
     }
-    HostGpu { host, vram, lanes, engines, error: None }
+    HostGpu { host, vram, memory: None, lanes, engines, error: None }
 }

@@ -1331,8 +1331,9 @@ fn draw_gpu(f: &mut Frame, app: &App, area: Rect) {
                 .map(|w| w.name.as_str())
                 .collect::<Vec<_>>();
             format!(
-                "{} GPUs · running {}",
-                s.gpus.len(),
+                "{} · running {}",
+                // A Mac is one memory pool (ADR-147): no card count.
+                if s.memory.is_some() { "unified memory".to_string() } else { format!("{} GPUs", s.gpus.len()) },
                 if running.is_empty() {
                     "none".into()
                 } else {
@@ -1375,7 +1376,16 @@ fn draw_gpu(f: &mut Frame, app: &App, area: Rect) {
         // column at all — the lane budget lines below are the memory
         // picture there (M5e leftover: no more `free ?` per card).
         let mut vram_note_shown = false;
-        if let Some(s) = snap {
+        // A Mac: the pool's budget, what holds it and the verb that frees
+        // each, the same lines `llmctl status` prints; no card rows.
+        if let Some(m) = snap.and_then(|s| s.memory.as_ref()) {
+            let over = matches!((g.memory.as_ref().and_then(|r| r.held_gib), m.budget_gib), (Some(h), Some(b)) if h > b as f64);
+            for (i, l) in llmctl_client::wire::MemoryResponse::lines(m.budget_gib, g.memory.as_ref()).into_iter().enumerate() {
+                let style = if i == 0 && over { BAD } else { Style::new() };
+                lines.push(Line::styled(format!("  {l}"), style));
+            }
+        }
+        if let Some(s) = snap.filter(|s| s.memory.is_none()) {
             for c in &s.gpus {
                 if let Some(err) = &c.error {
                     lines.push(Line::styled(format!("  gpu {:<3} occupancy unknown: {err}", c.index), STALE));
