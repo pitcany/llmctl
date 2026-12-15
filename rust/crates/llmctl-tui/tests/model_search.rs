@@ -193,7 +193,7 @@ fn hosts_engine_drilldown_preserves_service_identity_and_escape_returns_to_the_g
     assert!(render(&app, 80, 25).contains("Devices · workstation › Strata › qwen3.8-flash-next-strata "));
     for (w, h) in [(80, 25), (132, 42)] {
         let frame = render(&app, w, h);
-        for label in ["Verified model  qwen3.8-flash-next-strata", "deepseek-v4.1-flash", "Available (service stopped) · service dsv41"] {
+        for label in ["Verified model  qwen3.8-flash-next-strata", "deepseek-v4.1-flash", "service dsv41 · Strata · Available (service stopped)"] {
             assert!(frame.contains(label), "{frame}");
         }
     }
