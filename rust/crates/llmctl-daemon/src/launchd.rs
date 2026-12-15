@@ -706,6 +706,18 @@ impl Engine for LaunchdEngine {
             Ownership::External => false,
         };
         Box::pin(async move {
+            // A vendor app has no launchd job: its label is never loaded, so
+            // asking launchctl would read GaveUp while the app serves. Its
+            // endpoint is the fact, as in `probe_vendor`.
+            if let Ok(target) = this.target(&unit) {
+                if target.vendor.is_some() {
+                    return Ok(if this.vendor_answers(&target).await {
+                        RecoveryState::Alive
+                    } else {
+                        RecoveryState::GaveUp
+                    });
+                }
+            }
             let ps = match print_job(&unit.name, this.show_timeout).await {
                 Ok(p) => p,
                 Err(_) => return Ok(RecoveryState::Unknown),
@@ -968,4 +980,58 @@ pub fn program_digest_pin(def: &llmctl_core::LaunchDefinition) -> Option<llmctl_
         )],
         fact: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A vendor app answers its endpoint or does not; its label is never a
+    /// loaded launchd job, so the endpoint decides (never launchctl).
+    #[tokio::test]
+    async fn a_vendor_app_recovers_from_its_endpoint_not_from_launchctl() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"object":"list","data":[{"id":"vendor-model"}]}"#;
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        let host = llmctl_core::HostId::new("m5").unwrap();
+        let mut inv = crate::app::sample_inventory(&host);
+        let w = &mut inv.workloads[0];
+        w.engine = ENGINE_NAME.into();
+        w.engine_kind = llmctl_core::EngineKind::Vllm;
+        w.port = port;
+        w.model = "vendor-model".into();
+        w.unit = UnitName::launchd("com.example.vendor-app").unwrap();
+        w.authority = llmctl_core::ControlAuthority::VendorCommand {
+            start: vec!["/usr/bin/true".into()],
+            stop: vec!["/usr/bin/true".into()],
+            log: None,
+        };
+        let def = w.clone();
+        let engine = LaunchdEngine::from_inventory(&inv).with_timeouts(
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        assert_eq!(engine.recovery_state(&def).await.unwrap(), RecoveryState::Alive);
+        server.abort();
+        let _ = server.await;
+        assert_eq!(engine.recovery_state(&def).await.unwrap(), RecoveryState::GaveUp);
+    }
 }
