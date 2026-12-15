@@ -1035,6 +1035,50 @@ pub struct EngineReport {
     pub supports_load: bool,
 }
 
+/// The serving parameters of the loaded or served models of one workload
+/// (`GET /v1/workloads/{name}/params`), read on demand from the engine's
+/// own read-only endpoints. A field the engine does not expose is `None`
+/// (printed `-`), never a guess. An agent without the route answers 404.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ParamsReport {
+    pub workload: String,
+    #[serde(default)]
+    pub models: Vec<ModelParams>,
+    /// Why nothing could be read (llama-swap: reading would load a lane).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// One model's parameters as its engine reports them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelParams {
+    pub model: String,
+    #[serde(default)]
+    pub context_length: Option<u64>,
+    /// Default completion length (llama.cpp `n_predict`, Ollama
+    /// `num_predict`; -1 = unlimited).
+    #[serde(default)]
+    pub max_tokens: Option<i64>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub top_p: Option<f64>,
+    #[serde(default)]
+    pub top_k: Option<i64>,
+    /// A template name, or `yes` / `no`; never the template body.
+    #[serde(default)]
+    pub chat_template: Option<String>,
+    /// `yes` / `no`, or the parser name.
+    #[serde(default)]
+    pub tool_calling: Option<String>,
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    #[serde(default)]
+    pub quantization: Option<String>,
+    #[serde(default)]
+    pub kv_cache_type: Option<String>,
+}
+
 /// Scope of observed llama.cpp `/metrics` counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

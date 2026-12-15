@@ -70,6 +70,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/workloads/{name}/recipe", post(workload_recipe))
         .route("/v1/workloads/{name}/forget", post(workload_forget))
         .route("/v1/workloads/{name}/engine", get(workload_engine))
+        .route("/v1/workloads/{name}/params", get(workload_params))
         .route("/v1/workloads/{name}/metrics", get(workload_metrics))
         .route("/v1/unloads", post(admit_unload))
         .route("/v1/loads", post(admit_load))
@@ -885,6 +886,42 @@ async fn workload_engine(
         supports_unload: def.engine_kind.has_engine_unload(),
         supports_load: def.engine_kind.has_engine_load(),
     }))
+}
+
+/// Serving parameters of what a workload has loaded, read on demand from
+/// the engine (`llmctl engine W`). Read-only; never sent through
+/// llama-swap.
+async fn workload_params(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Result<Json<llmctl_client::wire::ParamsReport>, ApiError> {
+    use crate::engine_api::EngineProtocol;
+    let wl = llmctl_core::WorkloadName::new(&name)
+        .map_err(|e| crate::ops::OpsError::Invalid(e.to_string()))?;
+    let inv = state.ops.inventory().await;
+    let def = inv
+        .workload(&wl)
+        .ok_or_else(|| crate::ops::OpsError::UnknownWorkload(name.clone()))?;
+    let kind = def.engine_kind.to_string();
+    if llmctl_core::recipe::workload_kind(Some(&kind), &def.engine, &name) == "llama_swap" {
+        return Ok(Json(llmctl_client::wire::ParamsReport {
+            workload: name,
+            models: Vec::new(),
+            note: Some(crate::params::LLAMA_SWAP_NOTE.into()),
+        }));
+    }
+    let protocol = EngineProtocol::for_kind(&def.engine_kind);
+    // LM Studio lists LM Link devices' models too; keep this machine's.
+    let local_loaded = match protocol {
+        EngineProtocol::LmStudio => {
+            crate::engine_api::probe_local(protocol, def.port, std::time::Duration::from_secs(3))
+                .await
+                .loaded
+        }
+        _ => None,
+    };
+    let models = crate::params::read(protocol, def.port, local_loaded.as_deref()).await;
+    Ok(Json(llmctl_client::wire::ParamsReport { workload: name, models, note: None }))
 }
 
 /// Engine-level load of one model onto a running vendor service (M5c item

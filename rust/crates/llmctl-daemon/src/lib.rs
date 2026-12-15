@@ -43,6 +43,7 @@ pub mod logfile;
 pub mod metrics;
 pub mod ops;
 pub mod own;
+pub mod params;
 pub mod pin;
 pub mod presets;
 pub mod plistdef;

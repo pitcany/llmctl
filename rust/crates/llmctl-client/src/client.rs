@@ -435,6 +435,14 @@ impl ControlClient {
         self.get_json(&format!("/v1/workloads/{workload}/engine")).await
     }
 
+    /// Serving parameters of a workload's loaded models (an older agent: 404).
+    pub async fn engine_params(
+        &self,
+        workload: &str,
+    ) -> Result<crate::wire::ParamsReport, ClientError> {
+        self.get_json(&format!("/v1/workloads/{workload}/params")).await
+    }
+
     pub async fn workload_metrics(
         &self,
         workload: &str,
