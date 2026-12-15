@@ -1,0 +1,47 @@
+# Plan: Macs as one memory pool (ADR-147)
+
+Status: draft, awaiting owner answers Q1-Q4. Written by a Fable planner 2026-12-14; no code.
+Spot-checked: inventory.rs:439 "has no GPUs declared", :521 per-workload gpus check, llamacpp.rs:912 Macos -> MemoryCheck::Budget. 59 `.gpus` uses in daemon/cli/tui: grep each before M1.
+
+Pool test: `inventory.platform == Platform::Macos` (already used at llamacpp.rs:912, vendor_load.rs:133). Linux takes no new branch.
+
+## 1. Budget
+`HostInventory.memory_budget_gib: Option<u64>` (serde default/skip), beside `gpu_tolerated` (inventory.rs:297-316). Readers move to it: LaneStore::budget_report (lanes.rs:69-72), matrix guards (lanes.rs:435, :515), router check (llamacpp.rs:913). Writers: `lanes memory --budget` (lanes.rs:1048), router budget (llamacpp.rs:630).
+Migration at daemon load (beside `HostInventory::migrated()`, inventory.rs:407): unset on a Mac -> copy store value when all stores agree; disagree -> leave unset (Q1).
+Rollback: store budget_gib fields stay as written mirrors until M4. peaks_gib / facts.peak_gib stay (per-model facts).
+
+## 2. No GPU ids on a Mac
+Workloads declare nothing; models carry the figures (lane peaks_gib, router facts.peak_gib, Ollama vram.json / catalog estimated_vram_gb).
+Relax inventory.rs:439 and :521 on a Mac; old ids load and are ignored. Stripping ids waits for M4 (older binaries fail validate on id-less files).
+adopt.rs:93-98 stops requiring --gpus on a Mac. VramRecord (vram.rs:21-26) gains `pool_mib: Option<u64>` (measured_need drops size with no cards, vendor_load.rs:221).
+Status: api.rs:518 sends no GpuView on a Mac; StatusResponse (wire.rs:287) gains `memory`; CLI (main.rs:1329) prints `memory budget 104G held 97G free 7G` and one line per holder; unknown holder -> `?`, "sum is a lower bound".
+
+## 3. Run
+gpu_conflicts (planner.rs:19) and on_demand_unloads (:65) return empty on a Mac; fit_beside -> None (ops.rs:634-641). Run stops nothing, by rule. Other kinds with a recorded need get the pool fit; over budget refused naming holders and the verb that frees each (Q2).
+
+## 4. Ollama load fit
+Core `pool_fit(budget, need_gib, held)` lifted from MemoryCheck::Budget (llamacpp.rs:999-1031); decide_load calls it. Daemon `pool::held(inv, observations)` used by both plan_load sites (api.rs:952, ops.rs:1158); replaces NO_FREE_READER (vendor_load.rs:21-24, :131-133, :167-169).
+
+| Holder | Figure | Unknown when |
+|---|---|---|
+| llama-swap | GET /running (lanes.rs:579) x peaks_gib; forwarder 0 (swap.rs:1324-1330) | no answer / lane without peak |
+| Router | loaded models x facts.peak_gib | model without peak |
+| Ollama | /api/ps size per model, minus target | no answer |
+| LM Studio | loaded list, no size found (engine_api.rs:228) | anything loaded (Q3) |
+| Other | vram.json pool_mib | no record |
+
+Need: vram.json pool_mib, else catalog estimated_vram_gb, else refuse (vendor_load.rs:153-158 text). After a load record /api/ps size as pool_mib (ops.rs:1685-1704). Headroom: none (Q4). Fail closed on no budget / unknown holder / no answer. Resident shortcut and --force unchanged.
+
+## 5. Milestones
+- M1 host budget, tolerant schema, status. Tests: `mac_inventory_loads_with_and_without_gpu_ids`, `linux_inventory_without_gpus_is_still_refused`, `budget_migrates_from_stores_when_they_agree`, `disagreeing_store_budgets_leave_host_budget_unset`. `llmctl --host m5 status` shows `memory budget 104G …`, no `gpu 0 enrolled=`; workstation status byte-identical.
+- M2 pool fit + Ollama load. `mac_load_fits_the_pool_without_force` (replaces vendor_load.rs:270 test), `mac_load_over_budget_names_holders`, `mac_load_refuses_unknown_holder`, `mac_load_refuses_without_budget`, core `pool_fit_*`; load --help text. Live (flash-m5 97/104): estimate 5 passes without --force; 20 refused naming llama-swap/flash-m5 97G.
+- M3 router + run on the same list. `mac_run_stops_nothing_even_with_equal_ids`; mbp2 run dry-run unchanged; TUI memory line + snapshot test.
+- M4 cleanup after every Mac runs >= M1: strip ids, drop store mirrors; `mac_inventory_migration_strips_gpu_ids`.
+
+## 6. Owner questions (recommendation = 1)
+- Q1 lane and router budgets differ: (1) leave unset, print both, owner sets one; (2) smaller; (3) lane store's.
+- Q2 run of a workload over the pool: (1) refuse naming holders + freeing verb; (2) holders into STOP TARGETS; (3) start and warn.
+- Q3 LM Studio loaded, no size: (1) unknown -> refuse naming it; (2) catalog estimate else refuse; (3) ignore LM Studio.
+- Q4 headroom: (1) none, budget is the limit; (2) fixed 1 GiB; (3) per-host figure.
+
+Not checked: LM Studio size API; where migrated() is called; daemon files advise.rs, presets.rs, metrics.rs, coord.rs, recover.rs. Risk: an M4 id-less inventory is unreadable by a pre-M1 binary.
