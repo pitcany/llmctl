@@ -1,6 +1,6 @@
 # Plan: llmctl model identity (ADR-145)
 
-Status: owner answered "all 1" on 2026-12-14 (every recommendation in section 5). M1 built. Written by a Fable planner on 2026-12-14; no code yet.
+Status: owner answered "all 1" on 2026-12-14 (every recommendation in section 5). M1-M3 built (`bfe74f8`, `9a18f72`, `491aefc`). Written by a Fable planner on 2026-12-14; no code yet.
 Spot-checked: router.yaml:189 `llmctl_next: qwen4-35b`, router.yaml:372 `default_backend: qwen4-35b`,
 cutover-basalt-default.sh:16 `llmctl run qwen4-35b`, CatalogStore at llmctl-daemon/src/catalog.rs:45.
 
@@ -51,6 +51,14 @@ Risk: skipping step 3 after step 2 breaks the router's FP8 swap.
 Consumers touched: router.yaml:189,:169; ~/AI/services/lanes/qwen4/cutover-basalt-default.sh:16,24; ~/AI/services/strata.service:12 (comment); vault Service Inventory.md:73; unread grep hits in ~/AI/benchmarks/scripts/ (basalt-lane-install.sh, basalt-qwen4-probe.sh, strata028-prod-boot.sh, qwen4-g2-run.sh, basalt-vision-on.sh).
 No change: textbook-tutor profiles.yaml:27, kb config.py:15 + test, heal.yaml:13, router_aliases.json, hf2local deploy.py, llmctl-stack (only __pycache__).
 Merge risk: llm-router worktrees (.wt-cooldown etc.) hold old router.yaml copies.
+
+## 3b. What `records rename` must move (read 2026-12-14, workstation)
+The plan above named inventory.json and the SQL tables only. Everything keyed by a workload name:
+- SQL (`ops.sqlite3`), rows for `qwen4-35b`: intents 1, operations 78, samples 3453, audit_findings 23, audit_seen 1, recoveries 0, upgrades 0. `protected_journal` 0 mentions. `legacy_history` 0 mentions; it is imported history with `row_sha`, never rewritten.
+- `vram.json` keys `workload|model` (`vram.rs:36`, `vendor_load.rs:135`, `ops.rs:682`): `qwen4-35b|qwen4-35b-fp8` exists.
+- Per-workload files: `lanes/<w>.json` (`lanes.rs:94`, also read by `audit.rs:198`), `llamacpp/<w>.json` and `<w>.hooks.json` (`llamacpp.rs:83,87`), `ownership/<w>.apply-undo` and `<w>.previous` (`own.rs:438,444`). None exist for `qwen4-35b` today; the verb moves them when present.
+- Catalog `identities[].variants[].workload` (M2).
+- Not checked yet: the client status cache, the lane lease file, the five benchmark scripts, the Mac lane ids on the hosts.
 
 ## 4. Milestones (M1-M3 change nothing until a record is declared)
 | # | Ships | Acceptance |
