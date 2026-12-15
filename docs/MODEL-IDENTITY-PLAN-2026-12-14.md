@@ -1,6 +1,6 @@
 # Plan: llmctl model identity (ADR-145)
 
-Status: draft, awaiting owner answers (section 5). Written by a Fable planner on 2026-12-14; no code yet.
+Status: owner answered "all 1" on 2026-12-14 (every recommendation in section 5). M1 built. Written by a Fable planner on 2026-12-14; no code yet.
 Spot-checked: router.yaml:189 `llmctl_next: qwen4-35b`, router.yaml:372 `default_backend: qwen4-35b`,
 cutover-basalt-default.sh:16 `llmctl run qwen4-35b`, CatalogStore at llmctl-daemon/src/catalog.rs:45.
 

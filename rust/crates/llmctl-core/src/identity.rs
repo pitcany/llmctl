@@ -87,6 +87,44 @@ impl TryFrom<String> for WorkloadName {
     }
 }
 
+/// A model's one canonical id (`qwen4-35b`, ADR-145). Its builds and
+/// placements are variants ([`crate::catalog::ModelIdentity`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ModelId(String);
+
+impl ModelId {
+    pub fn new(raw: impl Into<String>) -> Result<Self, CoreError> {
+        let raw = raw.into();
+        validate_slug(&raw, "model id").map_err(CoreError::InvalidIdentity)?;
+        Ok(Self(raw))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ModelId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<ModelId> for String {
+    fn from(v: ModelId) -> String {
+        v.0
+    }
+}
+
+impl TryFrom<String> for ModelId {
+    type Error = CoreError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        ModelId::new(value)
+    }
+}
+
 /// One GPU on one host. Host-qualified by construction.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct GpuId {
@@ -279,6 +317,16 @@ mod tests {
         assert!(HostId::new("Has Space").is_err());
         assert!(WorkloadName::new("qwen3-coder").is_ok());
         assert!(WorkloadName::new("bad/name").is_err());
+    }
+
+    #[test]
+    fn model_id_is_a_slug() {
+        assert!(ModelId::new("qwen4-35b").is_ok());
+        assert!(ModelId::new("Qwen4-35B").is_err());
+        assert!(ModelId::new("qwen4:35b").is_err());
+        assert!(serde_json::from_str::<ModelId>("\"bad id\"").is_err());
+        let id: ModelId = serde_json::from_str("\"qwen4-35b\"").unwrap();
+        assert_eq!(serde_json::to_string(&id).unwrap(), "\"qwen4-35b\"");
     }
 
     #[test]

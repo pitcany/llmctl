@@ -28,7 +28,7 @@ pub mod swap;
 
 pub use error::CoreError;
 pub use identity::{
-    GpuId, HostId, IdempotencyKey, OperationId, UnitName, UnitScopeMarker, WorkloadName,
+    GpuId, HostId, IdempotencyKey, ModelId, OperationId, UnitName, UnitScopeMarker, WorkloadName,
 };
 pub use intent::DesiredIntent;
 pub use inventory::{

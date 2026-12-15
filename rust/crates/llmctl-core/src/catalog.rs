@@ -68,6 +68,34 @@ pub const EDITABLE: &[&str] = &[
     "metadata",
 ];
 
+/// One model and its variants on this host (ADR-145). A variant is a
+/// declared pointer at something the resolver already finds; attachments
+/// are never inferred from equal strings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelIdentity {
+    pub id: crate::identity::ModelId,
+    #[serde(default)]
+    pub variants: Vec<Variant>,
+}
+
+/// One build or placement of a model: a workload and the id its engine
+/// serves it under (served id, lane id, router section, Ollama tag).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Variant {
+    pub name: String,
+    pub workload: crate::identity::WorkloadName,
+    pub engine_id: String,
+    /// The preset alias, when the variant is a vLLM preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    /// The variant `serve MODEL` picks on this host when none serves.
+    #[serde(default)]
+    pub default: bool,
+    /// Other names that mean this variant (gateway routes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+}
+
 /// One model on this host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogModel {

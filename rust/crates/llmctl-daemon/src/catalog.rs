@@ -56,6 +56,10 @@ pub struct CatalogStore {
     /// Python launch profiles, verbatim.
     #[serde(default)]
     pub profiles: Vec<Value>,
+    /// Model ids and their variants (ADR-145). Not in `export`: the
+    /// Python registry has no such rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identities: Vec<llmctl_core::catalog::ModelIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
 }
@@ -803,6 +807,20 @@ pub async fn scan(state: &AppState, req: &ScanRequest) -> Result<ScanResponse, C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_catalog_without_identities_loads() {
+        let old = r#"{"revision": 3, "models": [], "profiles": []}"#;
+        let s: CatalogStore = serde_json::from_str(old).unwrap();
+        assert!(s.identities.is_empty() && s.revision == 3);
+        // An empty list is not written, so an older agent reads the file the same.
+        assert!(!serde_json::to_string(&s).unwrap().contains("identities"));
+        let with = r#"{"identities": [{"id": "qwen4-35b", "variants": [
+            {"name": "basalt", "workload": "basalt", "engine_id": "qwen4-35b-basalt", "default": true}]}]}"#;
+        let s: CatalogStore = serde_json::from_str(with).unwrap();
+        assert_eq!(s.identities[0].variants[0].workload.as_str(), "basalt");
+        assert!(serde_json::from_str::<CatalogStore>(r#"{"identities": [{"id": "Bad Id"}]}"#).is_err());
+    }
 
     #[test]
     fn scan_reads_each_store_kind() {
