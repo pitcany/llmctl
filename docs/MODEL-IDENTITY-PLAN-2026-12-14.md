@@ -58,7 +58,7 @@ The plan above named inventory.json and the SQL tables only. Everything keyed by
 - `vram.json` keys `workload|model` (`vram.rs:36`, `vendor_load.rs:135`, `ops.rs:682`): `qwen4-35b|qwen4-35b-fp8` exists.
 - Per-workload files: `lanes/<w>.json` (`lanes.rs:94`, also read by `audit.rs:198`), `llamacpp/<w>.json` and `<w>.hooks.json` (`llamacpp.rs:83,87`), `ownership/<w>.apply-undo` and `<w>.previous` (`own.rs:438,444`). None exist for `qwen4-35b` today; the verb moves them when present.
 - Catalog `identities[].variants[].workload` (M2).
-- Checked 2026-12-15: the client status cache is rewritten per status call; the lane lease file names no workload. Four benchmark scripts run/stop `qwen4-35b` meaning FP8 (basalt-lane-install.sh:17,30; basalt-qwen4-probe.sh:23,27; strata028-prod-boot.sh:7; qwen4-g2-run.sh:33): migration step 3b changes them to `qwen4-35b-fp8`. Without the change they fail loudly (unknown workload). Mac lane ids: still to read on the hosts (M5).
+- Checked 2026-12-15: the client status cache is rewritten per status call; the lane lease file names no workload. Four benchmark scripts run/stop `qwen4-35b` meaning FP8 (basalt-lane-install.sh:17,30; basalt-qwen4-probe.sh:23,27; strata028-prod-boot.sh:7; qwen4-g2-run.sh:33): migration step 3b changes them to `qwen4-35b-fp8`. Without the change they fail loudly (unknown workload). Mac lane ids (read 2026-12-15): mbp2 lane `qwen35b-m1`, m5 lane `qwen35b-m5`, both oMLX oQ4e-mtp, same pack, `useModelName: qwen4-35b`. m5 also has forwarder lane `qwen35b-m1` (to mbp2); the resolver does not list it on m5, so it gets no variant.
 
 ## 4. Milestones (M1-M3 change nothing until a record is declared)
 | # | Ships | Acceptance |
@@ -68,6 +68,8 @@ The plan above named inventory.json and the SQL tables only. Everything keyed by
 | M3 | Tier 0 + pick rule; `identities` in HostSnapshot; old agents return none | `a_model_id_picks_the_verified_serving_variant`, `nothing_serving_picks_the_host_default`, `no_default_is_ambiguous`, `a_wrong_model_on_the_unit_is_not_serving`, `old_engine_names_still_resolve` |
 | M4 | `records rename` + section 3 runbook | `rename_moves_inventory_and_db_rows`; status shows `qwen4-35b-fp8 … Stopped`, no `qwen4-35b` workload; `apply.sh --check` exit 0 |
 | M5 | Mac records; `model id show` / `alias list` show model, variants, verified state | `model id show qwen4-35b` -> `basalt Serving (verified)`, `fp8 Available`; `--host m5` lists the lane |
+
+M5 done 2026-12-15: `model id show` prints each variant's state (test `a_mac_lane_variant_shows_its_lane_state`). Declared live: mbp2 and m5 `qwen4-35b` variant `oq4e` (workload llama-swap, engine_id = the host's lane, default, no aliases). `alias list` not changed: it lists the Python gateway router aliases (router_aliases.json), not model ids. Catalog backups `catalog.json.bak-pre-m5-modelid-20261215` on each Mac.
 
 ## 5. Owner questions (recommendation = option 1)
 1. Records: (1) `identities` in per-host catalog.json; (2) new models.json; (3) one fleet file on the workstation.
