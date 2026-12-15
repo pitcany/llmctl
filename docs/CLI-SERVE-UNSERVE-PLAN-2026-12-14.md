@@ -7,7 +7,8 @@ Source: the engine-consistency audit of 2026-12-14 (summary page source
 Owner decision 2026-12-14: give the CLI what the TUI has. One verb pair starts and stops a model. The verb
 dispatches by origin to the existing paths. The old verbs stay.
 
-Paths are relative to `rust/crates/`. Every `file:line` was read on `main` at `fbe9176`. The Python tree `llmctl/` is not in scope.
+Paths are relative to `rust/crates/`. The `file:line` references were read on `main` at `fbe9176`, except those marked
+"audit", which come from the audit slices and were not read again. The Python tree `llmctl/` is not in scope.
 
 ## 1. Summary
 
@@ -23,9 +24,11 @@ Two facts found during planning differ from the audit text. Both change the desi
    `RowAction::Unload`. `hosts.rs:1383` sends it to `preview_unload` (`app.rs:1338-1345`). The worker calls
    `api.router_model` (`worker/unload.rs:8-46`), which is `llamacpp_load` (`llmctl-tui/src/api.rs:281-283`), which is
    `POST /v1/llamacpp/loads` (`llmctl-client/src/llamacpp.rs:273-274`). That path runs the model hooks and the
-   in-flight wait (`llmctl-daemon/src/llamacpp.rs:886-907`). All TUI screens share `row_actions`
-   (`serving.rs:299-346`, `navigation.rs:214-222`), so no other TUI stop path exists. The generic `/v1/unloads` is
-   used only for Ollama and LM Studio (`hosts.rs:1734-1744`, `worker/unload.rs:100-103`).
+   ordinary admission with its in-flight wait (`llmctl-daemon/src/llamacpp.rs:886-907`; `ops.rs:1291-1292`; the
+   router case of the wait is audit, slice 2). The Devices, Serving and Models screens share `row_actions`
+   (`serving.rs:299-346`, `navigation.rs:214-222`). The Run screen stops whole workloads only
+   (`app.rs:1129-1146`). So no TUI path sends a router model to `/v1/unloads`: that endpoint is used only for Ollama
+   and LM Studio (`hosts.rs:1734-1744`, `worker/unload.rs:100-103`).
 2. **The TUI Enter key cannot load a router model on a real agent.** `hosts.rs:1694` needs `m.supports_load`. That
    flag comes from the engine report (`worker.rs:697`). The agent sets it from `has_engine_load()`
    (`llmctl-daemon/src/api.rs:886`), which is true for Ollama only (`llmctl-core/src/recipe.rs:51-53`). The TUI
@@ -44,7 +47,7 @@ llmctl [--host H] unserve MODEL [--workload W] [--dry-run] [--wait] [--force] [-
 - `--dry-run` prints the resolution and the preview. It admits nothing.
 - `--wait` follows the operation to a terminal state (`watch_and_report`, `main.rs:3237-3296`).
 - `--force` has one meaning: do not wait for requests in flight; cut them. This is the meaning on `run`, `stop`
-  (`main.rs:98-102`), `lanes swap/stop` (`main.rs:633-635`) and `llamacpp load/unload`.
+  (`main.rs:99-102`), `lanes swap/stop` (`main.rs:633-635`) and `llamacpp load/unload`.
 - `--key` is the idempotency key, as on the old verbs.
 
 Not added (use the old verb): `--sync` (preset drift), `--evict` (router), `--keep-alive` and the fit skip
@@ -125,7 +128,7 @@ Rules:
 - **`--workload W`** drops candidates on other workloads.
 - **One candidate left:** resolved. The request carries the id as the engine lists it (`x:latest`), not the text typed.
 - **More than one left:** refuse. Print each candidate as `host · workload · origin · id · state` and the hint
-  `add --host H or --workload W`. Exit 6.
+  `add --host H or --workload W, or type the preset alias`. Exit 6.
 - **None:** exit 5. Print where to look: `llmctl status --all`, `preset list`, `lanes show W`, `engine W`.
 - **Not matched on purpose:** preset `model_id` (a weights path or HF repo), catalog record names, on-disk weights,
   gateway aliases, the upstream id of a lane. These belong to the model-identity decision (section 8).
@@ -152,11 +155,9 @@ The list of enrolled hosts exists on the workstation only (`llmctl-cli/src/enrol
 
 | Origin | State | `serve` | `unserve` |
 |---|---|---|---|
-| `unit` | stopped | `cmd_mutate(OpKind::Run)`: `POST /v1/plans`, then `POST /v1/operations` (`main.rs:1559-1627`) | no-op, exit 0 |
-| `unit` | serving | no-op, exit 0 | `cmd_mutate(OpKind::Stop)` (`main.rs:1000-1006`) |
-| `unit` | running, model not verified | refuse (state unknown) | `cmd_mutate(OpKind::Stop)` |
-| `preset` | workload stopped, or serves another preset | `preset_cmds::run` (`preset_cmds.rs:302-350`): `preset_run`, then `cmd_mutate(Run)` with the profile | no-op, exit 0: "PRESET is not serving" |
-| `preset` | workload serves this preset's served name | no-op, exit 0 | `cmd_mutate(OpKind::Stop)` on the linked workload |
+| `unit` | any | `cmd_mutate(OpKind::Run)`: `POST /v1/plans`, then `POST /v1/operations` (`main.rs:1559-1627`). The agent decides; a run of a serving workload is its own no-op plan. | `cmd_mutate(OpKind::Stop)` (`main.rs:1000-1006`). The plan stops the unit only when it runs. |
+| `preset` | not serving (see below) | `preset_cmds::run` (`preset_cmds.rs:302-350`): `preset_run`, then `cmd_mutate(Run)` with the profile | no-op, exit 0: "PRESET is not serving" |
+| `preset` | serving | the same call; the agent answers "already renders it" and the run plan is a no-op | `cmd_mutate(OpKind::Stop)` on the linked workload |
 | `lane` | llama-swap running, lane not loaded | `lanes_swap {unload: false}`: `POST /v1/lane-swaps` (`main.rs:2771-2815`) | no-op, exit 0 |
 | `lane` | loaded | no-op, exit 0 (`already_loaded`) | `lanes_swap {unload: true}` (`main.rs:2816-2852`) |
 | `router_model` | router running, not loaded | `llamacpp_load {unload: false}`: `POST /v1/llamacpp/loads` (`llamacpp_cmd.rs:633-685`) | no-op, exit 0 (`not_loaded`) |
@@ -167,14 +168,18 @@ The list of enrolled hosts exists on the workstation only (`llmctl-cli/src/enrol
 | `vendor_model` LM Studio | loaded | no-op, exit 0 | `POST /v1/unloads` |
 | any model on a model server | the service is stopped | refuse, with the hint `llmctl run W` (owner question 4) | no-op, exit 0 |
 
+A preset is "serving" when its link is active (`PresetLink.active`) AND the linked workload's verified model equals
+the preset's served name. This is the TUI rule (`hosts.rs:892-896`). The served name alone is not enough: two presets
+can share one. Today no two presets do (`llmctl preset list`, 2026-12-14: five aliases, five served names).
+
 Differences from the TUI decision, on purpose:
 
-- **`unserve` acts only when MODEL is Serving or Loaded.** The TUI stop arm falls through to "stop the service" for a
+- **`unserve` of a preset, lane or model acts only when it is Serving or Loaded.** The TUI stop arm falls through to "stop the service" for a
   preset row and a unit row (`hosts.rs:1748`). On a preset whose workload serves another preset, that would stop the
   other model. The shared `stop_action` returns `Refusal::NotServing`; the TUI wrapper keeps its fall-through for
   its own rows.
-- **A workload name is the alias of `run` / `stop`.** `serve ollama` starts the Ollama service. `unserve ollama`
-  stops it, with all its models. The resolution line says so.
+- **A `unit` candidate is the alias of `run` / `stop`.** The CLI adds no state rule of its own. `serve ollama` starts
+  the Ollama service. `unserve ollama` stops it, with all its models. The resolution line says so.
 - **A stopped model server is not started by `serve MODEL`.** The TUI starts the service on Enter
   (`hosts.rs:1690-1692`) and the model needs a second Enter. The CLI refuses and names the command.
 - **The unit path uses `/v1/operations`, as CLI `run` does.** The TUI uses `/v1/switches` (`worker.rs:535-542`). The
@@ -287,7 +292,7 @@ Each milestone is one or more commits, compiles, and is tested on its own. Run o
 | M0 | Characterization only. Add to `llmctl-tui/tests/start_stop.rs` one table test: for each kind (`vllm` unit, preset, `llama_swap`, `llama_cpp_router`, `ollama`, `lm_studio`) and each state (`Available`, `Loaded`/`Serving`, `Unknown`, service stopped), the `start` and `stop` of `row_actions` (action variant or refusal text). | the new test | `cargo test -p llmctl-tui` green on `main` before any move |
 | M1 | `llmctl-client/src/resolve.rs` with the kind functions, `ModelList` + constructors, `verified_model`, `ollama_tag_eq`. TUI re-exports. `engine_api::same_model` calls `ollama_tag_eq`. | unit tests in `resolve.rs`: kind fallback by workload name; `launchd` kind + name `llama-swap`; `from_lanes` and `from_engine_report`; `x` vs `x:latest` both ways, `x:q4` not equal | `cargo test -p llmctl-client`; `cargo test -p llmctl-tui` with no test edit; `cargo check -p llmctl-daemon` |
 | M2 | `ModelFacts`, `Action`, `Refusal`, `start_action`, `stop_action`. The TUI Model arm calls them (section 3.2). | unit test per row of the section 4 table, both verbs; the `NotServing` case | `cargo test -p llmctl-client`; `cargo test -p llmctl-tui` with no test edit |
-| M3 | `HostSnapshot`, `candidates`, `resolve` (tiers, merge, `--workload`, ambiguity). Pure. | fixtures, one per name kind 1-8, plus: workload name beats preset alias; unit + preset merge (`qwen3.8-27b-heretic`); forwarder lane skipped (`qwen35b-m1` on m5 is not a candidate, on mbp2 it is); same tag on two hosts → ambiguous, then `--workload`/host filter → one; `ollama` workload on three hosts → ambiguous; `x` finds `x:latest` and returns `x:latest`; no match → empty; a Mac `model` that is a program path does not match a model name | `cargo test -p llmctl-client` |
+| M3 | `HostSnapshot`, `candidates`, `resolve` (tiers, merge, `--workload`, ambiguity). Pure. | fixtures, one per name kind 1-8, plus: two presets with one served name → ambiguous by served name, one by alias; a preset whose link is not active is not serving; workload name beats preset alias; unit + preset merge (`qwen3.8-27b-heretic`); forwarder lane skipped (`qwen35b-m1` on m5 is not a candidate, on mbp2 it is); same tag on two hosts → ambiguous, then `--workload`/host filter → one; `ollama` workload on three hosts → ambiguous; `x` finds `x:latest` and returns `x:latest`; no match → empty; a Mac `model` that is a program path does not match a model name | `cargo test -p llmctl-client` |
 | M4 | CLI: `Command::Serve`, `Command::Unserve`, new `llmctl-cli/src/serve_cmd.rs` (snapshot reads, resolution line, dispatch, exit mapper). `cmd_mutate`, `cmd_load`, `cmd_unload`, `llamacpp_cmd::load` become `pub(crate)`; the two lane bodies of `cmd_lanes` (`main.rs:2771-2852`) move into one `pub(crate)` function. | fake-engine e2e, one new test per file: `e2e.rs` (serve by workload name and by served id; unserve; unknown → 5; `--dry-run` admits nothing: `ops` list unchanged), `presets_e2e.rs` (serve by alias and by served name; unserve of a preset that does not serve → 0, nothing stopped), `lanes_e2e.rs` (serve/unserve a lane; refusal → 4), `llamacpp_e2e.rs` (serve/unserve; `decision: refuse` → 4; hooks listed), `cli_names.rs` (help lists both verbs). Unit test of the exit mapper. | the named test files only: `cargo test -p llmctl-cli --test e2e serve` and the same for the other four |
 | M5 | Scope per the answer to owner question 1. Recommended: the "found on" hint over the enrolled hosts. | unit test of the hint text from two snapshots; one unreachable host → "not asked" | `cargo test -p llmctl-cli` named tests |
 | M6 | TUI fix: the router load arm does not need `supports_load` (`hosts.rs:1694`). A behaviour change, its own commit. | TUI test with a router fixture `supports_load: false` → Enter opens the load preview | `cargo test -p llmctl-tui` |
@@ -311,20 +316,24 @@ Each milestone is one or more commits, compiles, and is tested on its own. Run o
 
 Build: `cargo build -p llmctl-cli`, `cargo clippy --workspace`, and the test targets of section 7.
 
-Live, read-only (each must admit nothing; compare `llmctl ops` before and after):
+Precondition for the m5 lane checks: `llmctl --host m5 lanes show llama-swap` prints `DRIFT` today (read 2026-12-14).
+A lane load is refused while the records differ from the file, also with `--dry-run` (`lanes.rs:709-713`). Import the
+m5 lanes again first (owner step, with `--config`), or run checks 3 and 9 on mbp2 with `qwen4b-m1`.
+
+Live, read-only (every command has `--dry-run` or cannot resolve; each must admit nothing; compare `llmctl ops` before and after):
 
 1. `llmctl serve basalt --dry-run` prints the same plan as `llmctl run basalt --dry-run`.
 2. `llmctl serve qwen27b --dry-run` prints the same as `llmctl run qwen27b --dry-run`.
 3. `llmctl --host m5 serve flash-m5 --dry-run` prints the same lanes as `llmctl --host m5 lanes swap llama-swap flash-m5 --dry-run`.
 4. `llmctl serve nomic-embed-text --dry-run` resolves to `nomic-embed-text:latest` on `ollama`.
 5. `llmctl serve no-such-model; echo $?` prints 5.
-6. `llmctl serve flash-m5; echo $?` on the workstation prints 5 and the "found on: m5" hint. Nothing is admitted on m5.
+6. `llmctl serve flash-m5 --dry-run; echo $?` on the workstation prints 5 and the "found on: m5" hint. Nothing is admitted on m5.
 7. `llmctl serve qwen35b-m1 --dry-run`: the hint names mbp2 only, not the forwarder lane on m5.
-8. `llmctl --host mbp2 unserve qwen4b-m1` while the lane is not running: exit 0, "not loaded", no operation.
+8. `llmctl --host mbp2 unserve qwen4b-m1 --dry-run`: exit 0; it prints "not loaded" or "would unload", and no operation.
 9. `time llmctl --host m5 serve flash-m5 --dry-run`: record the time.
 
-Live, one write pair, only with the owner present: `serve` then `unserve` of one small Ollama model on the
-workstation with `--wait`; `llmctl engine ollama` shows it loaded, then not loaded. A test that swaps a GPU workload
+Live, one write pair, only with the owner present: `serve` then `unserve` of one small Ollama tag that is NOT loaded
+before the test and that nothing else uses, on the workstation with `--wait`; `llmctl engine ollama` shows it loaded, then not loaded. A test that swaps a GPU workload
 goes through `longjob start --router`.
 
 ## 8. Risks, interactions and non-goals
@@ -337,8 +346,10 @@ Risks:
 - **A wrong match acts on a real service.** Mitigations: exact match only, tiers, refusal on ambiguity, local scope by
   default, the resolution line before every action.
 - **The TUI refactor changes a decision by accident.** Mitigation: M0 before M1, and no edit to an existing TUI test in M1 and M2.
-- **Stale lane records on m5** (audit slice 5, finding 2): a lane that is gone resolves and the swap fails; a live
-  lane that is not in the records does not resolve. Fix: `lanes import` on m5 with `--config` (not part of this plan).
+- **Stale lane records on m5** (audit slice 5, finding 2; `DRIFT` confirmed 2026-12-14): every lane load on m5 is
+  refused until the records match the file (`lanes.rs:709-713`), with the old verb and with `serve`. A lane that is
+  gone still resolves; a live lane that is not in the records does not. Fix: `lanes import` on m5 with `--config`
+  (not part of this plan).
 - **Latency through the bridge** for a model id (several reads). Measured in M4; section 6 names the later option.
 - **`serve TAG` on a Mac Ollama refuses** without a fit skip (audit slice 2, finding 3). `serve` reports exit 4 and
   names `load --force`. It does not hide the host gap.
