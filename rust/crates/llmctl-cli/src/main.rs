@@ -222,7 +222,11 @@ enum Command {
         key: Option<String>,
     },
     /// What a workload's engine reports: readiness, servable and loaded
-    /// models.
+    /// models, the verbs that load and unload them, and a params block
+    /// per loaded model (context, max tokens, sampling, chat template,
+    /// tool calling, reasoning, quantization, kv cache; `-` = the engine
+    /// does not say). Params are read from the engine on this request
+    /// only; llama-swap is never asked (a request could start a lane).
     Engine {
         name: String,
         #[arg(long)]
@@ -3268,8 +3272,14 @@ async fn cmd_unload(
 async fn cmd_engine(cli: &Cli, name: &str, json: bool) -> Result<u8, CliError> {
     let client = connect(cli)?;
     let r = client.engine_report(name).await?;
+    // On demand, a separate route: an older agent answers 404.
+    let params = if r.state == "ready" { Some(client.engine_params(name).await) } else { None };
     if json {
-        println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+        let mut v = serde_json::to_value(&r).unwrap_or_default();
+        if let (Some(Ok(p)), Some(o)) = (&params, v.as_object_mut()) {
+            o.insert("params".into(), serde_json::to_value(p).unwrap_or_default());
+        }
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
         return Ok(0);
     }
     println!("{} ({}, {} protocol): {}", r.workload, r.engine_kind, r.protocol, r.state);
@@ -3290,7 +3300,51 @@ async fn cmd_engine(cli: &Cli, name: &str, json: bool) -> Result<u8, CliError> {
     for line in engine_verb_hints(&r.engine_kind, &r.workload) {
         println!("{line}");
     }
+    match &params {
+        None => {}
+        Some(Ok(p)) => {
+            for line in params_block(p) {
+                println!("{line}");
+            }
+        }
+        Some(Err(ClientError::Api { status: 404, .. })) => {
+            println!("  params:   not reported by this agent (older version)")
+        }
+        Some(Err(e)) => println!("  params:   - ({e})"),
+    }
     Ok(if r.state == "ready" { 0 } else { 1 })
+}
+
+/// The uniform params block of `engine W`: one group per model, `-` for
+/// what the engine does not expose.
+fn params_block(p: &llmctl_client::wire::ParamsReport) -> Vec<String> {
+    fn or_dash<T: std::fmt::Display>(v: &Option<T>) -> String {
+        v.as_ref().map(|x| x.to_string()).unwrap_or_else(|| "-".into())
+    }
+    if let Some(note) = &p.note {
+        return vec![format!("  params:   {note}")];
+    }
+    if p.models.is_empty() {
+        return vec!["  params:   - (no loaded model reported)".into()];
+    }
+    let mut out = Vec::new();
+    for m in &p.models {
+        out.push(format!("  params ({}):", m.model));
+        out.push(format!("    context        {}", or_dash(&m.context_length)));
+        out.push(format!("    max tokens     {}", or_dash(&m.max_tokens)));
+        out.push(format!(
+            "    sampling       temperature={} top_p={} top_k={}",
+            or_dash(&m.temperature),
+            or_dash(&m.top_p),
+            or_dash(&m.top_k)
+        ));
+        out.push(format!("    chat template  {}", or_dash(&m.chat_template)));
+        out.push(format!("    tool calling   {}", or_dash(&m.tool_calling)));
+        out.push(format!("    reasoning      {}", or_dash(&m.reasoning)));
+        out.push(format!("    quantization   {}", or_dash(&m.quantization)));
+        out.push(format!("    kv cache       {}", or_dash(&m.kv_cache_type)));
+    }
+    out
 }
 
 /// The verbs that work where `load` / `unload` do not: the wire flags
@@ -3515,6 +3569,29 @@ mod tests {
         assert_eq!(s(&w(running, "Running", "Ready", "alive", None)), "");
         assert_eq!(s(&w(stopped, "Stopped", "NotReady", "gave_up", Some("restart"))), "recover=restart");
         assert_eq!(s(&w(running, "Stopped", "NotReady", "gave_up", Some("restart"))), "recover=restart state=gave_up");
+    }
+
+    #[test]
+    fn params_block_prints_a_dash_for_what_the_engine_hides() {
+        use llmctl_client::wire::{ModelParams, ParamsReport};
+        let p = ParamsReport {
+            workload: "basalt".into(),
+            models: vec![ModelParams {
+                model: "qwen4-35b-basalt".into(),
+                context_length: Some(131072),
+                temperature: Some(1.0),
+                tool_calling: Some("yes".into()),
+                ..Default::default()
+            }],
+            note: None,
+        };
+        let text = super::params_block(&p).join("\n");
+        assert!(text.contains("params (qwen4-35b-basalt):"), "{text}");
+        assert!(text.contains("context        131072"), "{text}");
+        assert!(text.contains("temperature=1 top_p=- top_k=-"), "{text}");
+        assert!(text.contains("quantization   -") && text.contains("kv cache       -"), "{text}");
+        let swap = ParamsReport { note: Some("not readable without loading".into()), ..Default::default() };
+        assert_eq!(super::params_block(&swap), vec!["  params:   not readable without loading".to_string()]);
     }
 
     #[test]

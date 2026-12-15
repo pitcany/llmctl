@@ -100,6 +100,16 @@ gateway alias file; that file alone does not create a live route.
 serve and what is loaded. `status` includes observed readiness and intent. A model
 name in a listing is not proof of successful generation.
 
+When the engine is ready, `engine WORKLOAD` also prints a `params` block for each
+loaded or served model: context, max tokens, sampling (temperature, top_p, top_k),
+chat template (a name, or yes/no), tool calling, reasoning, quantization and kv
+cache type. The agent reads them from the engine when you ask, from read-only
+endpoints: llama.cpp `/props`, vLLM and Strata `/v1/models`, Ollama `/api/ps` and
+`/api/show` (loaded models only, no `:cloud` tags), LM Studio `/api/v0/models`. A
+value the engine does not expose shows `-`. For llama-swap the block says
+`not readable without loading`: llmctl sends no request that could start a lane.
+An older agent says `not reported by this agent`.
+
 `status --all --json` prints one JSON array: one `status --json` object per host,
 this host first. A host that does not answer is `{"host": H, "error": "..."}`.
 Stdout holds only the JSON.
