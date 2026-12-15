@@ -818,6 +818,15 @@ async fn a_mac_adopts_without_gpu_ids() {
     let with_ids = enrollment(&["--gpus", "0"]);
     assert_eq!(with_ids["status"], "fail", "{with_ids}");
     assert!(with_ids["detail"].as_str().unwrap().contains("leave out --gpus"), "{with_ids}");
+    // A record on a Mac takes no ids either.
+    let out = Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
+        .arg("--socket")
+        .arg(&d.socket)
+        .args(["enroll", "x", "--observe", "http://h:9300/v1", "--engine-kind", "ollama", "--model", "m", "--gpu", "0"])
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success() && text.contains("no GPU ids (ADR-147): leave out --gpu"), "{text}");
 }
 
 /// `adopt --readiness-timeout`: shown by the preview, range-checked, and a

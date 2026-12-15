@@ -83,6 +83,9 @@ pub async fn enroll(state: &AppState, req: &EnrollRequest) -> Result<RecordRespo
         UnitName::systemd(UnitScopeMarker::User, format!("llmctl-next-record-{name}.service"))
     }
     .map_err(|e| OpsError::Invalid(e.to_string()))?;
+    if mac && !req.gpus.is_empty() {
+        return Err(OpsError::Invalid("a Mac has no GPU ids (ADR-147): leave out --gpu".into()));
+    }
     let gpus: Vec<GpuId> = if req.gpus.is_empty() {
         inv.gpus.clone()
     } else {
