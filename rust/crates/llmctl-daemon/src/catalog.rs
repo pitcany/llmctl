@@ -547,7 +547,7 @@ pub(crate) fn check_identities(ids: &[cat::ModelIdentity], t: &Targets) -> Resul
                 }
             } else if kind == "llama_swap" {
                 if !t.lanes.get(w).is_some_and(|l| l.iter().any(|x| x == e)) {
-                    return bad(format!("{at}: {w} has no lane {e:?} (`llmctl lanes list {w}`)"));
+                    return bad(format!("{at}: {w} has no lane {e:?} (`llmctl lanes show {w}`)"));
                 }
             } else if kind == "llama_cpp_router" {
                 if !t.router.get(w).is_some_and(|l| l.iter().any(|x| x == e)) {

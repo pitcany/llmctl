@@ -851,6 +851,24 @@ mod tests {
     }
 
     #[test]
+    fn a_mac_lane_variant_shows_its_lane_state() {
+        // m5: one llama-swap; the model id names its own lane, never a lane on another host.
+        let mac = |loaded: &[&str]| HostSnapshot {
+            host: "m5".into(),
+            workloads: vec![running("llama-swap", "llama_swap", None)],
+            models: [("llama-swap".to_string(), list(&["qwen35b-m5", "flash-m5"], loaded))].into(),
+            identities: serde_json::from_value(serde_json::json!([{"id": "qwen4-35b", "variants": [
+                {"name": "oq4e", "workload": "llama-swap", "engine_id": "qwen35b-m5", "default": true}]}]))
+            .unwrap(),
+            ..Default::default()
+        };
+        let c = one(&[mac(&["flash-m5"])], "qwen4-35b");
+        assert_eq!((c.variant.as_deref(), c.id.as_str(), c.state.as_str()), (Some("oq4e"), "qwen35b-m5", "Available"));
+        let c = one(&[mac(&["qwen35b-m5"])], "qwen4-35b");
+        assert_eq!((c.variant.as_deref(), c.state.as_str(), c.origin), (Some("oq4e"), "Loaded", Origin::Lane));
+    }
+
+    #[test]
     fn nothing_serving_picks_the_host_default() {
         let mut ws = with_qwen4("ol");
         ws.workloads.iter_mut().find(|w| w.name == "basalt").unwrap().process = "Stopped".into();

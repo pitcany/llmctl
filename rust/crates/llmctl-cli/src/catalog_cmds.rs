@@ -138,7 +138,8 @@ pub enum ModelIdCmd {
     },
 }
 
-fn print_identity(m: &ModelIdentity) {
+/// `states`: variant name -> its state on this host (`show` reads them; `list` does not).
+fn print_identity(m: &ModelIdentity, states: &std::collections::BTreeMap<String, String>) {
     println!("{}", m.id);
     if m.variants.is_empty() {
         println!("  (no variants)");
@@ -151,10 +152,11 @@ fn print_identity(m: &ModelIdentity) {
         if !v.aliases.is_empty() {
             tail.push(format!("aliases {}", v.aliases.join(",")));
         }
+        let state = states.get(&v.name).map(|s| format!("{s:<10} ")).unwrap_or_default();
         println!(
-            "  {:<16} {:<18} {:<28} {}{}",
+            "  {:<16} {state}{:<18} {:<28} {}{}",
             v.name,
-            v.workload,
+            v.workload.as_str(),
             v.engine_id,
             if v.default { "default " } else { "" },
             tail.join(" · ")
@@ -400,7 +402,7 @@ pub async fn cmd_model_catalog(cli: &Cli, cmd: ModelCatalogCmd) -> Result<u8, Cl
                     } else if resp.identities.is_empty() {
                         println!("no model ids on this host (`llmctl model id set ID VARIANT …`)");
                     } else {
-                        resp.identities.iter().for_each(print_identity);
+                        resp.identities.iter().for_each(|m| print_identity(m, &Default::default()));
                     }
                     Ok(0)
                 }
@@ -411,9 +413,16 @@ pub async fn cmd_model_catalog(cli: &Cli, cmd: ModelCatalogCmd) -> Result<u8, Cl
                         return Ok(1);
                     };
                     if json {
+                        // shortcut: --json prints the record only, no states; add them when a script needs them.
                         println!("{}", serde_json::to_string_pretty(&m).unwrap());
                     } else {
-                        print_identity(&m);
+                        // The same read `serve` makes; a variant whose target is gone shows no state.
+                        let snap = crate::serve_cmd::snapshot(&client, cli.host.as_deref(), &id).await?;
+                        let states = llmctl_client::resolve::candidates(std::slice::from_ref(&snap), &id)
+                            .into_iter()
+                            .filter_map(|c| Some((c.variant?, c.state)))
+                            .collect();
+                        print_identity(&m, &states);
                     }
                     Ok(0)
                 }
@@ -431,7 +440,7 @@ pub async fn cmd_model_catalog(cli: &Cli, cmd: ModelCatalogCmd) -> Result<u8, Cl
                         println!("{}", serde_json::to_string_pretty(&resp).unwrap());
                         return Ok(0);
                     }
-                    print_identity(&resp.identity);
+                    print_identity(&resp.identity, &Default::default());
                     println!(
                         "  {} (catalog revision {})",
                         if resp.changed { "saved" } else { "no change" },
@@ -450,7 +459,7 @@ pub async fn cmd_model_catalog(cli: &Cli, cmd: ModelCatalogCmd) -> Result<u8, Cl
                         println!("{}", serde_json::to_string_pretty(&resp).unwrap());
                         return Ok(0);
                     }
-                    print_identity(&resp.identity);
+                    print_identity(&resp.identity, &Default::default());
                     if resp.changed {
                         println!("  removed {what} (catalog revision {})", resp.revision);
                     } else if !applying {
