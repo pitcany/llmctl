@@ -404,3 +404,14 @@ Non-goals:
    (a) No. `serve`/`unserve` and the TUI use the hooked path; record the two paths as known gaps.
    (b) Yes: the generic `unload W M` on a router refuses and names `llamacpp unload`; the unload that `run` plans for a router gets the hook steps.
    Recommendation: (a). No router is enrolled today, and (b) changes the planner and the agent. Do (b) before the first router is enrolled.
+
+## 10. Owner answers (2026-12-14)
+
+1. Host search: (a) local host only; on no match, a read-only "found on" hint over the enrolled hosts.
+2. Lane swaps: (a) inherit the gap; the preview prints one line that llama-swap's matrix decides.
+3. Exit codes: (a) the new mapping applies to `serve`/`unserve` only; old verbs keep their codes.
+4. Server stopped: (a) refuse with exit 4 and name `llmctl run W`.
+5. Verb names: (a) `serve` / `unserve`.
+6. Router hook-skipping paths: (a) not in this milestone; record as known gaps, fix before the first router is enrolled.
+
+Questions 3 and 5 were taken at the recommendation and stated to the owner, who did not object; 1, 2, 4 and 6 were answered by the owner.
