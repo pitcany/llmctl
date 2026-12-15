@@ -320,6 +320,46 @@ pub struct ModelEditRequest {
     pub unset: Vec<String>,
 }
 
+pub use llmctl_core::catalog::{ModelIdentity, Variant};
+
+/// Add or replace one variant of a model id (ADR-145). The model is
+/// created by its first variant. `default` moves this host's default here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelIdSetRequest {
+    pub protocol: u32,
+    pub id: String,
+    pub variant: Variant,
+}
+
+/// Remove a model id, or one variant of it. Without `confirm` a preview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelIdRmRequest {
+    pub protocol: u32,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelIdResponse {
+    /// The model after the write (for `rm`: before it).
+    pub identity: ModelIdentity,
+    /// `set`: something changed. `rm`: removed.
+    pub changed: bool,
+    /// `rm` only: the token that removes exactly this.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub confirm: String,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelIdListResponse {
+    pub identities: Vec<ModelIdentity>,
+    pub revision: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelEnableRequest {
     pub protocol: u32,
@@ -501,6 +541,18 @@ impl ControlClient {
 
     pub async fn model_enable(&self, req: &ModelEnableRequest) -> Result<ModelWriteResponse, ClientError> {
         self.post_json("/v1/catalog/models/enable", req).await
+    }
+
+    pub async fn model_ids(&self) -> Result<ModelIdListResponse, ClientError> {
+        self.get_json("/v1/catalog/ids").await
+    }
+
+    pub async fn model_id_set(&self, req: &ModelIdSetRequest) -> Result<ModelIdResponse, ClientError> {
+        self.post_json("/v1/catalog/ids/set", req).await
+    }
+
+    pub async fn model_id_rm(&self, req: &ModelIdRmRequest) -> Result<ModelIdResponse, ClientError> {
+        self.post_json("/v1/catalog/ids/rm", req).await
     }
 
     pub async fn model_delete(&self, req: &ModelDeleteRequest) -> Result<ModelDeleteResponse, ClientError> {

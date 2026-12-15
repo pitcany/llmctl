@@ -6,7 +6,8 @@ use clap::Subcommand;
 
 use llmctl_client::catalog::{
     CatalogImportRequest, CatalogModel, ModelAddRequest, ModelDeleteRequest, ModelEditRequest,
-    ModelEnableRequest, ModelWriteResponse, ScanRequest,
+    ModelEnableRequest, ModelIdRmRequest, ModelIdSetRequest, ModelIdentity, ModelWriteResponse,
+    ScanRequest, Variant,
 };
 use llmctl_client::wire::PROTOCOL_VERSION;
 
@@ -72,6 +73,12 @@ pub enum ModelCatalogCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Model ids (ADR-145): one name per model, its builds and placements
+    /// as variants that point at a workload and the id its engine serves.
+    Id {
+        #[command(subcommand)]
+        cmd: ModelIdCmd,
+    },
     /// Walk the declared stores: weights the catalog does not name, and
     /// records whose weights are gone. --add records what is new.
     Scan {
@@ -82,6 +89,77 @@ pub enum ModelCatalogCmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand, Clone)]
+pub enum ModelIdCmd {
+    /// The model ids on this host and their variants.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// One model id and its variants.
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add or replace one variant. The first variant creates the model id.
+    /// Refused when the workload, lane, router model or preset does not
+    /// exist, or a name would mean two things.
+    Set {
+        id: String,
+        variant: String,
+        #[arg(long)]
+        workload: String,
+        /// What the engine serves it as: served id, lane id, router model, Ollama tag.
+        #[arg(long)]
+        engine_id: String,
+        /// The vLLM preset alias, when the variant is a preset.
+        #[arg(long)]
+        preset: Option<String>,
+        /// Make this the variant `serve` picks on this host (moves it from another).
+        #[arg(long)]
+        default: bool,
+        /// Another name for this variant (a gateway route). Repeatable.
+        #[arg(long = "alias")]
+        aliases: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a model id, or one variant. Without --confirm a preview with the token.
+    Rm {
+        id: String,
+        variant: Option<String>,
+        #[arg(long)]
+        confirm: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn print_identity(m: &ModelIdentity) {
+    println!("{}", m.id);
+    if m.variants.is_empty() {
+        println!("  (no variants)");
+    }
+    for v in &m.variants {
+        let mut tail = Vec::new();
+        if let Some(p) = &v.preset {
+            tail.push(format!("preset {p}"));
+        }
+        if !v.aliases.is_empty() {
+            tail.push(format!("aliases {}", v.aliases.join(",")));
+        }
+        println!(
+            "  {:<16} {:<18} {:<28} {}{}",
+            v.name,
+            v.workload,
+            v.engine_id,
+            if v.default { "default " } else { "" },
+            tail.join(" · ")
+        );
+    }
 }
 
 #[derive(Subcommand, Clone)]
@@ -311,6 +389,76 @@ pub async fn cmd_model_catalog(cli: &Cli, cmd: ModelCatalogCmd) -> Result<u8, Cl
                 println!("  dry run. Delete exactly this with --confirm {}", resp.confirm);
             }
             Ok(0)
+        }
+        ModelCatalogCmd::Id { cmd } => {
+            ensure_protocol(&client).await?;
+            match cmd {
+                ModelIdCmd::List { json } => {
+                    let resp = client.model_ids().await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp.identities).unwrap());
+                    } else if resp.identities.is_empty() {
+                        println!("no model ids on this host (`llmctl model id set ID VARIANT …`)");
+                    } else {
+                        resp.identities.iter().for_each(print_identity);
+                    }
+                    Ok(0)
+                }
+                ModelIdCmd::Show { id, json } => {
+                    let resp = client.model_ids().await?;
+                    let Some(m) = resp.identities.into_iter().find(|m| m.id.as_str() == id) else {
+                        eprintln!("no model id {id:?} on this host");
+                        return Ok(1);
+                    };
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&m).unwrap());
+                    } else {
+                        print_identity(&m);
+                    }
+                    Ok(0)
+                }
+                ModelIdCmd::Set { id, variant, workload, engine_id, preset, default, aliases, json } => {
+                    let workload = match llmctl_core::WorkloadName::new(workload) {
+                        Ok(w) => w,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            return Ok(2);
+                        }
+                    };
+                    let variant = Variant { name: variant, workload, engine_id, preset, default, aliases };
+                    let resp = client.model_id_set(&ModelIdSetRequest { protocol: PROTOCOL_VERSION, id, variant }).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                        return Ok(0);
+                    }
+                    print_identity(&resp.identity);
+                    println!(
+                        "  {} (catalog revision {})",
+                        if resp.changed { "saved" } else { "no change" },
+                        resp.revision
+                    );
+                    Ok(0)
+                }
+                ModelIdCmd::Rm { id, variant, confirm, json } => {
+                    let applying = confirm.is_some();
+                    let what = match &variant {
+                        Some(v) => format!("variant {v} of {id}"),
+                        None => format!("model id {id} and every variant"),
+                    };
+                    let resp = client.model_id_rm(&ModelIdRmRequest { protocol: PROTOCOL_VERSION, id, variant, confirm }).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                        return Ok(0);
+                    }
+                    print_identity(&resp.identity);
+                    if resp.changed {
+                        println!("  removed {what} (catalog revision {})", resp.revision);
+                    } else if !applying {
+                        println!("  dry run. Remove {what} with --confirm {}", resp.confirm);
+                    }
+                    Ok(0)
+                }
+            }
         }
         ModelCatalogCmd::Scan { store, add, json } => {
             ensure_protocol(&client).await?;

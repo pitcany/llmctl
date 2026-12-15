@@ -22,7 +22,8 @@ use serde_json::Value;
 use llmctl_client::catalog::{
     CatalogImportRequest, CatalogImportResponse, CatalogListResponse, ModelAddRequest,
     ModelDeleteRequest, ModelDeleteResponse, ModelEditRequest, ModelEnableRequest,
-    ModelWriteResponse, ScanFound, ScanRequest, ScanResponse,
+    ModelIdListResponse, ModelIdResponse, ModelIdRmRequest, ModelIdSetRequest, ModelWriteResponse,
+    ScanFound, ScanRequest, ScanResponse,
 };
 use llmctl_core::catalog::{self as cat, CatalogModel, RowOutcome, RowReport};
 use llmctl_core::{ModelStore, StoreKind};
@@ -464,6 +465,191 @@ pub async fn enable(state: &AppState, req: &ModelEnableRequest) -> Result<ModelW
     Ok(ModelWriteResponse { changes: changes(&old, &m), model: m, revision })
 }
 
+/// What a variant may point at on this host (ADR-145 M2): workloads by
+/// name with their kind and expected model, lane ids and router section
+/// ids per workload, preset aliases, and the vLLM workloads presets run on.
+#[derive(Debug, Default)]
+pub(crate) struct Targets {
+    pub workloads: std::collections::BTreeMap<String, (String, String)>,
+    pub lanes: std::collections::BTreeMap<String, Vec<String>>,
+    pub router: std::collections::BTreeMap<String, Vec<String>>,
+    pub presets: Vec<String>,
+    pub vllm: Vec<String>,
+}
+
+async fn targets(state: &AppState) -> Result<Targets, CatalogError> {
+    let inv = state.ops.inventory().await;
+    let mut t = Targets::default();
+    for w in &inv.workloads {
+        let name = w.name.to_string();
+        let kind = w.engine_kind.to_string();
+        match llmctl_core::recipe::workload_kind(Some(&kind), &w.engine, &name) {
+            "llama_swap" => {
+                let store = crate::lanes::read_store(&crate::lanes::store_path(state, &name))
+                    .await
+                    .map_err(|e| CatalogError::Io(e.to_string()))?;
+                t.lanes.insert(name.clone(), store.map(|s| s.records.lanes.iter().map(|l| l.id.clone()).collect()).unwrap_or_default());
+            }
+            "llama_cpp_router" => {
+                let store = crate::llamacpp::read_store(&crate::llamacpp::store_path(state, &name))
+                    .await
+                    .map_err(|e| CatalogError::Io(e.to_string()))?;
+                t.router.insert(name.clone(), store.map(|s| s.records.model_ids()).unwrap_or_default());
+            }
+            _ => {}
+        }
+        t.workloads.insert(name, (kind, w.model.clone()));
+    }
+    t.vllm = crate::presets::vllm_workloads(&inv).iter().map(|w| w.name.to_string()).collect();
+    t.presets = crate::presets::load_all().0.into_iter().map(|r| r.preset.alias).collect();
+    Ok(t)
+}
+
+/// Every rule a set of model ids must keep. Pure, so a write is checked
+/// whole before it is saved.
+pub(crate) fn check_identities(ids: &[cat::ModelIdentity], t: &Targets) -> Result<(), CatalogError> {
+    let bad = |m: String| Err(CatalogError::Invalid(m));
+    let mut claimed: std::collections::BTreeMap<String, String> = Default::default();
+    for m in ids {
+        let id = m.id.as_str();
+        if t.workloads.contains_key(id) {
+            return bad(format!(
+                "model id {id:?} is a workload name; one name means one thing (rename the workload first, ADR-145 M4)"
+            ));
+        }
+        if m.variants.iter().filter(|v| v.default).count() > 1 {
+            return bad(format!("model {id} has more than one default variant"));
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for v in &m.variants {
+            let at = format!("{id}/{}", v.name);
+            if llmctl_core::ModelId::new(v.name.clone()).is_err() {
+                return bad(format!("variant name {:?} must be 1..=64 chars of [a-z0-9-]", v.name));
+            }
+            if !names.insert(v.name.as_str()) {
+                return bad(format!("model {id} names variant {} twice", v.name));
+            }
+            if v.engine_id.trim().is_empty() {
+                return bad(format!("{at}: engine_id is empty"));
+            }
+            let w = v.workload.as_str();
+            let Some((kind, model)) = t.workloads.get(w) else {
+                return bad(format!("{at}: no workload {w:?} on this host"));
+            };
+            let kind = llmctl_core::recipe::workload_kind(Some(kind), "", w);
+            let e = v.engine_id.as_str();
+            if let Some(p) = &v.preset {
+                if !t.presets.contains(p) {
+                    return bad(format!("{at}: no preset {p:?}"));
+                }
+                if !t.vllm.iter().any(|x| x == w) {
+                    return bad(format!("{at}: presets run on a vLLM workload with one env file; {w} is not one"));
+                }
+            } else if kind == "llama_swap" {
+                if !t.lanes.get(w).is_some_and(|l| l.iter().any(|x| x == e)) {
+                    return bad(format!("{at}: {w} has no lane {e:?} (`llmctl lanes list {w}`)"));
+                }
+            } else if kind == "llama_cpp_router" {
+                if !t.router.get(w).is_some_and(|l| l.iter().any(|x| x == e)) {
+                    return bad(format!("{at}: router {w} has no model {e:?}"));
+                }
+            } else if kind != "ollama" && kind != "lm_studio" && e != model {
+                return bad(format!("{at}: {w} serves {model:?}, not {e:?}"));
+            }
+            // One served thing, one variant; one alias, one model.
+            for key in std::iter::once(format!("{w}|{e}")).chain(v.aliases.iter().map(|a| format!("alias|{a}"))) {
+                if let Some(prev) = claimed.insert(key.clone(), at.clone()) {
+                    return bad(format!("{at} and {prev} both claim {}", key.replace('|', " ")));
+                }
+            }
+        }
+    }
+    for m in ids {
+        if claimed.contains_key(&format!("alias|{}", m.id)) {
+            return bad(format!("{} is a model id and an alias of another model", m.id));
+        }
+    }
+    Ok(())
+}
+
+pub async fn list_ids(state: &AppState) -> Result<ModelIdListResponse, CatalogError> {
+    let store = load(state).await?;
+    Ok(ModelIdListResponse { identities: store.identities, revision: store.revision })
+}
+
+pub async fn set_id(state: &AppState, req: &ModelIdSetRequest) -> Result<ModelIdResponse, CatalogError> {
+    let _one = state.adopt_lock.lock().await;
+    let id = llmctl_core::ModelId::new(req.id.clone()).map_err(|e| CatalogError::Invalid(e.to_string()))?;
+    let mut store = load(state).await?;
+    let mut ids = store.identities.clone();
+    let pos = match ids.iter().position(|m| m.id == id) {
+        Some(p) => p,
+        None => {
+            ids.push(cat::ModelIdentity { id: id.clone(), variants: vec![] });
+            ids.len() - 1
+        }
+    };
+    let m = &mut ids[pos];
+    if req.variant.default {
+        for v in &mut m.variants {
+            v.default = false;
+        }
+    }
+    match m.variants.iter_mut().find(|v| v.name == req.variant.name) {
+        Some(v) => *v = req.variant.clone(),
+        None => m.variants.push(req.variant.clone()),
+    }
+    let identity = m.clone();
+    if ids == store.identities {
+        return Ok(ModelIdResponse { identity, changed: false, confirm: String::new(), revision: store.revision });
+    }
+    check_identities(&ids, &targets(state).await?)?;
+    store.identities = ids;
+    let revision = save(state, store).await?;
+    Ok(ModelIdResponse { identity, changed: true, confirm: String::new(), revision })
+}
+
+pub async fn rm_id(state: &AppState, req: &ModelIdRmRequest) -> Result<ModelIdResponse, CatalogError> {
+    let _one = state.adopt_lock.lock().await;
+    let mut store = load(state).await?;
+    let Some(pos) = store.identities.iter().position(|m| m.id.as_str() == req.id) else {
+        return Err(CatalogError::Unknown(format!("no model id {:?} on this host", req.id)));
+    };
+    let identity = store.identities[pos].clone();
+    if let Some(v) = &req.variant {
+        if !identity.variants.iter().any(|x| &x.name == v) {
+            return Err(CatalogError::Unknown(format!("model {} has no variant {v:?}", req.id)));
+        }
+    }
+    let token = format!(
+        "id-{}",
+        &digest(format!("{}\n{}\n{}", req.id, req.variant.as_deref().unwrap_or(""), store.revision).as_bytes())[7..23]
+    );
+    match req.confirm.as_deref() {
+        None => return Ok(ModelIdResponse { identity, changed: false, confirm: token, revision: store.revision }),
+        Some(c) if c != token => {
+            return Err(CatalogError::Refused(
+                "the confirm token does not match this removal at this catalog revision; preview again".into(),
+            ))
+        }
+        Some(_) => {}
+    }
+    match &req.variant {
+        Some(v) => {
+            let m = &mut store.identities[pos];
+            m.variants.retain(|x| &x.name != v);
+            if m.variants.is_empty() {
+                store.identities.remove(pos);
+            }
+        }
+        None => {
+            store.identities.remove(pos);
+        }
+    }
+    let revision = save(state, store).await?;
+    Ok(ModelIdResponse { identity, changed: true, confirm: token, revision })
+}
+
 /// What still names `m`: a workload whose model is its name or source, and a
 /// preset whose `model_id` is its path or source.
 fn references(m: &CatalogModel, workloads: &[(String, String)], presets: &[(String, String)]) -> Vec<String> {
@@ -807,6 +993,74 @@ pub async fn scan(state: &AppState, req: &ScanRequest) -> Result<ScanResponse, C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_targets() -> Targets {
+        let mut t = Targets::default();
+        t.workloads.insert("basalt".into(), ("basalt".into(), "qwen4-35b-basalt".into()));
+        t.workloads.insert("qwen4-35b".into(), ("vllm".into(), "qwen4-35b-fp8".into()));
+        t.workloads.insert("llama-swap".into(), ("launchd".into(), "/bin/llama-swap".into()));
+        t.workloads.insert("ollama".into(), ("ollama".into(), "ollama".into()));
+        t.lanes.insert("llama-swap".into(), vec!["qwen35b-m5".into()]);
+        t
+    }
+
+    fn ident(json: serde_json::Value) -> Vec<cat::ModelIdentity> {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn refusal(ids: serde_json::Value) -> String {
+        match check_identities(&ident(ids), &fixture_targets()) {
+            Err(e) => e.to_string(),
+            Ok(()) => "accepted".into(),
+        }
+    }
+
+    #[test]
+    fn a_variant_naming_a_missing_lane_is_refused() {
+        let ok = serde_json::json!([{"id": "qwen4", "variants": [
+            {"name": "basalt", "workload": "basalt", "engine_id": "qwen4-35b-basalt", "default": true},
+            {"name": "m5", "workload": "llama-swap", "engine_id": "qwen35b-m5"},
+            {"name": "ol", "workload": "ollama", "engine_id": "qwen4:35b"}]}]);
+        assert_eq!(refusal(ok), "accepted");
+        let r = refusal(serde_json::json!([{"id": "qwen4", "variants": [
+            {"name": "m5", "workload": "llama-swap", "engine_id": "nope"}]}]));
+        assert!(r.contains("has no lane \"nope\""), "{r}");
+        let r = refusal(serde_json::json!([{"id": "qwen4", "variants": [
+            {"name": "x", "workload": "gone", "engine_id": "a"}]}]));
+        assert!(r.contains("no workload \"gone\""), "{r}");
+        let r = refusal(serde_json::json!([{"id": "qwen4", "variants": [
+            {"name": "b", "workload": "basalt", "engine_id": "other"}]}]));
+        assert!(r.contains("serves \"qwen4-35b-basalt\""), "{r}");
+        let r = refusal(serde_json::json!([{"id": "qwen4", "variants": [
+            {"name": "p", "workload": "basalt", "engine_id": "x", "preset": "missing"}]}]));
+        assert!(r.contains("no preset"), "{r}");
+    }
+
+    #[test]
+    fn model_id_rules_keep_one_meaning_per_name() {
+        // A model id may not be a workload name before the M4 rename.
+        let r = refusal(serde_json::json!([{"id": "qwen4-35b", "variants": []}]));
+        assert!(r.contains("is a workload name"), "{r}");
+        let r = refusal(serde_json::json!([{"id": "qwen4", "variants": [
+            {"name": "a", "workload": "ollama", "engine_id": "x", "default": true},
+            {"name": "b", "workload": "ollama", "engine_id": "y", "default": true}]}]));
+        assert!(r.contains("more than one default"), "{r}");
+        let r = refusal(serde_json::json!([
+            {"id": "one", "variants": [{"name": "a", "workload": "ollama", "engine_id": "x"}]},
+            {"id": "two", "variants": [{"name": "b", "workload": "ollama", "engine_id": "x"}]}]));
+        assert!(r.contains("both claim ollama x"), "{r}");
+        let r = refusal(serde_json::json!([
+            {"id": "one", "variants": [{"name": "a", "workload": "ollama", "engine_id": "x", "aliases": ["gw"]}]},
+            {"id": "two", "variants": [{"name": "b", "workload": "ollama", "engine_id": "y", "aliases": ["gw"]}]}]));
+        assert!(r.contains("both claim alias gw"), "{r}");
+        let r = refusal(serde_json::json!([
+            {"id": "one", "variants": [{"name": "a", "workload": "ollama", "engine_id": "x", "aliases": ["two"]}]},
+            {"id": "two", "variants": []}]));
+        assert!(r.contains("is a model id and an alias"), "{r}");
+        let r = refusal(serde_json::json!([{"id": "one", "variants": [
+            {"name": "Bad", "workload": "ollama", "engine_id": "x"}]}]));
+        assert!(r.contains("variant name"), "{r}");
+    }
 
     #[test]
     fn a_catalog_without_identities_loads() {

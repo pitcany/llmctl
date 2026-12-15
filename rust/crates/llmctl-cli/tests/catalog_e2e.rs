@@ -338,3 +338,39 @@ fn scan_lists_a_record_without_a_store_whose_path_is_gone() {
     // A scan of one store checks only that store's records.
     assert!(json(&a, &["model", "scan", "--store", "hf2local", "--json"])["missing"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn model_ids_are_set_checked_and_removed_with_a_token() {
+    let a = start();
+    assert_eq!(json(&a, &["model", "id", "list", "--json"]), serde_json::json!([]));
+    // A unit variant must name what the workload serves.
+    let (code, out, err) = cli(&a, &["model", "id", "set", "coder-model", "main", "--workload", "coder", "--engine-id", "other"]);
+    assert_ne!(code, 0, "{out}{err}");
+    assert!(err.contains("serves \"fake/coder\""), "{err}");
+    let (code, _, err) = cli(&a, &["model", "id", "set", "coder", "main", "--workload", "coder", "--engine-id", "fake/coder"]);
+    assert_ne!(code, 0);
+    assert!(err.contains("is a workload name"), "{err}");
+    let r = json(&a, &["model", "id", "set", "coder-model", "main", "--workload", "coder", "--engine-id", "fake/coder", "--default", "--json"]);
+    assert_eq!(r["changed"], true);
+    let r = json(&a, &["model", "id", "set", "coder-model", "ol", "--workload", "ollama", "--engine-id", "coder:7b", "--default", "--alias", "gw-coder", "--json"]);
+    let v = r["identity"]["variants"].as_array().unwrap();
+    assert_eq!((v[0]["default"].as_bool(), v[1]["default"].as_bool()), (Some(false), Some(true)), "default moved: {r}");
+    let (code, out, _) = cli(&a, &["model", "id", "show", "coder-model"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("coder:7b") && out.contains("aliases gw-coder"), "{out}");
+    // rm previews, refuses a wrong token, removes with the right one.
+    let p = json(&a, &["model", "id", "rm", "coder-model", "main", "--json"]);
+    assert_eq!(p["changed"], false);
+    let (code, _, _) = cli(&a, &["model", "id", "rm", "coder-model", "main", "--confirm", "id-wrong"]);
+    assert_ne!(code, 0);
+    let token = p["confirm"].as_str().unwrap();
+    let r = json(&a, &["model", "id", "rm", "coder-model", "main", "--confirm", token, "--json"]);
+    assert_eq!(r["changed"], true);
+    let ids = json(&a, &["model", "id", "list", "--json"]);
+    assert_eq!(ids[0]["variants"].as_array().unwrap().len(), 1, "{ids}");
+    // The export to Python carries no identities.
+    let out = a.root.join("export.json");
+    let (code, _, err) = cli(&a, &["catalog", "export", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!std::fs::read_to_string(&out).unwrap().contains("coder-model"));
+}

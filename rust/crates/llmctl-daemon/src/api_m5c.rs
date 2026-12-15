@@ -34,6 +34,9 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/catalog/models/edit", post(catalog_edit))
         .route("/v1/catalog/models/enable", post(catalog_enable))
         .route("/v1/catalog/models/delete", post(catalog_delete))
+        .route("/v1/catalog/ids", get(model_ids))
+        .route("/v1/catalog/ids/set", post(model_id_set))
+        .route("/v1/catalog/ids/rm", post(model_id_rm))
         .route("/v1/history/import", post(history_import))
         .route("/v1/history", get(history_list))
         .route("/v1/catalog/scan", post(catalog_scan))
@@ -227,6 +230,26 @@ async fn catalog_delete(
 ) -> Result<Json<cat::ModelDeleteResponse>, M5cError> {
     check_protocol(req.protocol)?;
     Ok(Json(crate::catalog::delete(&state, &req).await?))
+}
+
+async fn model_ids(State(state): State<Arc<AppState>>) -> Result<Json<cat::ModelIdListResponse>, M5cError> {
+    Ok(Json(crate::catalog::list_ids(&state).await?))
+}
+
+async fn model_id_set(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<cat::ModelIdSetRequest>,
+) -> Result<Json<cat::ModelIdResponse>, M5cError> {
+    check_protocol(req.protocol)?;
+    Ok(Json(crate::catalog::set_id(&state, &req).await?))
+}
+
+async fn model_id_rm(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<cat::ModelIdRmRequest>,
+) -> Result<Json<cat::ModelIdResponse>, M5cError> {
+    check_protocol(req.protocol)?;
+    Ok(Json(crate::catalog::rm_id(&state, &req).await?))
 }
 
 async fn history_import(

@@ -211,7 +211,7 @@ fn find(alias: &str) -> Result<Record, PresetsError> {
 
 /// The adopted vLLM workload(s) a preset can run on: engine vLLM, managed,
 /// exactly one EnvironmentFile.
-fn vllm_workloads(inv: &HostInventory) -> Vec<&WorkloadDefinition> {
+pub(crate) fn vllm_workloads(inv: &HostInventory) -> Vec<&WorkloadDefinition> {
     inv.workloads
         .iter()
         .filter(|w| w.engine_kind == EngineKind::Vllm)

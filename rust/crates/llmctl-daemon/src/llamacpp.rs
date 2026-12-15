@@ -87,7 +87,7 @@ pub fn hooks_path(state: &AppState, workload: &str) -> PathBuf {
     state.paths.data_dir.join("llamacpp").join(format!("{workload}.hooks.json"))
 }
 
-async fn read_store(path: &Path) -> Result<Option<RouterStore>, LanesError> {
+pub(crate) async fn read_store(path: &Path) -> Result<Option<RouterStore>, LanesError> {
     match tokio::fs::read(path).await {
         Ok(b) => serde_json::from_slice(&b)
             .map(Some)
