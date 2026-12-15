@@ -4,8 +4,8 @@
 //! `load`/`unload`). No new endpoint; every check stays on the agent.
 
 use llmctl_client::resolve::{
-    engine_kind, model_server, resolve, start_action, stop_action, Action, Candidate, HostSnapshot,
-    ModelList, Origin, Refusal, Unresolved,
+    candidates, engine_kind, model_server, resolve, start_action, stop_action, Action, Candidate,
+    HostSnapshot, ModelList, Origin, Refusal, Unresolved,
 };
 use llmctl_client::wire::{codes, PROTOCOL_VERSION};
 use llmctl_client::{ClientError, ControlClient};
@@ -154,6 +154,10 @@ async fn serve(cli: &Cli, args: &ServeArgs, unserve: bool) -> Result<u8, CliErro
         }
         Err(Unresolved::NotFound) => {
             not_found(&snap, name, args.workload.as_deref());
+            let elsewhere = ask_elsewhere(cli.host.as_deref(), name).await;
+            for line in found_on(&elsewhere, name, args.workload.as_deref(), verb) {
+                eprintln!("{line}");
+            }
             return Ok(5);
         }
     };
@@ -248,6 +252,58 @@ fn not_found(snap: &HostSnapshot, name: &str, workload: Option<&str>) {
     eprintln!("look in: llmctl status --all · llmctl preset list · llmctl lanes show W · llmctl engine W");
 }
 
+/// Every enrolled host except the one searched, read-only, concurrently,
+/// each bounded by the status timeout. The list of enrolled hosts exists on
+/// the workstation only.
+async fn ask_elsewhere(searched: Option<&str>, name: &str) -> Vec<(String, Result<HostSnapshot, String>)> {
+    let hosts = super::enroll::load_hosts();
+    let skip = searched.and_then(|h| super::enroll::find_host(&hosts, h)).map(|r| r.name.clone());
+    let tasks: Vec<_> = hosts
+        .hosts
+        .iter()
+        .filter(|h| Some(&h.name) != skip.as_ref())
+        .map(|h| {
+            let (host, alias, name) = (h.name.clone(), h.ssh_alias.clone(), name.to_string());
+            let task = tokio::spawn(async move {
+                let client = ControlClient::connect_bridge(&alias);
+                match tokio::time::timeout(limit(), snapshot(&client, Some(&host), &name)).await {
+                    Ok(r) => r.map_err(|e| e.to_string()),
+                    Err(_) => Err(format!("no answer within {} s", limit().as_secs())),
+                }
+            });
+            (h.name.clone(), task)
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (host, task) in tasks {
+        out.push((host, task.await.unwrap_or_else(|e| Err(format!("the ask failed: {e}")))));
+    }
+    out
+}
+
+/// The hint lines: where else `name` exists, and which hosts did not answer.
+fn found_on(answers: &[(String, Result<HostSnapshot, String>)], name: &str, workload: Option<&str>, verb: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (host, answer) in answers {
+        match answer {
+            Ok(snap) => {
+                for c in candidates(std::slice::from_ref(snap), name) {
+                    if workload.is_none_or(|w| c.workload == w) {
+                        lines.push(format!(
+                            "found on: {host} · {} · {} · {} → llmctl --host {host} {verb} {name}",
+                            c.workload,
+                            c.origin.label(),
+                            c.state
+                        ));
+                    }
+                }
+            }
+            Err(why) => lines.push(format!("not asked: {host} ({why})")),
+        }
+    }
+    lines
+}
+
 async fn dispatch(cli: &Cli, client: &ControlClient, args: &ServeArgs, action: Action) -> Result<u8, CliError> {
     let (dry_run, wait, force, key) = (args.dry_run, args.wait, args.force, args.key.clone());
     let unload = matches!(action, Action::VendorUnload { .. });
@@ -299,6 +355,38 @@ async fn dispatch(cli: &Cli, client: &ControlClient, args: &ServeArgs, action: A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hint_names_where_the_model_is_and_who_did_not_answer() {
+        let status: llmctl_client::wire::StatusResponse = serde_json::from_value(serde_json::json!({
+            "host": "m5", "platform": "macos", "inventory_revision": 1, "generated_at": "2026-12-14T00:00:00Z",
+            "workloads": [{
+                "name": "llama-swap", "engine": "launchd", "model": "-", "gpus": [], "port": 8080,
+                "unit": "u", "intent": "{}", "process": "Running", "readiness": "Ready",
+                "served_model": null, "served_model_verified": false, "observed_at": null,
+                "observation_unknown": false
+            }]
+        }))
+        .unwrap();
+        let mut lanes = ModelList { available: vec!["flash-m5".into()], loaded: Some(vec![]), ..Default::default() };
+        lanes.supports_load = true;
+        let m5 = HostSnapshot {
+            host: "m5".into(),
+            workloads: status.workloads,
+            models: [("llama-swap".to_string(), lanes)].into(),
+            ..Default::default()
+        };
+        let answers = vec![("m5".to_string(), Ok(m5)), ("mbp2".to_string(), Err("no answer within 8 s".to_string()))];
+        assert_eq!(
+            found_on(&answers, "flash-m5", None, "serve"),
+            [
+                "found on: m5 · llama-swap · lane · Available → llmctl --host m5 serve flash-m5",
+                "not asked: mbp2 (no answer within 8 s)",
+            ]
+        );
+        assert_eq!(found_on(&answers, "flash-m5", Some("other"), "serve"), ["not asked: mbp2 (no answer within 8 s)"]);
+        assert_eq!(found_on(&answers, "nope", None, "unserve").len(), 1);
+    }
 
     fn api(code: &str) -> ClientError {
         ClientError::Api { status: 409, code: code.into(), message: String::new(), details: None }
