@@ -90,12 +90,12 @@ pub async fn preview(state: &AppState, req: &AdoptRequest) -> Result<AdoptionPre
     if let Some(w) = inv.workloads.iter().find(|w| w.port == req.port) {
         problems.push(format!("port {} is used by {}", req.port, w.name));
     }
-    for gpu in &req.gpus {
+    let mac = inv.platform == llmctl_core::Platform::Macos;
+    for gpu in req.gpus.iter().filter(|_| !mac) {
         if !inv.gpus.iter().any(|g| g.index == *gpu) {
             problems.push(format!("gpu {gpu} is not in this host's inventory"));
         }
     }
-    let mac = inv.platform == llmctl_core::Platform::Macos;
     if mac && !req.gpus.is_empty() {
         problems.push("a Mac has no GPU ids (ADR-147): leave out --gpus".into());
     } else if req.gpus.is_empty() && !mac {

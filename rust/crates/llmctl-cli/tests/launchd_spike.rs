@@ -413,8 +413,6 @@ fn adopt_own_release_byte_identical_and_drift_detected() {
             "/usr/bin/python3",
             "--port",
             &port.to_string(),
-            "--gpus",
-            "9",
         ],
     );
     assert!(ok, "{text}");
@@ -434,8 +432,6 @@ fn adopt_own_release_byte_identical_and_drift_detected() {
             "/usr/bin/python3",
             "--port",
             &port.to_string(),
-            "--gpus",
-            "9",
             "--confirm",
             &digest,
         ],
@@ -519,8 +515,6 @@ fn secret_looking_env_is_refused_at_adoption() {
             "/usr/bin/python3",
             "--port",
             &port.to_string(),
-            "--gpus",
-            "9",
         ],
     );
     assert!(!ok, "secret env must fail the preview: {text}");
