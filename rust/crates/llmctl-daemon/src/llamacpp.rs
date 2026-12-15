@@ -635,7 +635,12 @@ pub async fn facts(state: &AppState, req: RouterFactsRequest) -> Result<RouterMo
     if req.clear.iter().any(|c| c == "budget") {
         store.budget_gib = None;
     }
-    crate::pool::follow_store_budget(state, store.budget_gib).await?;
+    if req.budget_gib.is_some() || req.clear.iter().any(|c| c == "budget") {
+        crate::pool::follow_store_budget(state, store.budget_gib).await?;
+    } else {
+        // Not a budget change: the store keeps its own figure (a Mac read the host's).
+        store.budget_gib = read_store(&path).await?.and_then(|s| s.budget_gib);
+    }
     store.updated_at = Utc::now();
     save_store(&path, &store).await.map_err(LanesError::Io)?;
     models(state, &req.workload).await

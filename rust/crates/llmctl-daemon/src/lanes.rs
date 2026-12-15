@@ -1021,6 +1021,8 @@ pub async fn memory(
             req.workload, req.workload
         ))
     })?;
+    // The store's own figure: saved back unless this request sets the budget.
+    let own_budget = store.budget_gib;
     crate::pool::use_host_budget(state, &mut store.budget_gib).await;
     let before = (store.budget_gib, store.peaks_gib.clone());
     if let Some(file) = &req.from_registry {
@@ -1054,7 +1056,11 @@ pub async fn memory(
     }
     let changed = before != (store.budget_gib, store.peaks_gib.clone());
     if changed {
-        save_store(&path, &store).await.map_err(LanesError::Io)?;
+        let mut saved = store.clone();
+        if req.budget_gib.is_none() {
+            saved.budget_gib = own_budget;
+        }
+        save_store(&path, &saved).await.map_err(LanesError::Io)?;
         tracing::info!(workload = %req.workload, budget = ?store.budget_gib, "lane memory figures changed");
     }
     let report = store.budget_report(&store.records);
