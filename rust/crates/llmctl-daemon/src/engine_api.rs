@@ -124,7 +124,7 @@ async fn probe_llamacpp_router(port: u16, timeout: Duration) -> EngineAnswer {
     }
 }
 
-async fn get_json(port: u16, path: &str, timeout: Duration) -> Result<Value, HttpProbe> {
+pub(crate) async fn get_json(port: u16, path: &str, timeout: Duration) -> Result<Value, HttpProbe> {
     match probe_http::request(port, Method::GET, path, None, timeout).await {
         Err(()) => Err(HttpProbe::Unreachable),
         Ok((status, _)) if !(200..300).contains(&status) => Err(HttpProbe::Status(status)),

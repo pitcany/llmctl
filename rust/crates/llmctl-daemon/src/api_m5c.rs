@@ -35,6 +35,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/catalog/models/enable", post(catalog_enable))
         .route("/v1/catalog/models/delete", post(catalog_delete))
         .route("/v1/catalog/ids", get(model_ids))
+        .route("/v1/memory", get(memory))
         .route("/v1/catalog/ids/set", post(model_id_set))
         .route("/v1/catalog/ids/rm", post(model_id_rm))
         .route("/v1/history/import", post(history_import))
@@ -231,6 +232,10 @@ async fn catalog_delete(
 ) -> Result<Json<cat::ModelDeleteResponse>, M5cError> {
     check_protocol(req.protocol)?;
     Ok(Json(crate::catalog::delete(&state, &req).await?))
+}
+
+async fn memory(State(state): State<Arc<AppState>>) -> Json<llmctl_client::wire::MemoryResponse> {
+    Json(crate::pool::report(&state).await)
 }
 
 async fn model_ids(State(state): State<Arc<AppState>>) -> Result<Json<cat::ModelIdListResponse>, M5cError> {

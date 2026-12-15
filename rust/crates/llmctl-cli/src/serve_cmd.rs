@@ -344,7 +344,7 @@ async fn dispatch(cli: &Cli, client: &ControlClient, args: &ServeArgs, action: A
                 if unload {
                     println!("  would unload {model} from {workload}");
                 } else {
-                    println!("  would load {model} on {workload}; the agent checks the VRAM fit at admission and can refuse");
+                    println!("  would load {model} on {workload}; the agent checks the memory fit at admission and can refuse");
                 }
                 return Ok(0);
             }

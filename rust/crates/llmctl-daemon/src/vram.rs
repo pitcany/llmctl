@@ -23,7 +23,20 @@ pub struct VramRecord {
     pub model: String,
     /// MiB per card index.
     pub per_card: BTreeMap<u32, u64>,
+    /// A Mac's need from its one pool (ADR-147), MiB. `per_card` is still
+    /// written beside it so an older binary reads the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_mib: Option<u64>,
     pub measured_at: DateTime<Utc>,
+}
+
+impl VramRecord {
+    /// What the model takes from a Mac's pool, GiB: the pool figure, else
+    /// the cards' sum (a record from before ADR-147).
+    pub fn pool_gib(&self) -> Option<f64> {
+        let mib = self.pool_mib.or_else(|| Some(self.per_card.values().sum::<u64>()).filter(|m| *m > 0))?;
+        Some(mib as f64 / 1024.0)
+    }
 }
 
 pub type Store = BTreeMap<String, VramRecord>;
@@ -105,6 +118,7 @@ pub async fn remember(
         workload: def.name.to_string(),
         model: def.model.clone(),
         per_card,
+        pool_mib: None,
         measured_at: Utc::now(),
     };
     insert(&store_path(data_dir), key(def), record.clone()).await.ok()?;

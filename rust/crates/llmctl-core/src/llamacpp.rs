@@ -999,37 +999,46 @@ pub fn decide_load(
             budget_gib,
             need_gib,
             loaded,
-        } => {
-            let Some(budget) = budget_gib else {
-                return LoadDecision::Refuse("no memory budget is set for this host".into());
-            };
-            let Some(need) = need_gib else {
-                return LoadDecision::Refuse(format!("{model} has no peak memory figure"));
-            };
-            let mut total = need.max(0.0).ceil() as u64;
-            for (id, peak) in loaded {
-                match peak {
-                    Some(g) => total += g.max(0.0).ceil() as u64,
-                    None => {
-                        return LoadDecision::Refuse(format!(
-                            "{id} holds memory and has no peak figure: the sum is unknown"
-                        ))
-                    }
-                }
-            }
-            if total <= *budget {
-                LoadDecision::Load(format!("fits the memory budget: {total}G of {budget}G at peak"))
-            } else {
-                LoadDecision::Refuse(format!(
-                    "over the memory budget: {total}G at peak > {budget}G ({} loaded)",
-                    if loaded.is_empty() {
-                        "nothing else".to_string()
-                    } else {
-                        loaded.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>().join(", ")
-                    }
-                ))
-            }
+        } => match pool_fit(model, *budget_gib, *need_gib, loaded) {
+            Ok(r) => LoadDecision::Load(r),
+            Err(r) => LoadDecision::Refuse(r),
+        },
+    }
+}
+
+/// A Mac's one pool (ADR-147): `model` at `need_gib` beside every holder
+/// at its figure must fit `budget_gib`. Fails closed: no budget, no need,
+/// or a holder with no figure refuses. `Ok` = the accept reason.
+pub fn pool_fit(
+    model: &str,
+    budget_gib: Option<u64>,
+    need_gib: Option<f64>,
+    loaded: &[(String, Option<f64>)],
+) -> Result<String, String> {
+    let Some(budget) = budget_gib else {
+        return Err("no memory budget is set for this host".into());
+    };
+    let Some(need) = need_gib else {
+        return Err(format!("{model} has no peak memory figure"));
+    };
+    let mut total = need.max(0.0).ceil() as u64;
+    for (id, peak) in loaded {
+        match peak {
+            Some(g) => total += g.max(0.0).ceil() as u64,
+            None => return Err(format!("{id} holds memory and has no peak figure: the sum is unknown")),
         }
+    }
+    if total <= budget {
+        Ok(format!("fits the memory budget: {total}G of {budget}G at peak"))
+    } else {
+        Err(format!(
+            "over the memory budget: {total}G at peak > {budget}G ({} loaded)",
+            if loaded.is_empty() {
+                "nothing else".to_string()
+            } else {
+                loaded.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>().join(", ")
+            }
+        ))
     }
 }
 
@@ -1318,6 +1327,25 @@ pub fn is_preset_only(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_fit_sums_every_holder_against_the_budget() {
+        let held = vec![("llama-swap/flash-m5".to_string(), Some(97.0))];
+        assert_eq!(pool_fit("qwen3:8b", Some(104), Some(5.0), &held), Ok("fits the memory budget: 102G of 104G at peak".into()));
+        assert_eq!(
+            pool_fit("big", Some(104), Some(20.0), &held),
+            Err("over the memory budget: 117G at peak > 104G (llama-swap/flash-m5 loaded)".into())
+        );
+        assert!(pool_fit("x", Some(10), Some(10.0), &[]).is_ok(), "the budget is the limit, no headroom");
+    }
+
+    #[test]
+    fn pool_fit_fails_closed_on_every_unknown() {
+        let unknown = vec![("lm-studio/gpt-oss-20b".to_string(), None)];
+        assert!(pool_fit("m", Some(104), Some(5.0), &unknown).unwrap_err().contains("lm-studio/gpt-oss-20b holds memory"));
+        assert_eq!(pool_fit("m", None, Some(5.0), &[]), Err("no memory budget is set for this host".into()));
+        assert_eq!(pool_fit("m", Some(104), None, &[]), Err("m has no peak memory figure".into()));
+    }
 
     #[test]
     fn values_end_at_comment_markers_like_llama_cpp() {

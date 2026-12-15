@@ -952,6 +952,11 @@ async fn admit_load(
     let vram = crate::vram::load(&crate::vram::store_path(&state.paths.data_dir)).await;
     let free = state.ops.engine().gpu_free_mib(&def.gpus).await;
     let resident = state.ops.engine().loaded_models(def).await;
+    let pool = if inv.platform == llmctl_core::Platform::Macos && !req.force {
+        Some(crate::pool::held(&state.paths.data_dir, &inv, &observed, state.ops.engine(), &vram, (&req.workload, &req.model)).await)
+    } else {
+        None
+    };
     let inputs = crate::vendor_load::LoadInputs {
         inventory: &inv,
         observations: &observed,
@@ -959,6 +964,7 @@ async fn admit_load(
         vram: &vram,
         free: free.as_ref(),
         resident: resident.as_deref(),
+        pool: pool.as_deref(),
     };
     let provisional = crate::vendor_load::plan_load(
         &inputs,

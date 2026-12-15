@@ -18,11 +18,6 @@ use llmctl_core::{CoreError, HostInventory, Observation, Platform, WorkloadName}
 use crate::catalog::CatalogStore;
 use crate::vram::Store as VramStore;
 
-/// The refusal on a host whose free VRAM cannot be read at all.
-const NO_FREE_READER: &str = "this host cannot read free VRAM (the macOS agent has no reader), so \
-     no load passes the fit here and a measured need does not change that: `load --force` loads \
-     without the fit.";
-
 /// Free VRAM kept on every card the load touches (the M5d router rule).
 pub const HEADROOM_MIB: u64 = 1024;
 
@@ -39,6 +34,9 @@ pub struct LoadInputs<'a> {
     /// What the engine reports resident on its cards right now (`None` =
     /// it could not say, and then the fit runs).
     pub resident: Option<&'a [String]>,
+    /// A Mac: what holds its one pool now ([`crate::pool::held`]). `None`
+    /// on Linux; on a Mac `None` = not read, which never fits.
+    pub pool: Option<&'a [crate::pool::Holder]>,
 }
 
 /// Why a load was refused before anything ran.
@@ -128,33 +126,22 @@ pub fn plan_load(
     if resident {
         return Ok(plan);
     }
-    // The macOS agent reads no free VRAM (the launchd adapter has no
-    // reader), so no fit can pass there and a measured need admits nothing.
-    let no_free_reader = inputs.free.is_none() && inputs.inventory.platform == Platform::Macos;
     // The need: a measured record first, else the catalog's estimate.
     let key = format!("{}|{}", def.name, model.trim());
+    let estimate = record.extra.get("estimated_vram_gb").and_then(|v| v.as_f64()).filter(|gb| *gb > 0.0);
+    if inputs.inventory.platform == Platform::Macos {
+        return pool_fit(inputs, model, inputs.vram.get(&key).and_then(|r| r.pool_gib()).or(estimate)).map(|()| plan);
+    }
     let cards: Vec<u32> = def.gpus.iter().map(|g| g.index).collect();
     let per_card: Vec<u64> = match inputs.vram.get(&key) {
         Some(rec) if !rec.per_card.is_empty() => {
             cards.iter().map(|c| rec.per_card.get(c).copied().unwrap_or(0)).collect()
         }
         _ => {
-            let estimate = record
-                .extra
-                .get("estimated_vram_gb")
-                .and_then(|v| v.as_f64())
-                .filter(|gb| *gb > 0.0);
             match estimate {
                 Some(gb) if !cards.is_empty() => {
                     let each = ((gb * 1024.0).ceil() as u64).div_ceil(cards.len() as u64);
                     vec![each; cards.len()]
-                }
-                _ if no_free_reader => {
-                    return Err(LoadPlanError::Refused(format!(
-                        "{model:?} has no measured VRAM record and the catalog carries no \
-                         estimated_vram_gb; {NO_FREE_READER} `llmctl model edit {model} --set \
-                         estimated_vram_gb=<n>` declares the need in the catalog"
-                    )))
                 }
                 _ => {
                     return Err(LoadPlanError::Refused(format!(
@@ -166,9 +153,6 @@ pub fn plan_load(
             }
         }
     };
-    if no_free_reader {
-        return Err(LoadPlanError::Refused(NO_FREE_READER.to_string()));
-    }
     let free = inputs.free.ok_or_else(|| {
         LoadPlanError::Refused(format!(
             "the free VRAM of gpu(s) {:?} could not be read; unknown is never free \
@@ -204,6 +188,37 @@ pub fn plan_load(
         }
     }
     Ok(plan)
+}
+
+/// A Mac (ADR-147): the need beside every holder of the one pool against
+/// the host budget, no headroom; every unknown refuses and names its way out.
+fn pool_fit(inputs: &LoadInputs<'_>, model: &str, need_gib: Option<f64>) -> Result<(), LoadPlanError> {
+    let Some(need) = need_gib else {
+        return Err(LoadPlanError::Refused(format!(
+            "{model:?} has no measured need and the catalog carries no estimated_vram_gb; \
+             `llmctl model edit {model} --set estimated_vram_gb=<n>` declares it, or `load --force` \
+             loads once and records the measured need"
+        )));
+    };
+    let holders = inputs.pool.ok_or_else(|| {
+        LoadPlanError::Refused("what holds this Mac's memory was not read; unknown never fits (retry)".into())
+    })?;
+    let loaded: Vec<(String, Option<f64>)> = holders.iter().map(|h| (h.id.clone(), h.gib)).collect();
+    let budget = inputs.inventory.memory_budget_gib;
+    let why = match llmctl_core::llamacpp::pool_fit(model, budget, Some(need), &loaded) {
+        Ok(_) => return Ok(()),
+        Err(why) => why,
+    };
+    let mut lines = vec![why];
+    if budget.is_none() {
+        // shortcut: only a llama-swap host has a verb that sets the budget; ADR-147 M4 adds one for every Mac.
+        lines.push("set it with `llmctl lanes memory <llama-swap workload> --budget <GiB>`".into());
+    }
+    for h in holders {
+        let gib = h.gib.map(|g| format!("{g:.1}G")).unwrap_or_else(|| "unknown".into());
+        lines.push(format!("{} {gib}: {}", h.id, h.way_out));
+    }
+    Err(LoadPlanError::Refused(lines.join("; ")))
 }
 
 /// The VRAM need a finished load records for the next plan. The engine's
@@ -266,12 +281,13 @@ mod tests {
         assert_eq!(HEADROOM_MIB, 1024);
     }
 
-    #[test]
-    fn a_host_without_a_free_vram_reader_says_only_force_loads() {
+    /// A Mac with Ollama running and `qwen3:8b` in the catalog at 5 GiB.
+    fn mac() -> (HostInventory, Vec<Observation>, CatalogStore) {
         use llmctl_core::{ProcessState, Readiness, ServedModel};
         let host = llmctl_core::HostId::new("m5").unwrap();
         let mut inv = crate::app::sample_inventory(&host);
         inv.platform = Platform::Macos;
+        inv.memory_budget_gib = Some(104);
         inv.workloads[0].engine_kind = llmctl_core::EngineKind::Ollama;
         inv.workloads[0].model = "ollama".into();
         let obs = vec![Observation {
@@ -285,35 +301,70 @@ mod tests {
             loaded_models: None,
             observed_at: chrono::Utc::now(),
         }];
-        let record = |extra: serde_json::Value| -> CatalogStore {
-            serde_json::from_value(serde_json::json!({"models": [{
-                "id": "1", "name": "qwen3:8b", "engine": "ollama", "source": "qwen3:8b",
-                "enabled": true, "origin": "test", "extra": extra
-            }]}))
-            .unwrap()
-        };
+        let catalog = serde_json::from_value(serde_json::json!({"models": [{
+            "id": "1", "name": "qwen3:8b", "engine": "ollama", "source": "qwen3:8b",
+            "enabled": true, "origin": "test", "extra": {"estimated_vram_gb": 5.0}
+        }]}))
+        .unwrap();
+        (inv, obs, catalog)
+    }
+
+    fn holder(id: &str, gib: Option<f64>, way_out: &str) -> crate::pool::Holder {
+        crate::pool::Holder { id: id.into(), gib, way_out: way_out.into() }
+    }
+
+    fn mac_plan(inv: &HostInventory, obs: &[Observation], catalog: &CatalogStore, pool: Option<&[crate::pool::Holder]>, model: &str) -> Result<Plan, LoadPlanError> {
         let vram = VramStore::new();
-        let refusal = |catalog: &CatalogStore| {
-            let inputs = LoadInputs {
-                inventory: &inv,
-                observations: &obs,
-                catalog,
-                vram: &vram,
-                free: None,
-                resident: Some(&[]),
-            };
-            match plan_load(&inputs, "coder", "qwen3:8b", -1, false) {
-                Err(LoadPlanError::Refused(m)) => m,
-                other => panic!("{other:?}"),
-            }
-        };
-        // No need known: no promise that --force records one; the catalog way out named.
-        let m = refusal(&record(serde_json::json!({})));
-        assert!(m.contains("cannot read free VRAM") && m.contains("model edit qwen3:8b"), "{m}");
-        assert!(!m.contains("records the measured need"), "{m}");
-        // A declared need does not help either: the same answer, no "retry".
-        let m = refusal(&record(serde_json::json!({"estimated_vram_gb": 5.0})));
-        assert!(m.contains("cannot read free VRAM") && !m.contains("retry"), "{m}");
+        let inputs = LoadInputs { inventory: inv, observations: obs, catalog, vram: &vram, free: None, resident: Some(&[]), pool };
+        plan_load(&inputs, "coder", model, -1, false)
+    }
+
+    fn refusal(r: Result<Plan, LoadPlanError>) -> String {
+        match r {
+            Err(LoadPlanError::Refused(m)) => m,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn mac_load_fits_the_pool_without_force() {
+        let (inv, obs, catalog) = mac();
+        let pool = [holder("llama-swap/flash-m5", Some(97.0), "`llmctl lanes stop llama-swap flash-m5`")];
+        mac_plan(&inv, &obs, &catalog, Some(&pool), "qwen3:8b").expect("5G beside 97G fits 104G");
+    }
+
+    #[test]
+    fn mac_load_over_budget_names_holders() {
+        let (inv, obs, mut catalog) = mac();
+        catalog.models[0].extra.insert("estimated_vram_gb".into(), serde_json::json!(20.0));
+        let pool = [holder("llama-swap/flash-m5", Some(97.0), "`llmctl lanes stop llama-swap flash-m5`")];
+        let m = refusal(mac_plan(&inv, &obs, &catalog, Some(&pool), "qwen3:8b"));
+        assert!(m.starts_with("over the memory budget: 117G at peak > 104G"), "{m}");
+        assert!(m.contains("llama-swap/flash-m5 97.0G: `llmctl lanes stop llama-swap flash-m5`"), "{m}");
+    }
+
+    #[test]
+    fn mac_load_refuses_unknown_holder() {
+        let (inv, obs, catalog) = mac();
+        let pool = [holder("lm-studio/gpt-oss-20b", None, "LM Studio reports no size: `llmctl unload lm-studio gpt-oss-20b`")];
+        let m = refusal(mac_plan(&inv, &obs, &catalog, Some(&pool), "qwen3:8b"));
+        assert!(m.contains("lm-studio/gpt-oss-20b holds memory") && m.contains("llmctl unload lm-studio"), "{m}");
+        // Holders not read at all: unknown, never empty.
+        let m = refusal(mac_plan(&inv, &obs, &catalog, None, "qwen3:8b"));
+        assert!(m.contains("was not read"), "{m}");
+    }
+
+    #[test]
+    fn mac_load_refuses_without_budget() {
+        let (mut inv, obs, catalog) = mac();
+        inv.memory_budget_gib = None;
+        let m = refusal(mac_plan(&inv, &obs, &catalog, Some(&[]), "qwen3:8b"));
+        assert!(m.contains("no memory budget is set") && m.contains("lanes memory"), "{m}");
+        // And no need known: names the catalog way out.
+        let (inv, obs, mut catalog) = mac();
+        catalog.models[0].extra.clear();
+        let m = refusal(mac_plan(&inv, &obs, &catalog, Some(&[]), "qwen3:8b"));
+        assert!(m.contains("model edit qwen3:8b") && m.contains("load --force"), "{m}");
     }
 }
 

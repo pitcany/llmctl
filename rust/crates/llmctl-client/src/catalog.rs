@@ -543,6 +543,11 @@ impl ControlClient {
         self.post_json("/v1/catalog/models/enable", req).await
     }
 
+    /// What holds a Mac's memory pool now (ADR-147 M2).
+    pub async fn memory(&self) -> Result<crate::wire::MemoryResponse, ClientError> {
+        self.get_json("/v1/memory").await
+    }
+
     pub async fn model_ids(&self) -> Result<ModelIdListResponse, ClientError> {
         self.get_json("/v1/catalog/ids").await
     }

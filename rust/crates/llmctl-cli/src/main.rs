@@ -207,8 +207,9 @@ enum Command {
     /// resident; the model must be in this host's catalog and the VRAM
     /// must fit (a measured need or the catalog's estimate against the
     /// free cards; --force skips the fit once and records the measured
-    /// need). A macOS agent cannot read free VRAM, so there every load
-    /// needs --force. The mirror of `unload`.
+    /// need). On a Mac the need must fit the host memory budget beside
+    /// everything that holds memory now (lanes, Ollama, LM Studio); a
+    /// holder with no figure refuses. The mirror of `unload`.
     ///
     /// `serve` / `unserve` select this verb by model name.
     Load {
@@ -1309,11 +1310,25 @@ async fn cmd_status(cli: &Cli, json: bool) -> Result<u8, CliError> {
             );
         }
     }
-    // A Mac is one memory pool (ADR-147): its budget, not cards.
+    // A Mac is one memory pool (ADR-147): its budget and holders, not cards.
     if let Some(m) = &status.memory {
-        match m.budget_gib {
-            Some(b) => println!("memory budget {b}G (one pool; what models hold is not summed yet)"),
-            None => println!("memory budget unset: set it with `llmctl lanes memory <workload> --budget <GiB>`"),
+        let budget = match m.budget_gib {
+            Some(b) => format!("memory budget {b}G"),
+            None => "memory budget unset (`llmctl lanes memory <workload> --budget <GiB>`)".to_string(),
+        };
+        // An agent before ADR-147 M2 has no /v1/memory: the budget alone.
+        let Ok(r) = client.memory().await else {
+            println!("{budget}");
+            return Ok(0);
+        };
+        let gib = |g: f64| format!("{}G", g.ceil() as u64);
+        match (r.held_gib, m.budget_gib) {
+            (Some(h), Some(b)) => println!("{budget} held {} free {}", gib(h), gib((b as f64 - h).max(0.0))),
+            (Some(h), None) => println!("{budget} held {}", gib(h)),
+            (None, _) => println!("{budget} held unknown (the sum is a lower bound)"),
+        }
+        for h in &r.holders {
+            println!("  {:<36} {:>6}  {}", h.id, h.gib.map(gib).unwrap_or_else(|| "?".into()), h.way_out);
         }
         return Ok(0);
     }

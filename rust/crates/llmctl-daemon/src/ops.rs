@@ -676,6 +676,7 @@ impl OpManager {
         workload: &WorkloadName,
         model: &str,
         per_card: llmctl_core::CardMib,
+        pool_mib: Option<u64>,
     ) -> Result<(), String> {
         crate::vram::insert(
             &crate::vram::store_path(data_dir),
@@ -684,6 +685,7 @@ impl OpManager {
                 workload: workload.to_string(),
                 model: model.to_string(),
                 per_card,
+                pool_mib,
                 measured_at: Utc::now(),
             },
         )
@@ -1155,6 +1157,13 @@ impl OpManager {
                 };
                 let free = self.engine.gpu_free_mib(&def.gpus).await;
                 let resident = self.engine.loaded_models(def).await;
+                let pool = match &self.own_ctx {
+                    Some(ctx) if inv.platform == llmctl_core::Platform::Macos && !force => Some(
+                        crate::pool::held(&ctx.paths.data_dir, &inv, &observations, &self.engine, &vram_store, (&params.workload, &model))
+                            .await,
+                    ),
+                    _ => None,
+                };
                 let inputs = crate::vendor_load::LoadInputs {
                     inventory: &inv,
                     observations: &observations,
@@ -1162,6 +1171,7 @@ impl OpManager {
                     vram: &vram_store,
                     free: free.as_ref(),
                     resident: resident.as_deref(),
+                    pool: pool.as_deref(),
                 };
                 crate::vendor_load::plan_load(&inputs, &params.workload, &model, keep_alive_secs, force)
                     .map_err(|e| match e {
@@ -1702,6 +1712,13 @@ impl OpManager {
                             .unwrap_or_default();
                         let cards: Vec<u32> = gpus.iter().map(|g| g.index).collect();
                         let need = crate::vendor_load::measured_need(drop, size_vram, &cards);
+                        // A Mac's need from its one pool (ADR-147): the engine's own size.
+                        let pool_mib = (inv.platform == llmctl_core::Platform::Macos)
+                            .then(|| size_vram.map(|b| b / 1_048_576))
+                            .flatten()
+                            .filter(|m| *m > 0);
+                        // A Mac with no card ids still records its pool figure.
+                        let need = need.or_else(|| pool_mib.map(|_| llmctl_core::CardMib::new()));
                         match (&self.own_ctx, need) {
                             (Some(ctx), Some(need)) => {
                                 match Self::record_model_need(
@@ -1709,6 +1726,7 @@ impl OpManager {
                                     workload,
                                     model,
                                     need.clone(),
+                                    pool_mib,
                                 )
                                 .await
                                 {

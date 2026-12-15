@@ -299,6 +299,24 @@ pub struct StatusResponse {
     pub memory: Option<MemoryView>,
 }
 
+/// `GET /v1/memory` (ADR-147 M2): what holds a Mac's pool now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryResponse {
+    pub budget_gib: Option<u64>,
+    pub holders: Vec<MemoryHolderView>,
+    /// The sum, GiB; `None` when a holder has no figure (the sum is a lower bound).
+    pub held_gib: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryHolderView {
+    /// `workload/model`, or the workload alone.
+    pub id: String,
+    pub gib: Option<f64>,
+    /// The verb that frees it, or gives it a figure.
+    pub way_out: String,
+}
+
 /// A Mac's unified memory: the host budget (`None` = not set).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryView {

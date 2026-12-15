@@ -90,6 +90,182 @@ pub(crate) async fn migrated(data_dir: &Path, inv: &HostInventory) -> Option<Hos
     Some(next)
 }
 
+// ---- what holds the pool (M2) --------------------------------------------------------
+
+/// One thing holding part of a Mac's pool.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Holder {
+    /// `workload/model`, or the workload alone when it could not say.
+    pub id: String,
+    /// GiB; `None` = unknown, which never fits.
+    pub gib: Option<f64>,
+    /// The verb that frees it or, when `gib` is `None`, gives it a figure.
+    pub way_out: String,
+}
+
+/// What one running workload reported, the input of [`assemble`].
+#[derive(Debug, Clone)]
+pub enum Reading {
+    /// llama-swap: running lanes (`None` = no answer), their peaks, forwarder lanes (hold 0).
+    Lanes { running: Option<Vec<String>>, peaks: std::collections::BTreeMap<String, f64>, forwarders: Vec<String> },
+    /// Ollama `/api/ps`: (name, size bytes); `None` = no answer.
+    Ollama(Option<Vec<(String, u64)>>),
+    /// LM Studio: loaded on this machine (it reports no sizes); `None` = no answer.
+    LmStudio(Option<Vec<String>>),
+    /// A llama.cpp router: its holdings are read from M3 on.
+    Router,
+    /// Anything else: its measured pool need, if any.
+    Other(Option<f64>),
+}
+
+/// The holders, from each running workload's reading. `target` (workload,
+/// model) is the load being planned and does not count against itself.
+pub fn assemble(readings: &[(String, Reading)], target: (&str, &str)) -> Vec<Holder> {
+    let mut out = Vec::new();
+    for (w, r) in readings {
+        match r {
+            Reading::Lanes { running: None, .. } | Reading::Ollama(None) | Reading::LmStudio(None) => out.push(Holder {
+                id: w.clone(),
+                gib: None,
+                way_out: format!("{w} did not say what it holds: retry, or `llmctl stop {w}`"),
+            }),
+            Reading::Lanes { running: Some(lanes), peaks, forwarders } => {
+                for lane in lanes.iter().filter(|l| !forwarders.contains(l)) {
+                    let gib = peaks.get(lane).copied();
+                    out.push(Holder {
+                        id: format!("{w}/{lane}"),
+                        gib,
+                        way_out: match gib {
+                            Some(_) => format!("`llmctl lanes stop {w} {lane}`"),
+                            None => format!("`llmctl lanes memory {w} --peak {lane}=<GiB>` gives it a figure"),
+                        },
+                    });
+                }
+            }
+            Reading::Ollama(Some(models)) => {
+                for (m, bytes) in models.iter().filter(|(m, _)| !(w == target.0 && m == target.1)) {
+                    out.push(Holder {
+                        id: format!("{w}/{m}"),
+                        gib: Some(*bytes as f64 / (1u64 << 30) as f64),
+                        way_out: format!("`llmctl unload {w} {m}`"),
+                    });
+                }
+            }
+            Reading::LmStudio(Some(models)) => {
+                for m in models {
+                    out.push(Holder {
+                        id: format!("{w}/{m}"),
+                        gib: None,
+                        way_out: format!("LM Studio reports no size: `llmctl unload {w} {m}`"),
+                    });
+                }
+            }
+            Reading::Router => out.push(Holder {
+                id: w.clone(),
+                gib: None,
+                way_out: format!("router holdings are not read yet (ADR-147 M3): `llmctl stop {w}`"),
+            }),
+            Reading::Other(gib) => out.push(Holder {
+                id: w.clone(),
+                gib: *gib,
+                way_out: match gib {
+                    Some(_) => format!("`llmctl stop {w}`"),
+                    None => format!("{w} has no measured need: `llmctl stop {w}`"),
+                },
+            }),
+        }
+    }
+    out
+}
+
+/// `GET /v1/memory`: the budget and every holder of a Mac's pool. On
+/// Linux: no budget and no holders (its budgets are per store).
+pub(crate) async fn report(state: &AppState) -> llmctl_client::wire::MemoryResponse {
+    use llmctl_client::wire::{MemoryHolderView, MemoryResponse};
+    let inv = state.ops.inventory().await;
+    if inv.platform != Platform::Macos {
+        return MemoryResponse { budget_gib: None, holders: Vec::new(), held_gib: Some(0.0) };
+    }
+    let holders = match state.ops.engine().observe(&inv).await {
+        Ok(obs) => {
+            let vram = crate::vram::load(&crate::vram::store_path(&state.paths.data_dir)).await;
+            held(&state.paths.data_dir, &inv, &obs, state.ops.engine(), &vram, ("", "")).await
+        }
+        Err(e) => vec![Holder { id: inv.host.to_string(), gib: None, way_out: format!("the agent could not observe its workloads: {e}") }],
+    };
+    let held_gib = holders.iter().map(|h| h.gib).sum::<Option<f64>>();
+    MemoryResponse {
+        budget_gib: inv.memory_budget_gib,
+        holders: holders.into_iter().map(|h| MemoryHolderView { id: h.id, gib: h.gib, way_out: h.way_out }).collect(),
+        held_gib,
+    }
+}
+
+/// Read what every running workload on a Mac holds. Reads run at once,
+/// each bounded by `timeout`; one that does not answer is unknown.
+pub(crate) async fn held(
+    data_dir: &Path,
+    inv: &HostInventory,
+    observations: &[llmctl_core::Observation],
+    engine: &std::sync::Arc<dyn crate::engine::Engine>,
+    vram: &crate::vram::Store,
+    target: (&str, &str),
+) -> Vec<Holder> {
+    let timeout = std::time::Duration::from_secs(3);
+    let mut set = tokio::task::JoinSet::new();
+    for (i, def) in inv.workloads.iter().enumerate() {
+        let running = observations
+            .iter()
+            .any(|o| o.workload == def.name && o.process == llmctl_core::ProcessState::Running);
+        if !running {
+            continue;
+        }
+        let name = def.name.to_string();
+        let kind = def.engine_kind.to_string();
+        let kind = llmctl_core::recipe::workload_kind(Some(&kind), &def.engine, &name).to_string();
+        let port = def.port;
+        let lanes_path = crate::lanes::store_path_in(data_dir, &name);
+        let engine = engine.clone();
+        let def = def.clone();
+        let other = vram.get(&crate::vram::key(&def)).and_then(|r| r.pool_gib());
+        set.spawn(async move {
+            let reading = match kind.as_str() {
+                "llama_swap" => match crate::lanes::read_store(&lanes_path).await.ok().flatten() {
+                    Some(store) => {
+                        let forwarders = store
+                            .records
+                            .lanes
+                            .iter()
+                            .filter(|l| matches!(&l.engine_kind, llmctl_core::EngineKind::Other(k) if k == "forwarder"))
+                            .map(|l| l.id.clone())
+                            .collect();
+                        let running = tokio::time::timeout(timeout, crate::lanes::running_on_checked(port)).await.ok().flatten();
+                        Reading::Lanes { running, peaks: store.peaks_gib, forwarders }
+                    }
+                    None => Reading::Other(other),
+                },
+                "llama_cpp_router" => Reading::Router,
+                "ollama" => Reading::Ollama(
+                    crate::engine_api::get_json(port, "/api/ps", timeout).await.ok().and_then(|ps| {
+                        ps.get("models")?
+                            .as_array()?
+                            .iter()
+                            .map(|m| Some((m.get("name")?.as_str()?.to_string(), m.get("size")?.as_u64()?)))
+                            .collect()
+                    }),
+                ),
+                "lm_studio" => Reading::LmStudio(tokio::time::timeout(timeout * 4, engine.loaded_models(&def)).await.ok().flatten()),
+                _ => Reading::Other(other),
+            };
+            (i, name, reading)
+        });
+    }
+    let mut readings: Vec<(usize, String, Reading)> = set.join_all().await;
+    readings.sort_by_key(|r| r.0);
+    let readings: Vec<(String, Reading)> = readings.into_iter().map(|(_, n, r)| (n, r)).collect();
+    assemble(&readings, target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +281,28 @@ mod tests {
     #[test]
     fn disagreeing_store_budgets_leave_host_budget_unset() {
         assert_eq!(budget_from_stores([Some(104), Some(96)]), None);
+    }
+
+    #[test]
+    fn holders_come_from_every_running_engine() {
+        let lanes = Reading::Lanes {
+            running: Some(vec!["flash-m5".into(), "qwen35b-m1".into(), "deepseek41-coder-m5".into()]),
+            peaks: [("flash-m5".to_string(), 97.0)].into(),
+            forwarders: vec!["qwen35b-m1".into()],
+        };
+        let readings = vec![
+            ("llama-swap".to_string(), lanes),
+            ("ollama".to_string(), Reading::Ollama(Some(vec![("qwen3:8b".into(), 5 << 30), ("nomic".into(), 1 << 30)]))),
+            ("lm-studio".to_string(), Reading::LmStudio(Some(vec![]))),
+        ];
+        let h = assemble(&readings, ("ollama", "qwen3:8b"));
+        let ids: Vec<(&str, Option<f64>)> = h.iter().map(|h| (h.id.as_str(), h.gib)).collect();
+        assert_eq!(ids, vec![("llama-swap/flash-m5", Some(97.0)), ("llama-swap/deepseek41-coder-m5", None), ("ollama/nomic", Some(1.0))]);
+        assert_eq!(h[0].way_out, "`llmctl lanes stop llama-swap flash-m5`");
+        assert!(h[1].way_out.contains("--peak deepseek41-coder-m5=<GiB>"), "{}", h[1].way_out);
+        // No answer is unknown, never empty.
+        let h = assemble(&[("ollama".to_string(), Reading::Ollama(None))], ("ollama", "x"));
+        assert_eq!((h[0].id.as_str(), h[0].gib), ("ollama", None));
     }
 
     /// A lane store for `workload` with its own budget.
