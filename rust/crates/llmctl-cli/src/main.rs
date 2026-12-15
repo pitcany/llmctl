@@ -1278,11 +1278,7 @@ async fn cmd_status(cli: &Cli, json: bool) -> Result<u8, CliError> {
             Some(t) => t.format("%H:%M:%S").to_string(),
             None => "never".to_string(),
         };
-        let recovery = match &w.recovery_policy {
-            Some(p) => format!("recover={} state={}", p, w.recovery_state),
-            None if w.recovery_state != "alive" => format!("state={}", w.recovery_state),
-            None => String::new(),
-        };
+        let recovery = recovery_suffix(w);
         if recovery.is_empty() {
             println!(
                 "{:<10} {:<14} gpus={:<28} {:<8} {:<8} serves={:<18} intent={:<18} {:<8} seen {}",
@@ -1332,6 +1328,27 @@ async fn cmd_status(cli: &Cli, json: bool) -> Result<u8, CliError> {
         );
     }
     Ok(0)
+}
+
+/// The `recover=` / `state=` suffix of a status line. `gave_up` is the
+/// recovery watcher's input, not news: it is not shown for a workload whose
+/// recorded intent is stopped, nor for one observed running and ready.
+fn recovery_suffix(w: &llmctl_client::wire::WorkloadView) -> String {
+    let intent_stopped = serde_json::from_str::<serde_json::Value>(&w.intent)
+        .ok()
+        .is_some_and(|v| v.get("state").and_then(|s| s.as_str()) == Some("stopped"));
+    let serving = w.process == "Running" && w.readiness == "Ready";
+    let state = match w.recovery_state.as_str() {
+        "alive" => None,
+        "gave_up" if intent_stopped || serving => None,
+        s => Some(s),
+    };
+    match (&w.recovery_policy, state) {
+        (Some(p), Some(s)) => format!("recover={p} state={s}"),
+        (Some(p), None) => format!("recover={p}"),
+        (None, Some(s)) => format!("state={s}"),
+        (None, None) => String::new(),
+    }
 }
 
 /// How long `status --all` waits for one enrolled host before showing its
@@ -3440,6 +3457,32 @@ fn print_operation(op: &OperationView) {
 #[cfg(test)]
 mod tests {
     use super::printable;
+
+    #[test]
+    fn gave_up_is_not_shown_for_a_stopped_intent_or_a_serving_workload() {
+        let w = |intent: &str, process: &str, readiness: &str, state: &str, policy: Option<&str>| {
+            serde_json::from_value::<llmctl_client::wire::WorkloadView>(serde_json::json!({
+                "name": "w", "engine": "systemd", "model": "m", "gpus": [], "port": 1,
+                "unit": "user/w.service", "intent": intent, "process": process,
+                "readiness": readiness, "served_model": null, "served_model_verified": false,
+                "observed_at": null, "observation_unknown": false, "recovery_state": state,
+                "recovery_policy": policy,
+            }))
+            .unwrap()
+        };
+        let s = super::recovery_suffix;
+        let stopped = r#"{"state":"stopped","manual":true}"#;
+        let running = r#"{"state":"running"}"#;
+        assert_eq!(s(&w(stopped, "Stopped", "NotReady", "gave_up", None)), "");
+        assert_eq!(s(&w(r#"{"state":"stopped"}"#, "Stopped", "NotReady", "gave_up", None)), "");
+        assert_eq!(s(&w("unmanaged", "Running", "Ready", "gave_up", None)), "");
+        // Intent running but down: that is what gave_up is for.
+        assert_eq!(s(&w(running, "Stopped", "NotReady", "gave_up", None)), "state=gave_up");
+        assert_eq!(s(&w(running, "Stopped", "NotReady", "manager_retrying", None)), "state=manager_retrying");
+        assert_eq!(s(&w(running, "Running", "Ready", "alive", None)), "");
+        assert_eq!(s(&w(stopped, "Stopped", "NotReady", "gave_up", Some("restart"))), "recover=restart");
+        assert_eq!(s(&w(running, "Stopped", "NotReady", "gave_up", Some("restart"))), "recover=restart state=gave_up");
+    }
 
     #[test]
     fn engine_names_the_lane_and_router_verbs() {
