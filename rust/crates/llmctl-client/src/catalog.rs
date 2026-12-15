@@ -548,6 +548,12 @@ impl ControlClient {
         self.get_json("/v1/memory").await
     }
 
+    /// Set a Mac's memory budget; `None` clears it (ADR-147 M4).
+    pub async fn set_memory_budget(&self, budget_gib: Option<u64>) -> Result<crate::wire::MemoryResponse, ClientError> {
+        let req = crate::wire::MemoryBudgetRequest { protocol: crate::wire::PROTOCOL_VERSION, budget_gib };
+        self.post_json("/v1/memory/budget", &req).await
+    }
+
     pub async fn model_ids(&self) -> Result<ModelIdListResponse, ClientError> {
         self.get_json("/v1/catalog/ids").await
     }

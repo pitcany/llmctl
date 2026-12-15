@@ -36,6 +36,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/catalog/models/delete", post(catalog_delete))
         .route("/v1/catalog/ids", get(model_ids))
         .route("/v1/memory", get(memory))
+        .route("/v1/memory/budget", post(memory_budget))
         .route("/v1/catalog/ids/set", post(model_id_set))
         .route("/v1/catalog/ids/rm", post(model_id_rm))
         .route("/v1/history/import", post(history_import))
@@ -236,6 +237,21 @@ async fn catalog_delete(
 
 async fn memory(State(state): State<Arc<AppState>>) -> Json<llmctl_client::wire::MemoryResponse> {
     Json(crate::pool::report(&state).await)
+}
+
+async fn memory_budget(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<llmctl_client::wire::MemoryBudgetRequest>,
+) -> Result<Json<llmctl_client::wire::MemoryResponse>, M5cError> {
+    check_protocol(req.protocol)?;
+    if state.ops.inventory().await.platform != llmctl_core::Platform::Macos {
+        return Err(crate::ops::OpsError::Invalid(
+            "a Linux host keeps a budget per store: `llmctl lanes memory <workload> --budget <GiB>`".into(),
+        )
+        .into());
+    }
+    crate::pool::set_host_budget(&state, req.budget_gib.filter(|b| *b > 0)).await?;
+    Ok(Json(crate::pool::report(&state).await))
 }
 
 async fn model_ids(State(state): State<Arc<AppState>>) -> Result<Json<cat::ModelIdListResponse>, M5cError> {

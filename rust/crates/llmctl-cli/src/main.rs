@@ -60,6 +60,15 @@ enum Command {
         command: lease_cmd::Action,
     },
     /// Show managed workloads with fresh observations and recorded intent.
+    /// A Mac's memory pool: the budget and what holds it, with the verb
+    /// that frees each holder. --budget sets the budget (0 removes it).
+    Memory {
+        /// GiB of unified memory that models may hold.
+        #[arg(long)]
+        budget: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
     Status {
         #[arg(long)]
         json: bool,
@@ -1002,6 +1011,7 @@ impl From<ClientError> for CliError {
 async fn dispatch(cli: &Cli, command: Command) -> Result<u8, CliError> {
     match command {
         Command::Lease { command } => lease_cmd::run(cli, command).await,
+        Command::Memory { budget, json } => cmd_memory(cli, budget, json).await,
         Command::Status { json, all } => {
             if all {
                 cmd_status_all(cli, json).await
@@ -1258,6 +1268,32 @@ async fn cmd_host(cli: &Cli, cmd: HostCmd) -> Result<u8, CliError> {
             Ok(0)
         }
     }
+}
+
+async fn cmd_memory(cli: &Cli, budget: Option<u64>, json: bool) -> Result<u8, CliError> {
+    let client = connect(cli)?;
+    let r = match budget {
+        Some(b) => {
+            ensure_protocol(&client).await?;
+            client.set_memory_budget(Some(b)).await?
+        }
+        None => {
+            let status = client.status().await?;
+            if status.memory.is_none() {
+                println!("{} is not a Mac: its budgets are per store (`llmctl lanes memory <workload>`)", status.host);
+                return Ok(0);
+            }
+            client.memory().await?
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&r).unwrap());
+    } else {
+        for line in llmctl_client::wire::MemoryResponse::lines(r.budget_gib, Some(&r)) {
+            println!("{line}");
+        }
+    }
+    Ok(0)
 }
 
 async fn cmd_status(cli: &Cli, json: bool) -> Result<u8, CliError> {

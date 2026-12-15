@@ -749,13 +749,13 @@ async fn a_target_that_will_not_stop_keeps_the_evicted_engine_off_its_cards() {
     assert_ne!(status.workloads.iter().find(|w| w.name == "helper").unwrap().process, "Running");
 }
 
-/// ADR-147 M4: a Mac adopts with no `--gpus`, and refuses one.
-#[tokio::test]
-async fn a_mac_adopts_without_gpu_ids() {
+/// A daemon on an empty inventory of `platform`, with an empty PATH.
+async fn spawn_empty(platform: &str) -> DaemonGuard {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("control.sock");
+    let gpus = if platform == "macos" { serde_json::json!([]) } else { serde_json::json!([{"host": "workstation", "index": 0}]) };
     let inv = serde_json::json!({"inventory": {
-        "host": "workstation", "platform": "macos", "gpus": [], "workloads": [], "revision": 1
+        "host": "workstation", "platform": platform, "gpus": gpus, "workloads": [], "revision": 1
     }});
     std::fs::write(dir.path().join("inventory.json"), inv.to_string()).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
@@ -771,6 +771,36 @@ async fn a_mac_adopts_without_gpu_ids() {
         .unwrap();
     let d = DaemonGuard { child, dir, socket };
     wait_socket(&d.socket).await;
+    d
+}
+
+/// ADR-147 M4: `llmctl memory` sets and shows any Mac's budget; Linux refuses it.
+#[tokio::test]
+async fn memory_sets_a_macs_budget() {
+    let run = |d: &DaemonGuard, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_llmctl-next")).arg("--socket").arg(&d.socket).args(args).output().unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let mac = spawn_empty("macos").await;
+    let (ok, text) = run(&mac, &["memory"]);
+    assert!(ok && text.contains("memory budget unset (`llmctl memory --budget <GiB>`) held 0G"), "{text}");
+    let (ok, text) = run(&mac, &["memory", "--budget", "64"]);
+    assert!(ok && text.contains("memory budget 64G held 0G free 64G"), "{text}");
+    let (ok, text) = run(&mac, &["status"]);
+    assert!(ok && text.contains("memory budget 64G held 0G free 64G"), "{text}");
+    let (ok, text) = run(&mac, &["memory", "--budget", "0"]);
+    assert!(ok && text.contains("memory budget unset"), "{text}");
+    let linux = spawn_empty("linux").await;
+    let (ok, text) = run(&linux, &["memory", "--budget", "64"]);
+    assert!(!ok && text.contains("keeps a budget per store"), "{text}");
+    let (ok, text) = run(&linux, &["memory"]);
+    assert!(ok && text.contains("is not a Mac"), "{text}");
+}
+
+/// ADR-147 M4: a Mac adopts with no `--gpus`, and refuses one.
+#[tokio::test]
+async fn a_mac_adopts_without_gpu_ids() {
+    let d = spawn_empty("macos").await;
     let enrollment = |extra: &[&str]| -> serde_json::Value {
         let out = Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
             .arg("--socket")

@@ -314,7 +314,7 @@ impl MemoryResponse {
     pub fn lines(budget_gib: Option<u64>, memory: Option<&MemoryResponse>) -> Vec<String> {
         let budget = match budget_gib {
             Some(b) => format!("memory budget {b}G"),
-            None => "memory budget unset (`llmctl lanes memory <workload> --budget <GiB>`)".to_string(),
+            None => "memory budget unset (`llmctl memory --budget <GiB>`)".to_string(),
         };
         let Some(r) = memory else { return vec![budget] };
         let gib = |g: f64| format!("{}G", g.ceil() as u64);
@@ -337,6 +337,13 @@ pub struct MemoryHolderView {
     pub gib: Option<f64>,
     /// The verb that frees it, or gives it a figure.
     pub way_out: String,
+}
+
+/// `POST /v1/memory/budget` (ADR-147 M4): set a Mac's budget; `None` clears it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryBudgetRequest {
+    pub protocol: u32,
+    pub budget_gib: Option<u64>,
 }
 
 /// A Mac's unified memory: the host budget (`None` = not set).

@@ -83,7 +83,7 @@ pub(crate) async fn migrated(data_dir: &Path, inv: &HostInventory) -> Option<Hos
     }
     let budget = budget_from_stores(budgets.iter().copied());
     if budget.is_none() && budgets.iter().flatten().next().is_some() {
-        tracing::warn!(?budgets, "store memory budgets differ: the host budget stays unset (`lanes memory W --budget N`)");
+        tracing::warn!(?budgets, "store memory budgets differ: the host budget stays unset (`llmctl memory --budget N`)");
     }
     let mut next = inv.clone();
     next.memory_budget_gib = Some(budget?);
@@ -201,7 +201,7 @@ pub fn refusal(why: String, budget: Option<u64>, holders: &[Holder]) -> String {
     let mut lines = vec![why];
     if budget.is_none() {
         // shortcut: only a llama-swap host has a verb that sets the budget; ADR-147 M4 adds one for every Mac.
-        lines.push("set it with `llmctl lanes memory <llama-swap workload> --budget <GiB>`".into());
+        lines.push("set it with `llmctl memory --budget <GiB>`".into());
     }
     for h in holders {
         let gib = h.gib.map(|g| format!("{g:.1}G")).unwrap_or_else(|| "unknown".into());
