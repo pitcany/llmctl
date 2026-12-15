@@ -1556,6 +1556,48 @@ async fn the_load_verb_preloads_an_ollama_model_checked_and_measured() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// `GET /v1/workloads/{name}/params`: an Ollama service answers for its
+/// loaded models; a llama-swap workload (kind `launchd`, as live) gets the
+/// note and no request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_params_route_reads_loaded_models_and_never_asks_llama_swap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("control.sock");
+    let (port, loaded) = stand_in_ollama().await;
+    loaded.lock().unwrap().push("qwen3:8b".into());
+    let host = "workstation";
+    // A port nothing listens on: llama-swap must not be asked anyway.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let wl = |name: &str, kind: &str, model: &str, port: u16| serde_json::json!({
+        "name": name, "engine": "fake", "engine_kind": kind, "model": model,
+        "gpu_claim": "on_demand",
+        "gpus": [{"host": host, "index": 0}], "port": port,
+        "unit": {"scope": "user", "name": format!("llmctl-next-fake-{name}.service")},
+        "authority": {"kind": "systemd_unit", "scope": "user", "unit": format!("llmctl-next-fake-{name}.service")},
+        "ownership": {"kind": "external"}
+    });
+    let inv = serde_json::json!({"inventory": {
+        "host": host, "platform": "linux",
+        "gpus": [{"host": host, "index": 0}],
+        "workloads": [wl("svc", "ollama", "ollama", port), wl("llama-swap", "launchd", "/bin/llama-swap", closed)],
+        "revision": 1
+    }});
+    std::fs::write(dir.path().join("inventory.json"), inv.to_string()).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
+        .arg("--socket").arg(&socket).arg("--data-dir").arg(dir.path()).arg("daemon")
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn daemon");
+    let d = DaemonGuard { child, dir, socket };
+    wait_socket(&d.socket).await;
+    let client = d.client();
+
+    let params = client.engine_params("svc").await.unwrap();
+    assert_eq!(params.models.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(), ["qwen3:8b"]);
+    assert!(params.note.is_none());
+    let swap = client.engine_params("llama-swap").await.unwrap();
+    assert!(swap.models.is_empty());
+    assert!(swap.note.as_deref().is_some_and(|n| n.contains("not readable without loading")), "{swap:?}");
+}
+
 /// Review of the M5c load verb (2026-11-22): a load that fails after
 /// admission runs its unload rollback and ends `failed` — not
 /// `needs_attention`, which would block every later admission on the host

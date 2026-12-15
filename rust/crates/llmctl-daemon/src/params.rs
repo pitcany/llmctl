@@ -226,6 +226,73 @@ pub fn from_lmstudio(v: &Value) -> Vec<ModelParams> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A fake engine: "METHOD /path?query" → JSON body (else 404); records
+    /// every request line it gets.
+    async fn fake(routes: Vec<(&'static str, Value)>) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let key = req.lines().next().unwrap_or("").split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+                log.lock().unwrap().push(key.clone());
+                let reply = match routes.iter().find(|(k, _)| *k == key) {
+                    Some((_, body)) => {
+                        let b = body.to_string();
+                        format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len())
+                    }
+                    None => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+                };
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        (port, seen)
+    }
+
+    #[tokio::test]
+    async fn the_router_is_asked_only_about_loaded_models() {
+        let (port, seen) = fake(vec![
+            ("GET /models", json!({"data": [
+                {"id": "a/b", "status": {"value": "loaded"}},
+                {"id": "c", "status": {"value": "unloaded"}},
+                {"id": "d", "status": {"value": "loading"}}
+            ]})),
+            ("GET /props?model=a%2Fb", json!({"default_generation_settings": {"n_ctx": 4096}})),
+        ])
+        .await;
+        let got = read(EngineProtocol::LlamaCppRouter, port, None).await;
+        assert_eq!(got, vec![ModelParams { model: "a/b".into(), context_length: Some(4096), ..Default::default() }]);
+        assert_eq!(*seen.lock().unwrap(), vec!["GET /models", "GET /props?model=a%2Fb"]);
+    }
+
+    #[tokio::test]
+    async fn ollama_cloud_tags_get_no_show_request() {
+        let (port, seen) = fake(vec![
+            ("GET /api/ps", json!({"models": [{"name": "qwen3:8b", "context_length": 8192}, {"name": "kimi-k3:cloud"}]})),
+            ("POST /api/show", json!({"capabilities": ["completion"]})),
+        ])
+        .await;
+        let got = read(EngineProtocol::Ollama, port, None).await;
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].model.as_str(), got[0].tool_calling.as_deref()), ("qwen3:8b", Some("no")));
+        assert_eq!(*seen.lock().unwrap(), vec!["GET /api/ps", "POST /api/show"]);
+    }
+
+    #[tokio::test]
+    async fn a_server_without_props_keeps_its_model_list_values() {
+        let (port, seen) = fake(vec![("GET /v1/models", json!({"data": [{"id": "m", "max_model_len": 32768}]}))]).await;
+        let got = read(EngineProtocol::OpenAi, port, None).await;
+        assert_eq!(got, vec![ModelParams { model: "m".into(), context_length: Some(32768), ..Default::default() }]);
+        assert_eq!(*seen.lock().unwrap(), vec!["GET /v1/models", "GET /props"]);
+    }
 
     #[test]
     fn basalt_v1_models_and_props() {
