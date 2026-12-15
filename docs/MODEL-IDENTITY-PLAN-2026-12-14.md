@@ -1,6 +1,6 @@
 # Plan: llmctl model identity (ADR-145)
 
-Status: owner answered "all 1" on 2026-12-14 (every recommendation in section 5). M1-M3 built (`bfe74f8`, `9a18f72`, `491aefc`). Written by a Fable planner on 2026-12-14; no code yet.
+Status: owner answered "all 1" on 2026-12-14 (every recommendation in section 5). M4 verb `llmctl rename` built (`b1b0856`). M1-M3 built (`bfe74f8`, `9a18f72`, `491aefc`). Written by a Fable planner on 2026-12-14; no code yet.
 Spot-checked: router.yaml:189 `llmctl_next: qwen4-35b`, router.yaml:372 `default_backend: qwen4-35b`,
 cutover-basalt-default.sh:16 `llmctl run qwen4-35b`, CatalogStore at llmctl-daemon/src/catalog.rs:45.
 
@@ -39,7 +39,7 @@ Needs a new verb `records rename OLD NEW` (llmctl-daemon/src/records.rs, quiesce
 
 Migration (FP8 stopped, Basalt serving):
 1. Back up ~/.local/state/llmctl-next/{inventory.json,ops.sqlite3,catalog.json} and ~/AI/llm-router/config/router.yaml.
-2. `llmctl-next records rename qwen4-35b qwen4-35b-fp8`.
+2. `llmctl rename qwen4-35b qwen4-35b-fp8` (preview), then the same with `--confirm TOKEN`.
 3. router.yaml:189 -> `llmctl_next: qwen4-35b-fp8` (+ comment :169); restart llm-router.
 4. `litellm/apply.sh` (config.yaml is generated).
 5. Declare model `qwen4-35b`: variants `basalt` (workload basalt, `qwen4-35b-basalt`, default) and `fp8` (workload qwen4-35b-fp8, alias `qwen4-35b-fp8`).
@@ -58,7 +58,7 @@ The plan above named inventory.json and the SQL tables only. Everything keyed by
 - `vram.json` keys `workload|model` (`vram.rs:36`, `vendor_load.rs:135`, `ops.rs:682`): `qwen4-35b|qwen4-35b-fp8` exists.
 - Per-workload files: `lanes/<w>.json` (`lanes.rs:94`, also read by `audit.rs:198`), `llamacpp/<w>.json` and `<w>.hooks.json` (`llamacpp.rs:83,87`), `ownership/<w>.apply-undo` and `<w>.previous` (`own.rs:438,444`). None exist for `qwen4-35b` today; the verb moves them when present.
 - Catalog `identities[].variants[].workload` (M2).
-- Not checked yet: the client status cache, the lane lease file, the five benchmark scripts, the Mac lane ids on the hosts.
+- Checked 2026-12-15: the client status cache is rewritten per status call; the lane lease file names no workload. Four benchmark scripts run/stop `qwen4-35b` meaning FP8 (basalt-lane-install.sh:17,30; basalt-qwen4-probe.sh:23,27; strata028-prod-boot.sh:7; qwen4-g2-run.sh:33): migration step 3b changes them to `qwen4-35b-fp8`. Without the change they fail loudly (unknown workload). Mac lane ids: still to read on the hosts (M5).
 
 ## 4. Milestones (M1-M3 change nothing until a record is declared)
 | # | Ships | Acceptance |
