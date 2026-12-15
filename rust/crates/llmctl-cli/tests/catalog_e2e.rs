@@ -374,9 +374,12 @@ fn model_ids_are_set_checked_and_removed_with_a_token() {
     // serve switches the unit to the profile; unserve stops nothing while the unit serves fake/coder.
     let (_, out, _) = cli(&a, &["serve", "unc-model", "--dry-run"]);
     assert!(out.contains("same as: llmctl run coder --profile-env") && out.contains("--model fake/unc"), "{out}");
+    // With coder running fake/coder, unserve of the other variant stops nothing.
+    let (code, out, err) = cli(&a, &["run", "coder", "--wait", "--key", "k-unc-run"]);
+    assert_eq!(code, 0, "{out}{err}");
     let (code, out, err) = cli(&a, &["unserve", "unc-model", "--dry-run"]);
     assert_eq!(code, 0, "{out}{err}");
-    assert!(out.contains("nothing to stop"), "{out}");
+    assert!(out.contains("fake/unc") && out.contains("nothing to stop") && !out.contains("same as"), "{out}");
     // rm previews, refuses a wrong token, removes with the right one.
     let p = json(&a, &["model", "id", "rm", "coder-model", "main", "--json"]);
     assert_eq!(p["changed"], false);
