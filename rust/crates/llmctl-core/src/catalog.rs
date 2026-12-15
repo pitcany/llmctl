@@ -94,6 +94,11 @@ pub struct Variant {
     /// Other names that mean this variant (gateway routes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    /// The env-file profile (absolute path, beside the unit's EnvironmentFile)
+    /// that `serve` switches the workload to first: `run W --profile-env P
+    /// --model ENGINE_ID`. For a unit that serves several models by profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_env: Option<String>,
 }
 
 /// One model on this host.

@@ -168,6 +168,15 @@ async fn serve(cli: &Cli, args: &ServeArgs, unserve: bool) -> Result<u8, CliErro
         // Owner decision 2026-12-14: serve of what already serves is a no-op (exit 0),
         // not the restart that `run` plans.
         (Origin::Unit | Origin::Preset, false) if c.state == "Serving" => Err(Refusal::AlreadyActive),
+        // A variant with a profile env switches the unit to that profile first.
+        (Origin::Unit, false) if c.profile_env.is_some() => Ok(Action::ProfileRun {
+            workload: c.workload.clone(),
+            profile_env: c.profile_env.clone().unwrap_or_default(),
+            model: c.id.clone(),
+        }),
+        // A model-id variant stops its unit only while it serves: the unit
+        // may serve another variant (another profile) now.
+        (Origin::Unit, true) if c.variant.is_some() && c.state != "Serving" => stop_action(&c.facts()),
         // A workload name or a served id is the alias of `run` / `stop`: the agent decides.
         (Origin::Unit, false) => Ok(Action::Run { workload: c.workload.clone() }),
         (Origin::Unit, true) => Ok(Action::Stop { workload: c.workload.clone() }),
@@ -203,6 +212,9 @@ fn old_verb(a: &Action) -> String {
     match a {
         Action::Run { workload } => format!("run {workload}"),
         Action::PresetRun { alias } => format!("run {alias}"),
+        Action::ProfileRun { workload, profile_env, model } => {
+            format!("run {workload} --profile-env {profile_env} --model {model}")
+        }
         Action::Stop { workload } => format!("stop {workload}"),
         Action::LaneSwap { workload, lane, unload } => {
             format!("lanes {} {workload} {lane}", if *unload { "stop" } else { "swap" })
@@ -318,6 +330,10 @@ async fn dispatch(cli: &Cli, client: &ControlClient, args: &ServeArgs, action: A
         }
         Action::Stop { workload } => {
             super::cmd_mutate(cli, OpKind::Stop, &workload, dry_run, wait, key, force, None, false).await
+        }
+        Action::ProfileRun { workload, profile_env, model } => {
+            let profile = super::ProfileRequest { env_source: profile_env, model };
+            super::cmd_mutate(cli, OpKind::Run, &workload, dry_run, wait, key, force, Some(profile), false).await
         }
         Action::PresetRun { alias } => {
             let code = super::preset_cmds::run(cli, &alias, true, args.workload.clone(), false, dry_run, wait, key, force).await?;

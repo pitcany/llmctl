@@ -140,6 +140,8 @@ pub enum Action {
     Run { workload: String },
     /// `run ALIAS` (a preset).
     PresetRun { alias: String },
+    /// `run W --profile-env P --model M` (a model-id variant with a profile env).
+    ProfileRun { workload: String, profile_env: String, model: String },
     /// `stop W`.
     Stop { workload: String },
     /// `lanes swap W LANE` or, with `unload`, `lanes stop W LANE`.
@@ -316,6 +318,8 @@ pub struct Candidate {
     pub variant: Option<String>,
     /// That variant is this host's default for its model.
     pub default_variant: bool,
+    /// That variant's profile env (`run W --profile-env P`).
+    pub profile_env: Option<String>,
 }
 
 impl Candidate {
@@ -395,6 +399,7 @@ pub fn candidates(snapshots: &[HostSnapshot], name: &str) -> Vec<Candidate> {
             supports_unload: false,
             variant: None,
             default_variant: false,
+            profile_env: None,
         };
         for w in &snap.workloads {
             if w.name == name {
@@ -435,6 +440,7 @@ pub fn candidates(snapshots: &[HostSnapshot], name: &str) -> Vec<Candidate> {
                         supports_unload: list.supports_unload,
                         variant: None,
                         default_variant: false,
+                        profile_env: None,
                     });
                 }
             }
@@ -469,6 +475,7 @@ pub fn candidates(snapshots: &[HostSnapshot], name: &str) -> Vec<Candidate> {
                 supports_unload: false,
                 variant: None,
                 default_variant: false,
+                profile_env: None,
             });
         }
         out.extend(model_id_candidates(snap, name));
@@ -516,6 +523,7 @@ fn model_id_candidates(snap: &HostSnapshot, name: &str) -> Vec<Candidate> {
             c.name_kind = NameKind::ModelId;
             c.variant = Some(v.name.clone());
             c.default_variant = v.default;
+            c.profile_env = if unit { v.profile_env.clone() } else { None };
             out.push(c);
         }
     }

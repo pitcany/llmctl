@@ -538,6 +538,9 @@ pub(crate) fn check_identities(ids: &[cat::ModelIdentity], t: &Targets) -> Resul
             };
             let kind = llmctl_core::recipe::workload_kind(Some(kind), "", w);
             let e = v.engine_id.as_str();
+            if v.profile_env.is_some() && matches!(kind, "llama_swap" | "llama_cpp_router" | "ollama" | "lm_studio") {
+                return bad(format!("{at}: a profile env switches a unit's env file; {w} is a {kind} model server"));
+            }
             if let Some(p) = &v.preset {
                 if !t.presets.contains(p) {
                     return bad(format!("{at}: no preset {p:?}"));
@@ -553,7 +556,8 @@ pub(crate) fn check_identities(ids: &[cat::ModelIdentity], t: &Targets) -> Resul
                 if !t.router.get(w).is_some_and(|l| l.iter().any(|x| x == e)) {
                     return bad(format!("{at}: router {w} has no model {e:?}"));
                 }
-            } else if kind != "ollama" && kind != "lm_studio" && e != model {
+            } else if kind != "ollama" && kind != "lm_studio" && v.profile_env.is_none() && e != model {
+                // A profile variant serves what its profile names, not the unit's default model.
                 return bad(format!("{at}: {w} serves {model:?}, not {e:?}"));
             }
             // One served thing, one variant; one alias, one model.
@@ -599,6 +603,15 @@ pub async fn list_ids(state: &AppState) -> Result<ModelIdListResponse, CatalogEr
 pub async fn set_id(state: &AppState, req: &ModelIdSetRequest) -> Result<ModelIdResponse, CatalogError> {
     let _one = state.adopt_lock.lock().await;
     let id = llmctl_core::ModelId::new(req.id.clone()).map_err(|e| CatalogError::Invalid(e.to_string()))?;
+    if let Some(p) = &req.variant.profile_env {
+        if req.variant.preset.is_some() {
+            return Err(CatalogError::Invalid("a variant has a preset or a profile env, not both".into()));
+        }
+        let path = std::path::Path::new(p);
+        if !path.is_absolute() || !path.is_file() {
+            return Err(CatalogError::Invalid(format!("profile env {p:?} is not an absolute path to a file on this host")));
+        }
+    }
     let mut store = load(state).await?;
     let mut ids = store.identities.clone();
     let pos = match ids.iter().position(|m| m.id == id) {

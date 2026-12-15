@@ -118,6 +118,11 @@ pub enum ModelIdCmd {
         /// The vLLM preset alias, when the variant is a preset.
         #[arg(long)]
         preset: Option<String>,
+        /// The env-file profile `serve` switches the workload to first
+        /// (`run W --profile-env P --model ENGINE_ID`), for a unit that
+        /// serves several models by profile. A path on the agent's host.
+        #[arg(long, conflicts_with = "preset")]
+        profile_env: Option<String>,
         /// Make this the variant `serve` picks on this host (moves it from another).
         #[arg(long)]
         default: bool,
@@ -148,6 +153,9 @@ fn print_identity(m: &ModelIdentity, states: &std::collections::BTreeMap<String,
         let mut tail = Vec::new();
         if let Some(p) = &v.preset {
             tail.push(format!("preset {p}"));
+        }
+        if let Some(p) = &v.profile_env {
+            tail.push(format!("profile {p}"));
         }
         if !v.aliases.is_empty() {
             tail.push(format!("aliases {}", v.aliases.join(",")));
@@ -426,7 +434,7 @@ pub async fn cmd_model_catalog(cli: &Cli, cmd: ModelCatalogCmd) -> Result<u8, Cl
                     }
                     Ok(0)
                 }
-                ModelIdCmd::Set { id, variant, workload, engine_id, preset, default, aliases, json } => {
+                ModelIdCmd::Set { id, variant, workload, engine_id, preset, profile_env, default, aliases, json } => {
                     let workload = match llmctl_core::WorkloadName::new(workload) {
                         Ok(w) => w,
                         Err(e) => {
@@ -434,7 +442,7 @@ pub async fn cmd_model_catalog(cli: &Cli, cmd: ModelCatalogCmd) -> Result<u8, Cl
                             return Ok(2);
                         }
                     };
-                    let variant = Variant { name: variant, workload, engine_id, preset, default, aliases };
+                    let variant = Variant { name: variant, workload, engine_id, preset, default, aliases, profile_env };
                     let resp = client.model_id_set(&ModelIdSetRequest { protocol: PROTOCOL_VERSION, id, variant }).await?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&resp).unwrap());

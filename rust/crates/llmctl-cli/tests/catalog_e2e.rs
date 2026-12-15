@@ -358,6 +358,25 @@ fn model_ids_are_set_checked_and_removed_with_a_token() {
     let (code, out, _) = cli(&a, &["model", "id", "show", "coder-model"]);
     assert_eq!(code, 0);
     assert!(out.contains("coder:7b") && out.contains("aliases gw-coder"), "{out}");
+    // A profile variant serves what its profile names: no served-model check, but the file must exist.
+    let profile = a.root.join("coder.env.unc");
+    std::fs::write(&profile, "MODEL=fake/unc\n").unwrap();
+    let (code, _, err) = cli(&a, &["model", "id", "set", "unc-model", "main", "--workload", "coder", "--engine-id", "fake/unc", "--profile-env", "/no/such/env"]);
+    assert_eq!(code, 4, "{err}");
+    assert!(err.contains("not an absolute path to a file"), "{err}");
+    let (code, _, err) = cli(&a, &["model", "id", "set", "unc-model", "main", "--workload", "ollama", "--engine-id", "coder:7b", "--profile-env", profile.to_str().unwrap()]);
+    assert_eq!(code, 4, "{err}");
+    assert!(err.contains("model server"), "{err}");
+    let r = json(&a, &["model", "id", "set", "unc-model", "main", "--workload", "coder", "--engine-id", "fake/unc", "--profile-env", profile.to_str().unwrap(), "--json"]);
+    assert_eq!(r["identity"]["variants"][0]["profile_env"], profile.to_str().unwrap());
+    let (_, out, _) = cli(&a, &["model", "id", "show", "unc-model"]);
+    assert!(out.contains("profile "), "{out}");
+    // serve switches the unit to the profile; unserve stops nothing while the unit serves fake/coder.
+    let (_, out, _) = cli(&a, &["serve", "unc-model", "--dry-run"]);
+    assert!(out.contains("same as: llmctl run coder --profile-env") && out.contains("--model fake/unc"), "{out}");
+    let (code, out, err) = cli(&a, &["unserve", "unc-model", "--dry-run"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("nothing to stop"), "{out}");
     // rm previews, refuses a wrong token, removes with the right one.
     let p = json(&a, &["model", "id", "rm", "coder-model", "main", "--json"]);
     assert_eq!(p["changed"], false);
