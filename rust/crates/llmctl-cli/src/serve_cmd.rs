@@ -35,6 +35,14 @@ pub struct ServeArgs {
     /// Idempotency key, as on the old verbs.
     #[arg(long)]
     pub key: Option<String>,
+    /// llama-swap lanes: keep this running lane loaded beside MODEL. When no
+    /// matrix set holds both, serve shows the set to add (budget-checked;
+    /// the write reloads llama-swap once) and the --confirm to add it.
+    #[arg(long, value_name = "LANE")]
+    pub keep: Vec<String>,
+    /// With --keep: the plan digest that serve printed; adds the set, then loads.
+    #[arg(long, requires = "keep")]
+    pub confirm: Option<String>,
 }
 
 /// Exit codes of every verb: 0 done or nothing to do, 1 the operation
@@ -142,6 +150,10 @@ pub(crate) async fn snapshot(client: &ControlClient, host: Option<&str>, name: &
 
 async fn serve(cli: &Cli, args: &ServeArgs, unserve: bool) -> Result<u8, CliError> {
     let verb = if unserve { "unserve" } else { "serve" };
+    if unserve && !args.keep.is_empty() {
+        eprintln!("error: --keep is for serve: unserve stops one model and keeps the rest");
+        return Ok(2);
+    }
     let name = args.model.as_str();
     let client = connect(cli)?;
     let snap = snapshot(&client, cli.host.as_deref(), name).await?;
@@ -204,7 +216,97 @@ async fn serve(cli: &Cli, args: &ServeArgs, unserve: bool) -> Result<u8, CliErro
         old_verb(&action),
         if server_unit { " (the service, with all its models)" } else { "" }
     );
-    dispatch(cli, &client, args, action).await
+    if args.keep.is_empty() {
+        return dispatch(cli, &client, args, action).await;
+    }
+    let Action::LaneSwap { workload, lane, unload: false } = action else {
+        eprintln!("error: --keep works on llama-swap lanes; {} {} keeps other models loaded by its own rules", c.kind, c.workload);
+        return Ok(2);
+    };
+    let mut keep = Vec::new();
+    for k in &args.keep {
+        match resolve(std::slice::from_ref(&snap), k, Some(&workload)) {
+            Ok(kc) if kc.kind == "llama_swap" => keep.push(kc.id.clone()),
+            _ => {
+                eprintln!("error: --keep {k}: no lane of that name on {workload}");
+                return Ok(5);
+            }
+        }
+    }
+    keep_then_swap(cli, &client, args, workload, lane, keep).await
+}
+
+/// `serve LANE --keep OTHER`: add the matrix set that keeps OTHER running
+/// (plan first; `--confirm` writes it), then load LANE.
+async fn keep_then_swap(
+    cli: &Cli,
+    client: &ControlClient,
+    args: &ServeArgs,
+    workload: String,
+    lane: String,
+    keep: Vec<String>,
+) -> Result<u8, CliError> {
+    use llmctl_client::wire::{LaneEdit, LaneEditRequest, LaneSwapRequest};
+    ensure_protocol(client).await?;
+    let status = client.lanes_status(&workload).await?;
+    let preview = client
+        .lanes_swap(&LaneSwapRequest {
+            protocol: PROTOCOL_VERSION,
+            workload: workload.clone(),
+            lane: lane.clone(),
+            dry_run: true,
+            force: false,
+            idempotency_key: None,
+            unload: false,
+        })
+        .await?;
+    let ids: std::collections::BTreeSet<&str> = status.lanes.iter().map(|l| l.id.as_str()).collect();
+    let plan = match llmctl_core::matrix_edit::keep_plan(status.matrix.as_ref(), &ids, &lane, &keep, &preview.running) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return Ok(4);
+        }
+    };
+    let list = |v: &[String]| if v.is_empty() { "nothing".to_string() } else { v.join(", ") };
+    if plan.edits.is_empty() {
+        println!("  keeps {}: matrix set {} already allows them together", keep.join(", "), plan.set);
+        return super::lane_swap(client, workload, lane, false, args.dry_run, args.wait, args.key.clone(), args.force).await;
+    }
+    let mut req = LaneEditRequest {
+        protocol: PROTOCOL_VERSION,
+        workload: workload.clone(),
+        edits: plan.edits.iter().cloned().map(|edit| LaneEdit::Matrix { edit }).collect(),
+        confirm: None,
+        idempotency_key: None,
+    };
+    let confirm = match (&args.confirm, args.dry_run) {
+        (Some(c), false) => c.clone(),
+        _ => {
+            let p = client.lanes_plan(&req).await?;
+            println!("  no matrix set holds {lane} with {}: add {}", keep.join(", "), p.summary);
+            if !p.validation.is_empty() {
+                println!("  REFUSED by validation: {}", p.validation.join("; "));
+                return Ok(4);
+            }
+            println!("  the write reloads llama-swap, which restarts once: {}", list(&p.reload_restarts));
+            println!("  then loading {lane} evicts: {}", list(&plan.evicts));
+            if !args.dry_run {
+                let host = cli.host.as_deref().map(|h| format!("--host {h} ")).unwrap_or_default();
+                let keeps: String = args.keep.iter().map(|k| format!(" --keep {k}")).collect();
+                println!("to add the set and load: llmctl {host}serve {}{keeps} --confirm {}", args.model, p.plan_digest);
+            }
+            return Ok(0);
+        }
+    };
+    req.confirm = Some(confirm);
+    let op = client.lanes_apply(&req).await?.operation;
+    println!("  adding the matrix set: operation {}", op.id);
+    let code = super::watch_and_report(client, &op.id, std::time::Duration::from_secs(10 * 60)).await?;
+    if code != 0 {
+        return Ok(code);
+    }
+    super::lane_swap(client, workload, lane, false, false, args.wait, args.key.clone(), args.force).await
 }
 
 /// The old command line that sends the same request.

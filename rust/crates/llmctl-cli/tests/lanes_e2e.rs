@@ -794,3 +794,62 @@ fn serve_verb_swaps_and_stops_a_lane() {
     let (c, text) = code(&["unserve", "coder"]);
     assert!(c == Some(0) && text.contains("coder is not loaded: nothing to stop"), "{text}");
 }
+
+/// `serve LANE --keep OTHER`: no edit when a set holds both; else the plan
+/// names the new set (budget-checked) and `--confirm` writes it, then loads.
+#[test]
+fn serve_keep_adds_the_set_that_keeps_a_lane_then_loads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let config = root.join("config.yaml");
+    std::fs::write(
+        &config,
+        "matrix:\n  vars:\n    f: fast\n    c: coder\n    b: big\n  sets:\n    pair: \"f & c\"\n    solo: \"b\"\nmodels:\n  fast: {cmd: \"a --port ${PORT}\"}\n  coder: {cmd: \"b --port ${PORT}\"}\n  big: {cmd: \"c --port ${PORT}\"}\n",
+    )
+    .unwrap();
+    let log = root.join("swap.log");
+    std::fs::write(&log, "").unwrap();
+    let fake = fake_swap(config.clone(), log.clone());
+    let d = spawn_kind(&root.join("data"), fake.port, Some("llama_swap"));
+    let s = &d.socket;
+    let (cfg, lg) = (config.to_str().unwrap(), log.to_str().unwrap());
+    let (ok, text) = cli(s, &["lanes", "import", "swap", "--config", cfg, "--log", lg]);
+    assert!(ok, "{text}");
+    let digest = token_after(&text, "--confirm ");
+    let (ok, text) = cli(s, &["lanes", "import", "swap", "--config", cfg, "--log", lg, "--confirm", &digest]);
+    assert!(ok, "{text}");
+    let (ok, text) = cli(s, &["run", "swap", "--wait"]);
+    assert!(ok, "{text}");
+    let code = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_llmctl-next")).arg("--socket").arg(s).args(args).output().unwrap();
+        (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    assert_eq!(*fake.running.lock().unwrap(), vec!["fast"]);
+
+    // Refusals: unserve, a lane that does not run, no budget for the new set.
+    let (c, text) = code(&["unserve", "fast", "--keep", "coder"]);
+    assert_eq!(c, Some(2), "{text}");
+    let (c, text) = code(&["serve", "big", "--keep", "coder"]);
+    assert!(c == Some(4) && text.contains("--keep coder: it is not running"), "{text}");
+    let (c, text) = code(&["serve", "big", "--keep", "fast"]);
+    assert!(c == Some(4) && text.contains("REFUSED") && text.contains("no memory budget recorded"), "{text}");
+
+    // A set already holds both: no edit, a plain swap.
+    let (c, text) = code(&["serve", "coder", "--keep", "fast", "--dry-run"]);
+    assert!(c == Some(0) && text.contains("matrix set pair already allows them together"), "{text}");
+
+    // With a budget: the plan names the set and the reload; nothing written.
+    let (ok, text) = cli(s, &["lanes", "memory", "swap", "--budget", "80", "--peak", "fast=20", "--peak", "coder=20", "--peak", "big=25"]);
+    assert!(ok, "{text}");
+    let before = std::fs::read_to_string(&config).unwrap();
+    let (c, text) = code(&["serve", "big", "--keep", "fast"]);
+    assert_eq!(c, Some(0), "{text}");
+    assert!(text.contains("matrix set keep_b_f = b & f") && text.contains("restarts once: fast"), "{text}");
+    assert!(text.contains("then loading big evicts: nothing"), "{text}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), before, "a plan writes nothing");
+    let plan = token_after(&text, "--confirm ");
+    let (c, text) = code(&["serve", "big", "--keep", "fast", "--confirm", &plan, "--wait"]);
+    assert_eq!(c, Some(0), "{text}");
+    assert!(std::fs::read_to_string(&config).unwrap().contains("keep_b_f: b & f"));
+    assert_eq!(*fake.running.lock().unwrap(), vec!["fast", "big"]);
+}
