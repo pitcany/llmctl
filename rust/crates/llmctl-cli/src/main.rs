@@ -125,16 +125,20 @@ enum Command {
         #[arg(long, conflicts_with = "profile_env")]
         workload: Option<String>,
     },
-    /// Start one model by name: a workload, a preset alias, or a model id
-    /// (served id, llama-swap lane, llama.cpp router model, Ollama tag, LM
-    /// Studio id). Searches this host (or --host); prints the old verb it
+    /// Start one model by name: a workload, a preset alias or a model id.
+    ///
+    /// A model id is a served id, a llama-swap lane, a llama.cpp router
+    /// model, an Ollama tag or an LM Studio id. Searches this host (or
+    /// --host); prints the old verb it
     /// sends (`run`, `lanes swap`, `llamacpp load`, `load`), then admits.
     /// No match: exit 5, and the enrolled hosts where the name exists.
     /// Ambiguous: exit 6. Refused: exit 4. A stopped model server is not
     /// started: `llmctl run W` first.
     Serve(serve_cmd::ServeArgs),
-    /// Stop one model by name, the mirror of `serve`: `stop`, `lanes stop`,
-    /// `llamacpp unload` or `unload`. A preset, lane or model that does not
+    /// Stop one model by name: the mirror of `serve`.
+    ///
+    /// Sends `stop`, `lanes stop`, `llamacpp unload` or `unload`. A preset,
+    /// lane or model that does not
     /// serve is left alone (exit 0). A workload name stops the workload.
     Unserve(serve_cmd::ServeArgs),
     /// The model catalog: import a Python registry bundle, export one back.

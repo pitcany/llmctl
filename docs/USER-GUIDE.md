@@ -12,6 +12,7 @@ The native `llmctl-next` compatibility executable uses the same implementation.
 | Hosts and workloads | `status`, `health`, `host`, `engine`, `intent` | Fresh observations and recorded intent remain distinct. |
 | Operator interface | `tui`, `logs`, `ops`, `op`, `audit` | Starts on **Engines** to browse models by engine across hosts; TUI mutations go through the same host-agent API as CLI mutations. |
 | Workload lifecycle | `run`, `stop`, `restart` | Agent admission, readiness, journal and recovery; no Python fallback. |
+| One model by name | `serve`, `unserve` | Find the model on one host, then send the request of the old verb for its origin: `run`/`stop`, `lanes swap`/`lanes stop`, `llamacpp load`/`unload`, `load`/`unload`. No check is added or removed. |
 | Vendor models | `load`, `unload` | Engine-specific API actions through the agent; unsupported operations refuse. |
 | Model records and weights | `model`, `catalog`, `stores` | Record deletion and weight removal are separate operations. `model get --pick-gguf` or `--gguf-file` selects exact pinned GGUF files. |
 | Launch definitions | `preset`, `adopt`, `enroll`, `authority`, `own`, `release` | Definitions have an owner; drift is a refusal rather than silent rewriting. |
@@ -32,6 +33,48 @@ Before the canonical path exists, the default reuses existing `llmctl-next` or
 `llmctl-next-m4a` state. Selection performs no state copy or initialization.
 [Migrate the entire active state](OPERATIONS.md#agent-state-and-name-migration)
 and preserve the old path aliases; do not create an empty second agent directory.
+
+## serve and unserve
+
+`llmctl serve MODEL` starts one model. `llmctl unserve MODEL` stops it. Each
+verb finds the name on one host (this host, or `--host`), in this order:
+
+1. a workload name;
+2. a preset alias;
+3. a model id: the served id of a single-model workload, a preset served
+   name, a llama-swap lane (not a forwarder lane), a llama.cpp router model,
+   an Ollama tag (`x` equals `x:latest`) or an LM Studio id.
+
+The first tier that matches wins. A preset and a workload that serve the same
+id on the same workload are one match, the preset. `--workload W` keeps only
+the matches on `W`. The CLI prints the resolution and the old command, then
+calls that command:
+
+| Origin | `serve` sends | `unserve` sends |
+| --- | --- | --- |
+| workload | `run W` | `stop W` |
+| preset | `run ALIAS` | `stop W`, only when the preset serves |
+| lane | `lanes swap W LANE` | `lanes stop W LANE`, only when loaded |
+| router model | `llamacpp load W M` | `llamacpp unload W M`, only when loaded |
+| Ollama tag | `load W M` (`keep_alive -1`) | `unload W M`, only when loaded |
+| LM Studio id | refused: LM Studio loads on the first request | `unload W M`, only when loaded |
+
+Flags: `--dry-run` previews and admits nothing; `--wait` follows the operation;
+`--force` cuts requests in flight (no effect on Ollama and LM Studio models);
+`--key` sets the idempotency key. Use the old verb for `--sync`, `--evict`,
+`--keep-alive`, the fit skip (`load --force`), `--temporary` and `--profile-env`.
+
+Exit codes of `serve` and `unserve` only (the old verbs keep theirs): 0 done or
+nothing to do, 1 the operation failed, 3 the agent does not answer, 4 refused,
+5 not found, 6 ambiguous or protocol mismatch.
+
+Limits:
+
+- A lane swap has no VRAM fit, GPU guard or intent. llama-swap's matrix decides
+  (`lanes memory W`). A stopped lane loads again on the next request.
+- A model server that is stopped is not started. Its models are not read, so
+  the CLI prints `not read: W is stopped (llmctl run W)`.
+- `serve qwen4-35b` resolves to the workload that serves that id, as `run` does.
 
 ## Authority
 

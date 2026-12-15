@@ -34,6 +34,36 @@ llmctl stores
 Cataloged, installed, loaded and ready describe different observations. Use
 `status` and `engine WORKLOAD` for serving evidence.
 
+## Start or stop one model by name
+
+```bash
+llmctl serve MODEL --dry-run
+llmctl serve MODEL --wait
+llmctl unserve MODEL --wait
+llmctl --host HOST serve LANE --dry-run
+```
+
+`MODEL` is a workload name, a preset alias or a model id: a served id, a
+llama-swap lane, a llama.cpp router model, an Ollama tag (`x` finds
+`x:latest`) or an LM Studio id. The match is exact. `serve` searches this
+host, or the host that `--host` names. It prints the old command that sends
+the same request, then sends it:
+
+```
+serve flash-m5 → host m5 · workload llama-swap · lane · same as: llmctl --host m5 lanes swap llama-swap flash-m5
+```
+
+- No match: exit 5. The CLI asks the other enrolled hosts read-only and prints
+  `found on: HOST …` with the command for that host. It does not act there.
+- More than one match: exit 6. Add `--workload W` or `--host H`, or type the
+  preset alias.
+- Refused: exit 4. A stopped model server is not started: run
+  `llmctl run W` first.
+- Already serving (`serve`) or not serving (`unserve`): exit 0, nothing is sent.
+- `unserve` of a workload name stops the workload, with all its models.
+- An Ollama or LM Studio `--dry-run` sends nothing: the agent checks the VRAM
+  fit only at admission.
+
 ## Change a desktop workload
 
 ```bash

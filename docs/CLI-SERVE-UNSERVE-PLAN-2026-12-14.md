@@ -415,3 +415,28 @@ Non-goals:
 6. Router hook-skipping paths: (a) not in this milestone; record as known gaps, fix before the first router is enrolled.
 
 Questions 3 and 5 were taken at the recommendation and stated to the owner, who did not object; 1, 2, 4 and 6 were answered by the owner.
+
+## 11. Known gaps (after implementation, 2026-12-14)
+
+Implemented on branch `feat/serve-unserve` (M0-M6 and the repo docs of M7). These gaps stay open:
+
+1. **Router unload paths that skip the model hooks** (owner answer 6). `serve`/`unserve` and the TUI use
+   `POST /v1/llamacpp/loads`. Two other paths skip the hooks:
+   - the generic `llmctl unload W M` on a router (`planner.rs:567-627`; `ops.rs:1639-1654`);
+   - the unload that a `run` plans for an on-demand service on the target's cards (`on_demand_unloads`,
+     `planner.rs:65-95`). `serve` of a unit or a preset goes through `run` and inherits it.
+   Fix both before the first router is enrolled.
+2. **Lane swaps have no fit, GPU guard, rollback or intent** (owner answer 2). `serve` inherits the gap and prints
+   one line: `no fit check: llama-swap's matrix decides (llmctl lanes memory W)`. `unserve` of a lane prints that
+   llama-swap loads it again on the next request.
+3. **A stopped Ollama, LM Studio or router lists no models.** The engine report reads the live engine, so its
+   models cannot match: `serve TAG` exits 5, not 4, and prints `not read: W is stopped (llmctl run W)`. Exit 4
+   with `llmctl run W` (owner answer 4) applies when the model is known: a lane of a stopped llama-swap (the lane
+   records are read without the service).
+4. **Observe-only records**: the lane and router paths do not check authority (section 5.3). Unchanged.
+5. **m5 lane records drift** (`lanes show llama-swap` prints `DRIFT`): every lane load on m5 is refused, also
+   `serve` (exit 4, `lanes_refused`). Fix: `lanes import` on m5 with `--config` (owner step).
+6. **`serve TAG` on a Mac Ollama** refuses without a fit skip (audit slice 2, finding 3); `serve` exits 4.
+   `llmctl load W M --force` is the old verb with the fit skip.
+7. **State `Unknown`** (load list not read, observation unknown): `serve` and `unserve` of a preset, lane or model
+   refuse with exit 4 and name `llmctl status` / `llmctl engine W`. The plan's table has no row for it.
