@@ -58,6 +58,7 @@ fn inventory() -> HostInventory {
         ],
         stores: Vec::new(),
         gpu_tolerated: Vec::new(),
+        memory_budget_gib: None,
         revision: 12,
     };
     i.validate().unwrap();

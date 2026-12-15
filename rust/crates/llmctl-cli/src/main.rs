@@ -1309,6 +1309,14 @@ async fn cmd_status(cli: &Cli, json: bool) -> Result<u8, CliError> {
             );
         }
     }
+    // A Mac is one memory pool (ADR-147): its budget, not cards.
+    if let Some(m) = &status.memory {
+        match m.budget_gib {
+            Some(b) => println!("memory budget {b}G (one pool; what models hold is not summed yet)"),
+            None => println!("memory budget unset: set it with `llmctl lanes memory <workload> --budget <GiB>`"),
+        }
+        return Ok(0);
+    }
     for g in &status.gpus {
         if let Some(err) = &g.error {
             println!("gpu {:<6} occupancy unknown: {err}", g.index);

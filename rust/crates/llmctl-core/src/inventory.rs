@@ -306,6 +306,10 @@ pub struct HostInventory {
     /// encoder, a small speech server. Absent in older files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpu_tolerated: Vec<GpuTolerance>,
+    /// ADR-147: a Mac's one memory budget (GiB of unified memory that
+    /// models may hold). Linux keeps its budgets per store. Absent in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_budget_gib: Option<u64>,
     /// Bumped on every change. Plans carry the revision they were built
     /// against; admission revalidates and refuses stale plans instead of
     /// executing an obsolete confirmation.
@@ -436,7 +440,9 @@ impl HostInventory {
     /// Structural validation of deserialized or imported data. Call before
     /// trusting an inventory that did not come from this process.
     pub fn validate(&self) -> CoreResult<()> {
-        if self.gpus.is_empty() {
+        // ADR-147: a Mac has no cards; old GPU ids still load and are ignored.
+        let pool = self.platform == Platform::Macos;
+        if self.gpus.is_empty() && !pool {
             return Err(CoreError::Validation(format!(
                 "host {} has no GPUs declared",
                 self.host
@@ -518,7 +524,7 @@ impl HostInventory {
                     w.port, w.name
                 )));
             }
-            if w.gpus.is_empty() {
+            if w.gpus.is_empty() && !pool {
                 return Err(CoreError::InvalidConfig {
                     workload: w.name.to_string(),
                     reason: "no gpus assigned".into(),
@@ -640,8 +646,35 @@ mod tests {
             }],
             stores: Vec::new(),
             gpu_tolerated: Vec::new(),
+            memory_budget_gib: None,
             revision: 7,
         }
+    }
+
+    #[test]
+    fn mac_inventory_loads_with_and_without_gpu_ids() {
+        let mut i = inv();
+        i.platform = Platform::Macos;
+        i.validate().expect("a Mac with its old GPU ids");
+        i.gpus.clear();
+        i.workloads[0].gpus.clear();
+        i.memory_budget_gib = Some(104);
+        i.validate().expect("a Mac with no GPU ids");
+        let text = serde_json::to_string(&i).unwrap();
+        let back: HostInventory = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.memory_budget_gib, Some(104));
+        // A file from before ADR-147 has no budget key.
+        assert!(!serde_json::to_string(&inv()).unwrap().contains("memory_budget_gib"));
+    }
+
+    #[test]
+    fn linux_inventory_without_gpus_is_still_refused() {
+        let mut i = inv();
+        i.workloads[0].gpus.clear();
+        assert!(i.validate().is_err(), "a Linux workload needs a card");
+        let mut i = inv();
+        i.gpus.clear();
+        assert!(i.validate().is_err(), "a Linux host needs cards");
     }
 
     #[test]

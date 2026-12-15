@@ -47,6 +47,7 @@ pub mod params;
 pub mod pin;
 pub mod presets;
 pub mod plistdef;
+pub(crate) mod pool;
 pub mod probe_http;
 pub mod profile;
 pub mod recover;

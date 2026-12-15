@@ -194,6 +194,7 @@ fn write_inventory(dir: &Path, label: &str, port: u16, program_identity: &str) {
         }],
         stores: Vec::new(),
         gpu_tolerated: Vec::new(),
+        memory_budget_gib: None,
         revision: 1,
     };
     std::fs::write(

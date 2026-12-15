@@ -531,6 +531,9 @@ async fn status(State(state): State<Arc<AppState>>) -> Result<Json<StatusRespons
         generated_at: chrono::Utc::now(),
         workloads,
         gpus,
+        memory: (inv.platform == llmctl_core::Platform::Macos).then(|| llmctl_client::wire::MemoryView {
+            budget_gib: inv.memory_budget_gib,
+        }),
     }))
 }
 

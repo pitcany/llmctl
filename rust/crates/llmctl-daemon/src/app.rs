@@ -186,6 +186,7 @@ pub fn sample_inventory(host: &HostId) -> HostInventory {
         ],
         stores: Vec::new(),
         gpu_tolerated: Vec::new(),
+        memory_budget_gib: None,
         revision: 1,
     };
     // Platform is detected per host rather than hardcoded once Macs enroll.
@@ -273,6 +274,21 @@ impl AppState {
             .await
             .map_err(|e| format!("writing {}: {e}", paths.inventory.display()))?;
             migrated
+        } else {
+            inv
+        };
+        // ADR-147: a Mac takes the budget its stores agree on (revision unchanged).
+        let inv = if let Some(pooled) = crate::pool::migrated(&paths.data_dir, &inv).await {
+            crate::engine::write_json_atomic(
+                &paths.inventory,
+                &InventoryFile {
+                    inventory: pooled.clone(),
+                },
+            )
+            .await
+            .map_err(|e| format!("writing {}: {e}", paths.inventory.display()))?;
+            tracing::info!(budget = ?pooled.memory_budget_gib, "host memory budget taken from the stores");
+            pooled
         } else {
             inv
         };

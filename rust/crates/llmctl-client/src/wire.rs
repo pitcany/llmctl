@@ -294,6 +294,15 @@ pub struct StatusResponse {
     /// Per card: enrolled workloads (observed running) vs everyone else.
     #[serde(default)]
     pub gpus: Vec<GpuView>,
+    /// A Mac's one memory pool (ADR-147); absent on Linux and from older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryView>,
+}
+
+/// A Mac's unified memory: the host budget (`None` = not set).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryView {
+    pub budget_gib: Option<u64>,
 }
 
 /// One foreign compute process on a card.
@@ -1332,4 +1341,21 @@ pub mod codes {
     /// A vendor `load` was refused before anything ran (not in the catalog,
     /// no need ever measured, or the cards cannot hold it) — M5c item 4.
     pub const LOAD_REFUSED: &str = "load_refused";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_status_has_no_memory_key_and_old_status_parses() {
+        let old = r#"{"host":"workstation","platform":"Linux","inventory_revision":1,
+            "generated_at":"2026-12-15T00:00:00Z","workloads":[],"gpus":[]}"#;
+        let s: StatusResponse = serde_json::from_str(old).unwrap();
+        assert_eq!(s.memory, None);
+        assert!(!serde_json::to_string(&s).unwrap().contains("memory"), "Linux JSON is unchanged");
+        let mac = StatusResponse { memory: Some(MemoryView { budget_gib: Some(104) }), ..s };
+        let back: StatusResponse = serde_json::from_str(&serde_json::to_string(&mac).unwrap()).unwrap();
+        assert_eq!(back.memory, Some(MemoryView { budget_gib: Some(104) }));
+    }
 }

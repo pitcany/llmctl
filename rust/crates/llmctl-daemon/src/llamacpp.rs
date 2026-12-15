@@ -103,11 +103,13 @@ async fn save_store(path: &Path, store: &RouterStore) -> Result<(), String> {
 }
 
 async fn require_store(state: &AppState, workload: &str) -> Result<RouterStore, LanesError> {
-    read_store(&store_path(state, workload)).await?.ok_or_else(|| {
+    let mut store = read_store(&store_path(state, workload)).await?.ok_or_else(|| {
         refuse(format!(
             "{workload} has no router records; run `llamacpp import {workload}` first"
         ))
-    })
+    })?;
+    crate::pool::use_host_budget(state, &mut store.budget_gib).await;
+    Ok(store)
 }
 
 /// The owner's model hooks; absent = none. A file that does not validate
@@ -633,6 +635,7 @@ pub async fn facts(state: &AppState, req: RouterFactsRequest) -> Result<RouterMo
     if req.clear.iter().any(|c| c == "budget") {
         store.budget_gib = None;
     }
+    crate::pool::follow_store_budget(state, store.budget_gib).await?;
     store.updated_at = Utc::now();
     save_store(&path, &store).await.map_err(LanesError::Io)?;
     models(state, &req.workload).await

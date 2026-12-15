@@ -94,6 +94,7 @@ fn fleet() -> Fleet {
         generated_at: t0(),
         workloads: vec![],
         gpus: vec![],
+        memory: None,
     };
     let mut m5_llama = workload("llama-local", "Stopped", "NotReady", "stopped (manual)", None);
     m5_llama.engine_kind = Some("llama_cpp".into());

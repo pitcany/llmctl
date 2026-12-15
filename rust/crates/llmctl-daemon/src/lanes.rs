@@ -292,9 +292,10 @@ pub async fn import(state: &AppState, req: LaneImportRequest) -> Result<LaneImpo
 // ---- status --------------------------------------------------------------------
 
 pub async fn status(state: &AppState, workload: &str) -> Result<LaneStatusResponse, LanesError> {
-    let store = read_store(&store_path(state, workload))
+    let mut store = read_store(&store_path(state, workload))
         .await?
         .ok_or_else(|| refuse(format!("{workload} has no lane records; run `lanes import {workload}`")))?;
+    crate::pool::use_host_budget(state, &mut store.budget_gib).await;
     let now = tokio::fs::read(&store.config_path)
         .await
         .map(|b| bytes_digest(&b))
@@ -421,9 +422,10 @@ async fn plan_inner(
     workload: &str,
     edits: &[LaneEdit],
 ) -> Result<Planned, LanesError> {
-    let store = read_store(&store_path(state, workload))
+    let mut store = read_store(&store_path(state, workload))
         .await?
         .ok_or_else(|| refuse(format!("{workload} has no lane records; run `lanes import {workload}`")))?;
+    crate::pool::use_host_budget(state, &mut store.budget_gib).await;
     let current_bytes = read_unchanged_config(&store).await?;
     let mut next = store.records.clone();
     let summary = apply_edits(&mut next, edits)?;
@@ -1019,6 +1021,7 @@ pub async fn memory(
             req.workload, req.workload
         ))
     })?;
+    crate::pool::use_host_budget(state, &mut store.budget_gib).await;
     let before = (store.budget_gib, store.peaks_gib.clone());
     if let Some(file) = &req.from_registry {
         let text = tokio::fs::read_to_string(file)
@@ -1047,6 +1050,7 @@ pub async fn memory(
     }
     if let Some(b) = req.budget_gib {
         store.budget_gib = (b > 0).then_some(b);
+        crate::pool::follow_store_budget(state, store.budget_gib).await?;
     }
     let changed = before != (store.budget_gib, store.peaks_gib.clone());
     if changed {
