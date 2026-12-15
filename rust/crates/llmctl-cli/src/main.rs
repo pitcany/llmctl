@@ -59,7 +59,6 @@ enum Command {
         #[command(subcommand)]
         command: lease_cmd::Action,
     },
-    /// Show managed workloads with fresh observations and recorded intent.
     /// A Mac's memory pool: the budget and what holds it, with the verb
     /// that frees each holder. --budget sets the budget (0 removes it).
     Memory {
@@ -69,6 +68,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show managed workloads with fresh observations and recorded intent.
     Status {
         #[arg(long)]
         json: bool,
