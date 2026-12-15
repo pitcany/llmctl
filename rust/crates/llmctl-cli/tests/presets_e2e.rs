@@ -262,3 +262,34 @@ fn presets_list_run_sync_edit_new_and_settle() {
     assert_eq!(code, 0, "{out}{err}");
     assert!(!out.contains("preset"), "{out}");
 }
+
+/// `serve` by preset alias and by served name is `run ALIAS`; `unserve` of
+/// a preset that does not serve stops nothing (exit 0); of a serving one, `stop W`.
+#[test]
+fn serve_verb_runs_a_preset_by_alias_and_served_name_and_unserve_stops_only_a_serving_one() {
+    let a = start();
+    let ops = || cli(&a, &["ops", "--json"]).1;
+    // No profile carries alpha yet: the agent refuses (drift), exit 4.
+    let (code, out, err) = cli(&a, &["serve", "alpha"]);
+    assert_eq!(code, 4, "{out}{err}");
+    assert!(out.contains("workload coder · preset · same as: llmctl run alpha"), "{out}");
+    assert!(err.contains("--sync"), "{err}");
+
+    let before = ops();
+    let (code, out, err) = cli(&a, &["unserve", "alpha"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("preset alpha is not serving: nothing to stop"), "{out}");
+    assert_eq!(ops(), before, "nothing admitted");
+
+    let (code, out, err) = cli(&a, &["run", "alpha", "--sync", "--wait"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let (code, out, err) = cli(&a, &["serve", "fake/alpha", "--dry-run"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("serve fake/alpha → host") && out.contains("· preset · same as: llmctl run alpha"), "{out}");
+    let (code, out, err) = cli(&a, &["unserve", "fake/alpha", "--wait"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("same as: llmctl stop coder") && out.contains("Succeeded"), "{out}");
+    let (code, out, err) = cli(&a, &["serve", "alpha", "--wait"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("Succeeded"), "{out}");
+}

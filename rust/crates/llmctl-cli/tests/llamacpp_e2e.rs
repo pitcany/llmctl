@@ -562,3 +562,45 @@ fn an_evict_load_stops_the_at_start_neighbour_and_restores_it_when_the_load_fail
     let vllm_line = status.lines().find(|l| l.contains("vllm")).unwrap_or_default().to_string();
     assert!(vllm_line.contains("stopped"), "{status}");
 }
+
+/// `serve MODEL` on a router is `llamacpp load` (the hooked path, its
+/// pre-load checks and fit); a `refuse` decision exits 4; `unserve` is
+/// `llamacpp unload`.
+#[test]
+fn serve_verb_loads_and_unloads_a_router_model() {
+    let s = setup(&[("small", 2500)]);
+    let sock = &s.d.socket;
+    let code = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_llmctl-next")).arg("--socket").arg(sock).args(args).output().unwrap();
+        (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let (ok, text) = cli(sock, &["run", "router", "--wait"]);
+    assert!(ok, "{text}");
+    cli(sock, &["llamacpp", "need", "router", "small", "--mib", "0=2000"]);
+
+    let (c, text) = code(&["serve", "small", "--dry-run"]);
+    assert_eq!(c, Some(0), "{text}");
+    assert!(text.contains("workload router · router_model · same as: llmctl llamacpp load router small"), "{text}");
+    assert!(text.contains("decision: load — fits"), "{text}");
+    assert_eq!(s.stand.state("small"), "unloaded", "a dry run loads nothing");
+
+    // The fit says no: the router decision `refuse` is exit 4 here (1 on the old verb).
+    cli(sock, &["llamacpp", "need", "router", "big", "--mib", "0=40000"]);
+    let (c, text) = code(&["serve", "big"]);
+    assert_eq!(c, Some(4), "{text}");
+    assert!(text.contains("decision: refuse"), "{text}");
+    assert_eq!(s.stand.state("big"), "unloaded");
+
+    let (c, text) = code(&["serve", "small", "--wait"]);
+    assert_eq!(c, Some(0), "{text}");
+    assert_eq!(s.stand.state("small"), "loaded");
+    let (c, text) = code(&["serve", "small"]);
+    assert!(c == Some(0) && text.contains("small is already loaded"), "{text}");
+
+    let (c, text) = code(&["unserve", "small", "--wait"]);
+    assert_eq!(c, Some(0), "{text}");
+    assert!(text.contains("same as: llmctl llamacpp unload router small") && text.contains("small unloaded"), "{text}");
+    assert_eq!(s.stand.state("small"), "unloaded");
+    let (c, text) = code(&["unserve", "small"]);
+    assert!(c == Some(0) && text.contains("small is not loaded: nothing to stop"), "{text}");
+}

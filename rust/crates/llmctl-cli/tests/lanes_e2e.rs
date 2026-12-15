@@ -172,6 +172,11 @@ impl Drop for Daemon {
 }
 
 fn spawn(dir: &Path, port: u16) -> Daemon {
+    spawn_kind(dir, port, None)
+}
+
+/// `spawn` with the workload's recipe engine kind (`llama_swap` for `serve`).
+fn spawn_kind(dir: &Path, port: u16, engine_kind: Option<&str>) -> Daemon {
     std::fs::create_dir_all(dir).unwrap();
     let socket = dir.join("control.sock");
     let host = "workstation";
@@ -193,6 +198,10 @@ fn spawn(dir: &Path, port: u16) -> Daemon {
             "revision": 1
         }
     });
+    let mut inv = inv;
+    if let Some(kind) = engine_kind {
+        inv["inventory"]["workloads"][0]["engine_kind"] = kind.into();
+    }
     std::fs::write(dir.join("inventory.json"), inv.to_string()).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
         .arg("--socket")
@@ -718,4 +727,70 @@ fn the_matrix_changes_by_verb_and_the_budget_guards_the_write() {
     assert!(!std::fs::read_to_string(&config).unwrap().contains("trio"));
     let (ok, text) = cli(s, &["lanes", "matrix", "swap", "var", "x", "nope"]);
     assert!(!ok && text.contains("no lane"), "{text}");
+}
+
+/// `serve LANE` is `lanes swap`, `unserve LANE` is `lanes stop`; a stopped
+/// llama-swap is refused with `llmctl run W`; a refusal of the agent exits 4.
+#[test]
+fn serve_verb_swaps_and_stops_a_lane() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let config = root.join("config.yaml");
+    std::fs::write(
+        &config,
+        "matrix:\n  vars:\n    f: fast\n    c: coder\n    b: big\n  sets:\n    pair: \"f & c\"\n    solo: \"b\"\nmodels:\n  fast: {cmd: \"a --port ${PORT}\"}\n  coder: {cmd: \"b --port ${PORT}\"}\n  big: {cmd: \"c --port ${PORT}\"}\n",
+    )
+    .unwrap();
+    let log = root.join("swap.log");
+    std::fs::write(&log, "").unwrap();
+    let fake = fake_swap(config.clone(), log.clone());
+    let d = spawn_kind(&root.join("data"), fake.port, Some("llama_swap"));
+    let s = &d.socket;
+    let (ok, text) = cli(s, &["lanes", "import", "swap", "--config", config.to_str().unwrap(), "--log", log.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    let digest = token_after(&text, "--confirm ");
+    let (ok, text) = cli(
+        s,
+        &["lanes", "import", "swap", "--config", config.to_str().unwrap(), "--log", log.to_str().unwrap(), "--confirm", &digest],
+    );
+    assert!(ok, "{text}");
+    let code = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_llmctl-next")).arg("--socket").arg(s).args(args).output().unwrap();
+        (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+
+    // The service is stopped: refused, with the command that starts it.
+    let (c, text) = code(&["serve", "coder", "--dry-run"]);
+    assert_eq!(c, Some(4), "{text}");
+    assert!(text.contains("swap is stopped; start it first: llmctl run swap"), "{text}");
+    let (ok, text) = cli(s, &["run", "swap", "--wait"]);
+    assert!(ok, "{text}");
+
+    let (c, text) = code(&["serve", "coder", "--dry-run"]);
+    assert_eq!(c, Some(0), "{text}");
+    assert!(text.contains("workload swap · lane · same as: llmctl lanes swap swap coder"), "{text}");
+    assert!(text.contains("no fit check: llama-swap's matrix decides") && text.contains("will evict: nothing"), "{text}");
+    assert_eq!(*fake.running.lock().unwrap(), vec!["fast"], "a dry run loads nothing");
+    let (c, text) = code(&["serve", "coder", "--wait"]);
+    assert_eq!(c, Some(0), "{text}");
+    assert_eq!(*fake.running.lock().unwrap(), vec!["fast", "coder"]);
+    let (c, text) = code(&["serve", "coder"]);
+    assert!(c == Some(0) && text.contains("coder is already loaded"), "{text}");
+
+    // Requests in flight hold an evicting swap: the agent refuses, exit 4.
+    *fake.inflight.lock().unwrap() = 2;
+    let (c, text) = code(&["serve", "big", "--wait"]);
+    assert_eq!(c, Some(4), "{text}");
+    assert!(text.contains("requests_in_flight"), "{text}");
+    *fake.inflight.lock().unwrap() = 0;
+
+    let (c, text) = code(&["unserve", "coder", "--dry-run"]);
+    assert_eq!(c, Some(0), "{text}");
+    assert!(text.contains("same as: llmctl lanes stop swap coder") && text.contains("would unload: coder"), "{text}");
+    assert!(text.contains("loads it again on the next request"), "{text}");
+    let (c, text) = code(&["unserve", "coder", "--wait"]);
+    assert_eq!(c, Some(0), "{text}");
+    assert_eq!(*fake.running.lock().unwrap(), vec!["fast"]);
+    let (c, text) = code(&["unserve", "coder"]);
+    assert!(c == Some(0) && text.contains("coder is not loaded: nothing to stop"), "{text}");
 }

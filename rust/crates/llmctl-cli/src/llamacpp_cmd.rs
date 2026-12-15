@@ -366,7 +366,7 @@ pub async fn cmd_llamacpp(cli: &Cli, cmd: LlamacppCmd) -> Result<u8, CliError> {
             evict,
             force,
             key,
-        } => load(cli, workload, model, false, dry_run, wait, evict, force, key).await,
+        } => load(cli, workload, model, false, dry_run, wait, evict, force, key, 1).await,
         LlamacppCmd::Unload {
             workload,
             model,
@@ -374,7 +374,7 @@ pub async fn cmd_llamacpp(cli: &Cli, cmd: LlamacppCmd) -> Result<u8, CliError> {
             wait,
             force,
             key,
-        } => load(cli, workload, model, true, dry_run, wait, false, force, key).await,
+        } => load(cli, workload, model, true, dry_run, wait, false, force, key, 1).await,
         LlamacppCmd::Set {
             workload,
             model,
@@ -629,8 +629,10 @@ async fn lane_write(
     watch_and_report(&client, &op.id, std::time::Duration::from_secs(5 * 60)).await
 }
 
+/// `llamacpp load` / `unload`. `refuse_code` is the exit code of a
+/// `refuse` decision: 1 for the old verbs, 4 for `serve` / `unserve`.
 #[allow(clippy::too_many_arguments)]
-async fn load(
+pub(crate) async fn load(
     cli: &Cli,
     workload: String,
     model: String,
@@ -640,6 +642,7 @@ async fn load(
     evict: bool,
     force: bool,
     key: Option<String>,
+    refuse_code: u8,
 ) -> Result<u8, CliError> {
     let client = connect(cli)?;
     ensure_protocol(&client).await?;
@@ -669,7 +672,7 @@ async fn load(
         println!("  hook: {h}");
     }
     match r.decision.as_str() {
-        "refuse" => return Ok(1),
+        "refuse" => return Ok(refuse_code),
         "already_loaded" | "not_loaded" => return Ok(0),
         _ => {}
     }

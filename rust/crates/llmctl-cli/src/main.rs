@@ -25,6 +25,7 @@ mod lease_cmd;
 mod lanes_matrix;
 mod preset_cmds;
 mod records_cmds;
+mod serve_cmd;
 mod llamacpp_cmd;
 mod tui_cmd;
 
@@ -122,6 +123,18 @@ enum Command {
         #[arg(long, conflicts_with = "profile_env")]
         workload: Option<String>,
     },
+    /// Start one model by name: a workload, a preset alias, or a model id
+    /// (served id, llama-swap lane, llama.cpp router model, Ollama tag, LM
+    /// Studio id). Searches this host (or --host); prints the old verb it
+    /// sends (`run`, `lanes swap`, `llamacpp load`, `load`), then admits.
+    /// No match: exit 5, and the enrolled hosts where the name exists.
+    /// Ambiguous: exit 6. Refused: exit 4. A stopped model server is not
+    /// started: `llmctl run W` first.
+    Serve(serve_cmd::ServeArgs),
+    /// Stop one model by name, the mirror of `serve`: `stop`, `lanes stop`,
+    /// `llamacpp unload` or `unload`. A preset, lane or model that does not
+    /// serve is left alone (exit 0). A workload name stops the workload.
+    Unserve(serve_cmd::ServeArgs),
     /// The model catalog: import a Python registry bundle, export one back.
     Catalog {
         #[command(subcommand)]
@@ -1019,6 +1032,8 @@ async fn dispatch(cli: &Cli, command: Command) -> Result<u8, CliError> {
             key,
         } => cmd_load(cli, &name, &model, keep_alive, force, wait, key).await,
         Command::Engine { name, json } => cmd_engine(cli, &name, json).await,
+        Command::Serve(args) => serve_cmd::cmd_serve(cli, args, false).await,
+        Command::Unserve(args) => serve_cmd::cmd_serve(cli, args, true).await,
         Command::Restart {
             name,
             dry_run,
@@ -2751,6 +2766,69 @@ async fn cmd_ack(cli: &Cli, id: &str) -> Result<u8, CliError> {
     Ok(0)
 }
 
+/// `lanes swap` (load one lane) or, with `unload`, `lanes stop`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn lane_swap(
+    client: &ControlClient,
+    workload: String,
+    lane: String,
+    unload: bool,
+    dry_run: bool,
+    wait: bool,
+    key: Option<String>,
+    force: bool,
+) -> Result<u8, CliError> {
+    let resp = client
+        .lanes_swap(&llmctl_client::wire::LaneSwapRequest {
+            protocol: PROTOCOL_VERSION,
+            workload,
+            lane,
+            dry_run,
+            force,
+            idempotency_key: key,
+            unload,
+        })
+        .await?;
+    let list = |v: &[String]| if v.is_empty() { "nothing".to_string() } else { v.join(", ") };
+    if unload {
+        println!("{}: stop lane {}", resp.workload, resp.lane);
+        println!("  running now: {}", list(&resp.running));
+        if resp.evicts.is_empty() {
+            println!("  not running: nothing to stop");
+            return Ok(0);
+        }
+        let Some(op) = resp.operation else {
+            println!("  would unload: {}", resp.lane);
+            return Ok(0);
+        };
+        println!("admitted operation {} ({})", op.id, op.idempotency_key);
+        if !wait {
+            println!("progress: llmctl op {} --watch", op.id);
+            return Ok(0);
+        }
+        return watch_and_report(client, &op.id, std::time::Duration::from_secs(5 * 60)).await;
+    }
+    println!("{}: load lane {}", resp.workload, resp.lane);
+    println!("  running now: {}", list(&resp.running));
+    if resp.already_loaded {
+        println!("  already running: nothing to load or evict");
+    } else {
+        println!("  llama-swap will evict: {}", list(&resp.evicts));
+        if !resp.set.is_empty() {
+            println!("  matrix set: {} (eviction cost {})", resp.set, resp.cost);
+        }
+    }
+    let Some(op) = resp.operation else {
+        return Ok(0);
+    };
+    println!("admitted operation {} ({})", op.id, op.idempotency_key);
+    if !wait {
+        println!("progress: llmctl op {} --watch", op.id);
+        return Ok(0);
+    }
+    watch_and_report(client, &op.id, std::time::Duration::from_secs(20 * 60)).await
+}
+
 async fn cmd_lanes(cli: &Cli, cmd: LanesCmd) -> Result<u8, CliError> {
     use llmctl_client::wire::{LaneEdit, LaneEditRequest, LaneImportRequest};
     let client = connect(cli)?;
@@ -2775,44 +2853,7 @@ async fn cmd_lanes(cli: &Cli, cmd: LanesCmd) -> Result<u8, CliError> {
             wait,
             key,
             force,
-        } => {
-            let resp = client
-                .lanes_swap(&llmctl_client::wire::LaneSwapRequest {
-                    protocol: PROTOCOL_VERSION,
-                    workload,
-                    lane,
-                    dry_run,
-                    force,
-                    idempotency_key: key,
-                    unload: false,
-                })
-                .await?;
-            let list = |v: &[String]| if v.is_empty() { "nothing".to_string() } else { v.join(", ") };
-            println!("{}: load lane {}", resp.workload, resp.lane);
-            println!("  running now: {}", list(&resp.running));
-            if resp.already_loaded {
-                println!("  already running: nothing to load or evict");
-            } else {
-                println!("  llama-swap will evict: {}", list(&resp.evicts));
-                if !resp.set.is_empty() {
-                    println!("  matrix set: {} (eviction cost {})", resp.set, resp.cost);
-                }
-            }
-            let Some(op) = resp.operation else {
-                return Ok(0);
-            };
-            println!("admitted operation {} ({})", op.id, op.idempotency_key);
-            if !wait {
-                println!("progress: llmctl op {} --watch", op.id);
-                return Ok(0);
-            }
-            return watch_and_report(
-                &client,
-                &op.id,
-                std::time::Duration::from_secs(20 * 60),
-            )
-            .await;
-        }
+        } => return lane_swap(&client, workload, lane, false, dry_run, wait, key, force).await,
         LanesCmd::Stop {
             workload,
             lane,
@@ -2820,36 +2861,7 @@ async fn cmd_lanes(cli: &Cli, cmd: LanesCmd) -> Result<u8, CliError> {
             wait,
             key,
             force,
-        } => {
-            let resp = client
-                .lanes_swap(&llmctl_client::wire::LaneSwapRequest {
-                    protocol: PROTOCOL_VERSION,
-                    workload,
-                    lane,
-                    dry_run,
-                    force,
-                    idempotency_key: key,
-                    unload: true,
-                })
-                .await?;
-            let list = |v: &[String]| if v.is_empty() { "nothing".to_string() } else { v.join(", ") };
-            println!("{}: stop lane {}", resp.workload, resp.lane);
-            println!("  running now: {}", list(&resp.running));
-            if resp.evicts.is_empty() {
-                println!("  not running: nothing to stop");
-                return Ok(0);
-            }
-            let Some(op) = resp.operation else {
-                println!("  would unload: {}", resp.lane);
-                return Ok(0);
-            };
-            println!("admitted operation {} ({})", op.id, op.idempotency_key);
-            if !wait {
-                println!("progress: llmctl op {} --watch", op.id);
-                return Ok(0);
-            }
-            return watch_and_report(&client, &op.id, std::time::Duration::from_secs(5 * 60)).await;
-        }
+        } => return lane_swap(&client, workload, lane, true, dry_run, wait, key, force).await,
         LanesCmd::Memory {
             workload,
             budget,

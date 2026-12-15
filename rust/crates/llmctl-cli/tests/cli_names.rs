@@ -78,3 +78,16 @@ fn both_native_names_preserve_missing_daemon_failure_and_canonical_advice() {
         assert!(!socket.exists(), "the CLI must not start a fallback daemon");
     }
 }
+
+#[test]
+fn help_lists_serve_and_unserve() {
+    for binary in BINARIES {
+        let output = run(binary, &["--help"]);
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("  serve ") && text.contains("  unserve "), "{text}");
+        let output = run(binary, &["serve", "--help"]);
+        assert!(output.status.success(), "{binary}: {output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("Usage: llmctl serve [OPTIONS] <MODEL>") && text.contains("--dry-run"), "{text}");
+    }
+}

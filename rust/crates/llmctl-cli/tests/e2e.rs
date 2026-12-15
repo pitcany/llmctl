@@ -1347,6 +1347,12 @@ async fn on_demand_claims_pass_the_guard_and_name_the_unload() {
 /// `keep_alive` makes the model resident, `keep_alive: 0` drops it. A load
 /// of a model whose name starts with `broken` is answered 500.
 async fn stand_in_ollama() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    stand_in_ollama_with(Vec::new()).await
+}
+
+/// The stand-in Ollama with `pulled` models listed by `/api/tags` beside
+/// the resident ones (servable, not loaded).
+async fn stand_in_ollama_with(pulled: Vec<String>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1356,6 +1362,7 @@ async fn stand_in_ollama() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>
         loop {
             let Ok((mut sock, _)) = listener.accept().await else { return };
             let l3 = l2.clone();
+            let pulled = pulled.clone();
             tokio::spawn(async move {
                 loop {
                     let mut buf = vec![0u8; 16384];
@@ -1395,9 +1402,9 @@ async fn stand_in_ollama() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>
                     } else if line.starts_with("GET /api/version") {
                         serde_json::json!({"version": "0.33.1"})
                     } else if line.starts_with("GET /api/tags") {
-                        let models: Vec<serde_json::Value> = l3
-                            .lock()
-                            .unwrap()
+                        let mut names = l3.lock().unwrap().clone();
+                        names.extend(pulled.iter().filter(|p| !names.contains(p)).cloned().collect::<Vec<_>>());
+                        let models: Vec<serde_json::Value> = names
                             .iter()
                             .map(|m| serde_json::json!({"name": m}))
                             .collect();
@@ -4858,4 +4865,117 @@ async fn accept_observed_against_an_older_agent_says_upgrade() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("not supported by this agent"), "{stderr}");
+}
+
+// ---- serve / unserve ---------------------------------------------------------
+
+fn text(out: &std::process::Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+fn ops_json(socket: &Path) -> String {
+    String::from_utf8(cli(socket, &["ops", "--json"]).stdout).unwrap()
+}
+
+/// `serve` by a workload name or a served id is `run`; `unserve` is `stop`;
+/// `--dry-run` admits nothing; an unknown name exits 5.
+#[test]
+fn serve_verb_runs_and_stops_a_unit_by_workload_name_and_served_id() {
+    let d = spawn_daemon();
+    let before = ops_json(&d.socket);
+    let out = cli(&d.socket, &["serve", "coder", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let t = text(&out);
+    assert!(t.contains("serve coder → host") && t.contains("· unit · same as: llmctl run coder"), "{t}");
+    assert!(t.contains("plan: run coder"), "{t}");
+    let out = cli(&d.socket, &["serve", "fake/coder", "--dry-run"]);
+    let t = text(&out);
+    assert!(out.status.success() && t.contains("workload coder · unit") && t.contains("plan: run coder"), "{t}");
+    let out = cli(&d.socket, &["unserve", "coder", "--dry-run"]);
+    let t = text(&out);
+    assert!(out.status.success() && t.contains("same as: llmctl stop coder") && t.contains("plan: stop coder"), "{t}");
+    assert_eq!(ops_json(&d.socket), before, "--dry-run admitted something");
+
+    let out = cli(&d.socket, &["serve", "no-such-model", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out));
+    assert!(text(&out).contains("no model \"no-such-model\""), "{}", text(&out));
+
+    let out = cli(&d.socket, &["serve", "fake/coder", "--wait"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(text(&out).contains("Succeeded"), "{}", text(&out));
+    let out = cli(&d.socket, &["unserve", "fake/coder", "--wait"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(text(&out).contains("same as: llmctl stop coder"), "{}", text(&out));
+}
+
+/// An Ollama tag: `x` resolves to `x:latest`; `--dry-run` sends nothing (the
+/// load and unload endpoints have no dry run); then a real load and unload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_verb_loads_and_unloads_an_ollama_tag_and_dry_run_sends_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("control.sock");
+    let (port, loaded) = stand_in_ollama_with(vec!["tiny:latest".into()]).await;
+    let host = "workstation";
+    let inv = serde_json::json!({"inventory": {
+        "host": host, "platform": "linux",
+        "gpus": [{"host": host, "index": 0}],
+        "workloads": [{
+            "name": "svc", "engine": "fake", "engine_kind": "ollama", "model": "ollama",
+            "gpu_claim": "on_demand",
+            "gpus": [{"host": host, "index": 0}], "port": port,
+            "unit": {"scope": "user", "name": "llmctl-next-fake-svc.service"},
+            "authority": {"kind": "systemd_unit", "scope": "user", "unit": "llmctl-next-fake-svc.service"},
+            "ownership": {"kind": "external"}
+        }],
+        "revision": 1
+    }});
+    std::fs::write(dir.path().join("inventory.json"), inv.to_string()).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
+        .arg("--socket").arg(&socket).arg("--data-dir").arg(dir.path()).arg("daemon")
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn daemon");
+    let d = DaemonGuard { child, dir, socket };
+    wait_socket(&d.socket).await;
+    std::fs::write(
+        d.data_dir().join("catalog.json"),
+        serde_json::json!({"revision": 1, "models": [{
+            "id": "m-1", "name": "tiny:latest", "engine": "ollama", "source": "tiny:latest",
+            "enabled": true, "origin": "registry", "extra": {"estimated_vram_gb": 1.0}
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(d.data_dir().join("gpu_free.json"), r#"{"0": 32000}"#).unwrap();
+
+    // The service is stopped: its models are not read; the CLI says how to start it.
+    let out = cli(&d.socket, &["serve", "tiny", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out));
+    assert!(text(&out).contains("llmctl run svc"), "{}", text(&out));
+    run_to_success(&d, "svc", "serve-e2e-1").await;
+
+    let before = ops_json(&d.socket);
+    let out = cli(&d.socket, &["serve", "tiny", "--dry-run", "--force"]);
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{t}");
+    assert!(t.contains("vendor_model · same as: llmctl load svc tiny:latest"), "{t}");
+    assert!(t.contains("would load tiny:latest") && t.contains("--force: no effect"), "{t}");
+    assert_eq!(ops_json(&d.socket), before, "--dry-run admitted something");
+    assert!(loaded.lock().unwrap().is_empty());
+    // Not loaded: nothing to stop.
+    let out = cli(&d.socket, &["unserve", "tiny"]);
+    assert!(out.status.success() && text(&out).contains("not loaded: nothing to stop"), "{}", text(&out));
+
+    let out = cli(&d.socket, &["serve", "tiny", "--wait"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(loaded.lock().unwrap().as_slice(), ["tiny:latest"]);
+    let out = cli(&d.socket, &["serve", "tiny"]);
+    assert!(out.status.success() && text(&out).contains("already loaded"), "{}", text(&out));
+
+    let before = ops_json(&d.socket);
+    let out = cli(&d.socket, &["unserve", "tiny", "--dry-run"]);
+    assert!(out.status.success() && text(&out).contains("would unload tiny:latest from svc"), "{}", text(&out));
+    assert_eq!(ops_json(&d.socket), before);
+    let out = cli(&d.socket, &["unserve", "tiny:latest", "--wait"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    // The fake engine answers the unload itself (it does not reach the stand-in).
+    assert!(text(&out).contains("unload tiny:latest from svc") && text(&out).contains("Succeeded"), "{}", text(&out));
 }

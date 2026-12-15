@@ -1,0 +1,320 @@
+//! `serve MODEL` / `unserve MODEL`: one verb pair that finds the model by
+//! name on one host and sends the request of the old verb for its origin
+//! (`run`/`stop`, `lanes swap`/`lanes stop`, `llamacpp load`/`unload`,
+//! `load`/`unload`). No new endpoint; every check stays on the agent.
+
+use llmctl_client::resolve::{
+    engine_kind, model_server, resolve, start_action, stop_action, Action, Candidate, HostSnapshot,
+    ModelList, Origin, Refusal, Unresolved,
+};
+use llmctl_client::wire::{codes, PROTOCOL_VERSION};
+use llmctl_client::{ClientError, ControlClient};
+use llmctl_core::OpKind;
+
+use super::{connect, ensure_protocol, Cli, CliError};
+
+#[derive(clap::Args, Clone)]
+pub struct ServeArgs {
+    /// A workload name, a preset alias, or a model id: a served id, a
+    /// llama-swap lane, a llama.cpp router model, an Ollama tag (`x` finds
+    /// `x:latest`) or an LM Studio id. Exact match.
+    pub model: String,
+    /// Keep only the candidates on this workload.
+    #[arg(long)]
+    pub workload: Option<String>,
+    /// Print the resolution and the preview; admit nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Follow the operation to a terminal state.
+    #[arg(long)]
+    pub wait: bool,
+    /// Do not wait for requests in flight; cut them. No effect on an
+    /// Ollama or LM Studio model.
+    #[arg(long)]
+    pub force: bool,
+    /// Idempotency key, as on the old verbs.
+    #[arg(long)]
+    pub key: Option<String>,
+}
+
+/// Exit codes of `serve` / `unserve` (the old verbs keep theirs): 0 done
+/// or nothing to do, 1 the operation failed, 3 no agent, 4 refused,
+/// 5 not found, 6 the command line is not enough.
+pub(crate) fn exit_code(e: &ClientError) -> u8 {
+    match e {
+        ClientError::Unreachable { .. } => 3,
+        ClientError::Api { code, .. } => match code.as_str() {
+            codes::UNKNOWN_WORKLOAD
+            | llmctl_client::catalog::codes::UNKNOWN_PRESET
+            | llmctl_client::catalog::codes::UNKNOWN_MODEL => 5,
+            codes::PROTOCOL_MISMATCH => 6,
+            codes::DAEMON_ERROR => 1,
+            // After resolution every request carries the agent's own names:
+            // any other API error refuses the action (INVALID_REQUEST included).
+            _ => 4,
+        },
+        ClientError::Disconnected(_) | ClientError::BadResponse(_) => 1,
+    }
+}
+
+pub(crate) async fn cmd_serve(cli: &Cli, args: ServeArgs, unserve: bool) -> Result<u8, CliError> {
+    match serve(cli, &args, unserve).await {
+        Err(CliError::Client(e)) => {
+            eprintln!("error: {e}");
+            Ok(exit_code(&e))
+        }
+        other => other,
+    }
+}
+
+/// The read bound per host and per read; the status timeout of `status --all`.
+fn limit() -> std::time::Duration {
+    super::remote_status_timeout()
+}
+
+async fn bounded<T>(f: impl std::future::Future<Output = Result<T, ClientError>>) -> Result<T, ClientError> {
+    tokio::time::timeout(limit(), f).await.unwrap_or_else(|_| {
+        Err(ClientError::Unreachable {
+            path: "agent".into(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("no answer within {} s (LLMCTL_NEXT_STATUS_TIMEOUT_S sets the limit)", limit().as_secs()),
+            ),
+        })
+    })
+}
+
+/// What one host knows about `name`: its workloads, its presets (when it
+/// runs vLLM) and, when no workload or preset alias matches, the models of
+/// its model servers. Reads only.
+pub(crate) async fn snapshot(client: &ControlClient, host: Option<&str>, name: &str) -> Result<HostSnapshot, ClientError> {
+    let status = bounded(client.status()).await?;
+    let mut snap = HostSnapshot {
+        host: host.map(String::from).unwrap_or(status.host),
+        workloads: status.workloads,
+        ..Default::default()
+    };
+    if snap.workloads.iter().any(|w| engine_kind(w) == "vllm") {
+        // An agent without presets has none to match.
+        snap.presets = bounded(client.presets()).await.map(|p| p.presets).unwrap_or_default();
+    }
+    if snap.workloads.iter().any(|w| w.name == name) || snap.presets.iter().any(|p| p.alias == name) {
+        return Ok(snap);
+    }
+    for w in &snap.workloads {
+        let kind = engine_kind(w);
+        if !model_server(kind) {
+            continue;
+        }
+        let list = if kind == "llama_swap" {
+            let Ok(status) = bounded(client.lanes_status(&w.name)).await else { continue };
+            // The running lanes, from a dry-run stop of the first lane (as the TUI reads them).
+            let running = match status.lanes.first() {
+                Some(first) => bounded(client.lanes_swap(&llmctl_client::wire::LaneSwapRequest {
+                    protocol: PROTOCOL_VERSION,
+                    workload: w.name.clone(),
+                    lane: first.id.clone(),
+                    dry_run: true,
+                    force: false,
+                    idempotency_key: None,
+                    unload: true,
+                }))
+                .await
+                .ok()
+                .map(|r| r.running),
+                None => None,
+            };
+            Some(ModelList::from_lanes(status, running))
+        } else if w.process.eq_ignore_ascii_case("running") {
+            bounded(client.engine_report(&w.name)).await.ok().and_then(ModelList::from_engine_report)
+        } else {
+            None
+        };
+        if let Some(list) = list {
+            snap.models.insert(w.name.clone(), list);
+        }
+    }
+    Ok(snap)
+}
+
+async fn serve(cli: &Cli, args: &ServeArgs, unserve: bool) -> Result<u8, CliError> {
+    let verb = if unserve { "unserve" } else { "serve" };
+    let name = args.model.as_str();
+    let client = connect(cli)?;
+    let snap = snapshot(&client, cli.host.as_deref(), name).await?;
+    let c = match resolve(std::slice::from_ref(&snap), name, args.workload.as_deref()) {
+        Ok(c) => c,
+        Err(Unresolved::Ambiguous(found)) => {
+            eprintln!("error: {name:?} names {} models:", found.len());
+            for c in &found {
+                eprintln!("  {}", c.line());
+            }
+            eprintln!("add --host H or --workload W, or type the preset alias");
+            return Ok(6);
+        }
+        Err(Unresolved::NotFound) => {
+            not_found(&snap, name, args.workload.as_deref());
+            return Ok(5);
+        }
+    };
+    let decided = match (c.origin, unserve) {
+        // A workload name or a served id is the alias of `run` / `stop`: the agent decides.
+        (Origin::Unit, false) => Ok(Action::Run { workload: c.workload.clone() }),
+        (Origin::Unit, true) => Ok(Action::Stop { workload: c.workload.clone() }),
+        // A preset run of a serving preset is the agent's no-op plan, as `run ALIAS`.
+        (Origin::Preset, false) => Ok(Action::PresetRun { alias: c.preset.clone().unwrap_or_default() }),
+        (_, false) => start_action(&c.facts()),
+        (_, true) => stop_action(&c.facts()),
+    };
+    let head = format!(
+        "{verb} {name} → host {} · workload {} · {}",
+        snap.host,
+        c.workload,
+        c.origin.label()
+    );
+    let action = match decided {
+        Ok(a) => a,
+        Err(r) => {
+            println!("{head} · {} · {}", c.id, c.state);
+            return Ok(refused(&c, &r, unserve));
+        }
+    };
+    let host_flag = cli.host.as_deref().map(|h| format!("--host {h} ")).unwrap_or_default();
+    let server_unit = c.origin == Origin::Unit && model_server(&c.kind);
+    println!(
+        "{head} · same as: llmctl {host_flag}{}{}",
+        old_verb(&action),
+        if server_unit { " (the service, with all its models)" } else { "" }
+    );
+    dispatch(cli, &client, args, action).await
+}
+
+/// The old command line that sends the same request.
+fn old_verb(a: &Action) -> String {
+    match a {
+        Action::Run { workload } => format!("run {workload}"),
+        Action::PresetRun { alias } => format!("run {alias}"),
+        Action::Stop { workload } => format!("stop {workload}"),
+        Action::LaneSwap { workload, lane, unload } => {
+            format!("lanes {} {workload} {lane}", if *unload { "stop" } else { "swap" })
+        }
+        Action::RouterLoad { workload, model, unload } => {
+            format!("llamacpp {} {workload} {model}", if *unload { "unload" } else { "load" })
+        }
+        Action::VendorLoad { workload, model } => format!("load {workload} {model}"),
+        Action::VendorUnload { workload, model } => format!("unload {workload} {model}"),
+    }
+}
+
+/// Print why nothing is sent; the exit code.
+fn refused(c: &Candidate, r: &Refusal, unserve: bool) -> u8 {
+    let (code, text) = match r {
+        Refusal::AlreadyActive => (0, format!("{} is already {}: nothing to do", c.id, c.state.to_lowercase())),
+        Refusal::NotServing => (
+            0,
+            match c.origin {
+                Origin::Preset => format!("preset {} is not serving: nothing to stop", c.preset.as_deref().unwrap_or("?")),
+                _ => format!("{} is not loaded: nothing to stop", c.id),
+            },
+        ),
+        Refusal::ServerStopped { workload } => {
+            (4, format!("{workload} is stopped; start it first: llmctl run {workload}"))
+        }
+        Refusal::LmStudioLoad => (4, "LM Studio loads a model on the first request; llmctl cannot load it".into()),
+        Refusal::NoUnload => (4, format!("{} cannot unload one model; `llmctl stop {}` stops the service", c.kind, c.workload)),
+        Refusal::Unknown => (
+            4,
+            format!("the {} state of {} is not known; check `llmctl status` and `llmctl engine {}`", if unserve { "load" } else { "serving" }, c.id, c.workload),
+        ),
+        Refusal::NotLoadable => (4, format!("no llmctl write starts {} on {}", c.id, c.workload)),
+    };
+    if code == 0 {
+        println!("{text}");
+    } else {
+        eprintln!("refused: {text}");
+    }
+    code
+}
+
+fn not_found(snap: &HostSnapshot, name: &str, workload: Option<&str>) {
+    let on = workload.map(|w| format!(" on workload {w}")).unwrap_or_default();
+    eprintln!("error: no model {name:?} on {}{on}", snap.host);
+    // A model server that is not read lists no models: say so, and how to start it.
+    for w in &snap.workloads {
+        if model_server(engine_kind(w)) && !snap.models.contains_key(&w.name) {
+            eprintln!("not read: {} is {} (llmctl run {})", w.name, w.process.to_lowercase(), w.name);
+        }
+    }
+    eprintln!("look in: llmctl status --all · llmctl preset list · llmctl lanes show W · llmctl engine W");
+}
+
+async fn dispatch(cli: &Cli, client: &ControlClient, args: &ServeArgs, action: Action) -> Result<u8, CliError> {
+    let (dry_run, wait, force, key) = (args.dry_run, args.wait, args.force, args.key.clone());
+    let unload = matches!(action, Action::VendorUnload { .. });
+    match action {
+        Action::Run { workload } => {
+            super::cmd_mutate(cli, OpKind::Run, &workload, dry_run, wait, key, force, None, false).await
+        }
+        Action::Stop { workload } => {
+            super::cmd_mutate(cli, OpKind::Stop, &workload, dry_run, wait, key, force, None, false).await
+        }
+        Action::PresetRun { alias } => {
+            let code = super::preset_cmds::run(cli, &alias, true, args.workload.clone(), false, dry_run, wait, key, force).await?;
+            Ok(code.unwrap_or(0))
+        }
+        Action::LaneSwap { workload, lane, unload } => {
+            ensure_protocol(client).await?;
+            if unload {
+                println!("  a lane stop records no intent: llama-swap loads it again on the next request");
+            } else {
+                println!("  no fit check: llama-swap's matrix decides (llmctl lanes memory {workload})");
+            }
+            super::lane_swap(client, workload, lane, unload, dry_run, wait, key, force).await
+        }
+        Action::RouterLoad { workload, model, unload } => {
+            super::llamacpp_cmd::load(cli, workload, model, unload, dry_run, wait, false, force, key, 4).await
+        }
+        Action::VendorLoad { workload, model } | Action::VendorUnload { workload, model } => {
+            if force {
+                println!("  --force: no effect here (`llmctl load {workload} {model} --force` skips the VRAM fit)");
+            }
+            if dry_run {
+                // `/v1/loads` and `/v1/unloads` have no dry run: print, send nothing.
+                if unload {
+                    println!("  would unload {model} from {workload}");
+                } else {
+                    println!("  would load {model} on {workload}; the agent checks the VRAM fit at admission and can refuse");
+                }
+                return Ok(0);
+            }
+            if unload {
+                super::cmd_unload(cli, &workload, &model, wait, key).await
+            } else {
+                super::cmd_load(cli, &workload, &model, -1, false, wait, key).await
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn api(code: &str) -> ClientError {
+        ClientError::Api { status: 409, code: code.into(), message: String::new(), details: None }
+    }
+
+    #[test]
+    fn the_exit_mapper_gives_one_code_per_meaning() {
+        assert_eq!(exit_code(&ClientError::Unreachable { path: "s".into(), source: std::io::Error::other("x") }), 3);
+        for code in [codes::INVALID_REQUEST, codes::LANES_REFUSED, codes::LOAD_REFUSED, codes::REQUESTS_IN_FLIGHT,
+                     codes::LANE_LEASED, codes::GPU_OCCUPIED, codes::UNSUPPORTED,
+                     llmctl_client::catalog::codes::PRESET_REFUSED, llmctl_client::catalog::codes::PRESET_DRIFT] {
+            assert_eq!(exit_code(&api(code)), 4, "{code}");
+        }
+        assert_eq!(exit_code(&api(codes::UNKNOWN_WORKLOAD)), 5);
+        assert_eq!(exit_code(&api(codes::PROTOCOL_MISMATCH)), 6);
+        assert_eq!(exit_code(&api(codes::DAEMON_ERROR)), 1);
+        assert_eq!(exit_code(&ClientError::Disconnected("x".into())), 1);
+    }
+}
