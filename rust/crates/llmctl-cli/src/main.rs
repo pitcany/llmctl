@@ -1314,8 +1314,13 @@ async fn cmd_status(cli: &Cli, json: bool) -> Result<u8, CliError> {
             format!("{} workloads", status.workloads.len())
         }
     );
+    // A Mac's memory report also says what each engine has loaded.
+    let memory = if status.memory.is_some() { client.memory().await.ok() } else { None };
     for w in &status.workloads {
-        let (serves, mismatch) = serves_column(w);
+        let (serves, mismatch) = match memory.as_ref().and_then(|m| pool_serves(w, m)) {
+            Some(s) => (s, None),
+            None => serves_column(w),
+        };
         let observed = match w.observed_at {
             Some(t) => t.format("%H:%M:%S").to_string(),
             None => "never".to_string(),
@@ -1351,8 +1356,7 @@ async fn cmd_status(cli: &Cli, json: bool) -> Result<u8, CliError> {
     // A Mac is one memory pool (ADR-147): its budget and holders, not cards.
     if let Some(m) = &status.memory {
         // An agent before ADR-147 M2 has no /v1/memory: the budget alone.
-        let r = client.memory().await.ok();
-        for line in llmctl_client::wire::MemoryResponse::lines(m.budget_gib, r.as_ref()) {
+        for line in llmctl_client::wire::MemoryResponse::lines(m.budget_gib, memory.as_ref()) {
             println!("{line}");
         }
         return Ok(0);
@@ -1397,6 +1401,27 @@ fn serves_column(w: &llmctl_client::wire::WorkloadView) -> (String, Option<Strin
         (Some(m), false) => (format!("{m} ~"), None),
         (None, _) => ("-".to_string(), None),
     }
+}
+
+/// On a Mac, `serves=` of a running engine that holds models (llama-swap,
+/// Ollama, LM Studio): the models its memory holders name, `?` when the
+/// engine could not be read, `none` when nothing is loaded. Its recorded
+/// model is a program path or a service name, not a model (engine audit).
+/// `None` for any other workload: the usual column.
+fn pool_serves(w: &llmctl_client::wire::WorkloadView, m: &llmctl_client::wire::MemoryResponse) -> Option<String> {
+    let kind = llmctl_core::recipe::workload_kind(w.engine_kind.as_deref(), &w.engine, &w.name);
+    if !matches!(kind, "llama_swap" | "ollama" | "lm_studio") || w.process != "Running" {
+        return None;
+    }
+    let prefix = format!("{}/", w.name);
+    let models: Vec<&str> = m.holders.iter().filter_map(|h| h.id.strip_prefix(prefix.as_str())).collect();
+    Some(if !models.is_empty() {
+        models.join(",")
+    } else if m.holders.iter().any(|h| h.id == w.name) {
+        "?".into()
+    } else {
+        "none".into()
+    })
 }
 
 /// The `recover=` / `state=` suffix of a status line. `gave_up` is the
@@ -3604,6 +3629,33 @@ mod tests {
             ("m/z,m/q ~".into(), Some("expected m/y, serves m/z,m/q".into()))
         );
         assert_eq!(c(&w("m/y", "m/z", false)), ("m/z ~".into(), None));
+    }
+
+    #[test]
+    fn a_mac_engine_serves_what_it_has_loaded() {
+        let w = |name: &str, kind: &str, process: &str| {
+            serde_json::from_value::<llmctl_client::wire::WorkloadView>(serde_json::json!({
+                "name": name, "engine": "launchd", "engine_kind": kind, "model": "/opt/homebrew/bin/ollama",
+                "gpus": [], "port": 1, "unit": "gui/x", "intent": "unmanaged", "process": process,
+                "readiness": "Ready", "served_model": "/opt/homebrew/bin/ollama", "served_model_verified": true,
+                "observed_at": null, "observation_unknown": false, "recovery_state": "alive",
+            }))
+            .unwrap()
+        };
+        let holder = |id: &str| llmctl_client::wire::MemoryHolderView { id: id.into(), gib: None, way_out: String::new() };
+        let m = llmctl_client::wire::MemoryResponse {
+            budget_gib: Some(104),
+            holders: vec![holder("llama-swap/flash-m5"), holder("ollama/qwen3:8b"), holder("ollama/llama3.2"), holder("lm-studio")],
+            held_gib: None,
+        };
+        let s = super::pool_serves;
+        assert_eq!(s(&w("ollama", "ollama", "Running"), &m).as_deref(), Some("qwen3:8b,llama3.2"));
+        assert_eq!(s(&w("llama-swap", "launchd", "Running"), &m).as_deref(), Some("flash-m5"), "named by the workload");
+        assert_eq!(s(&w("lm-studio", "lm_studio", "Running"), &m).as_deref(), Some("?"), "not read");
+        let none = llmctl_client::wire::MemoryResponse { holders: vec![], ..m.clone() };
+        assert_eq!(s(&w("ollama", "ollama", "Running"), &none).as_deref(), Some("none"));
+        assert_eq!(s(&w("ollama", "ollama", "Stopped"), &m), None, "the usual -");
+        assert_eq!(s(&w("vllm", "vllm", "Running"), &m), None, "a model server keeps its column");
     }
 
     #[test]
