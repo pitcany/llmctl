@@ -476,10 +476,11 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                     if crate::kind::is_cloud(&m.engine, &m.id) {
                         place.push_str(" · cloud");
                     }
-                    let svc_suffix = match &m.owner {
-                        Some(w) if is_swap && w.workload.name == "llama-swap" => " · via llama-swap".to_string(),
-                        Some(w) if is_swap => format!(" · via llama-swap · service {}", w.workload.name),
-                        Some(w) => format!(" · service {}", w.workload.name),
+                    // The service leads the line: a List truncates, and a narrow panel cut it off at the end.
+                    let svc_prefix = match &m.owner {
+                        Some(w) if is_swap && w.workload.name == "llama-swap" => "via llama-swap · ".to_string(),
+                        Some(w) if is_swap => format!("service {} · via llama-swap · ", w.workload.name),
+                        Some(w) => format!("service {} · ", w.workload.name),
                         None => String::new(),
                     };
                     if is_router {
@@ -491,7 +492,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                         items.push(ListItem::new(vec![
                             Line::raw(format!("  {title_line}")),
                             Line::styled(
-                                format!("    {place} · {state_text}{svc_suffix}"),
+                                format!("    {svc_prefix}{place} · {state_text}"),
                                 if m.state == "Unknown" { STALE } else { DIM },
                             ),
                         ]));
@@ -526,8 +527,10 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                             .to_string()
                     };
                     let freshness = if w.stale { "STALE · " } else { "" };
+                    // The router names itself on the line above; others lead with the service (see Model rows).
+                    let svc = if kind == "llama_cpp_router" { String::new() } else { format!("service {} · ", w.workload.name) };
                     let mut status = format!(
-                        "    {} · {freshness}{} · {}",
+                        "    {svc}{} · {freshness}{} · {}",
                         w.host, w.workload.process, w.workload.readiness
                     );
                     if kind == "llama_cpp_router"
@@ -547,8 +550,6 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                                 _ => {}
                             },
                         }
-                    } else if kind != "llama_cpp_router" {
-                        status.push_str(&format!(" · service {}", w.workload.name));
                     }
                     items.push(ListItem::new(vec![
                         Line::raw(format!("  {model}")),

@@ -376,13 +376,13 @@ fn llama_swap_lanes_list_under_the_engine_their_cmd_starts() {
     assert_eq!(open(&mut app, "ds4"), ["deepseek41-1017-mxfp4-m5", "glm53-m5"]);
     let ds4 = render(&app, 80, 25);
     assert!(ds4.contains("Devices · m5 › ds4 › deepseek41-1017-mxfp4-m5 "), "{ds4}");
-    assert!(ds4.contains("ds4 · Available · via llama-swap"), "{ds4}");
+    assert!(ds4.contains("via llama-swap · ds4 · Available"), "{ds4}");
     // The actions still go to the llama-swap workload and the lane.
     assert_eq!(app.row_actions(&app.host_rows()[0]).stop_service, Ok(RowAction::Stop("m5".into(), "llama-swap".into(), false)));
 
     assert_eq!(open(&mut app, "mlx"), ["qwen35b-m5", "qwen27b-vision-m5", "mimo9b-m5", "inkling2-mini-m5"]);
     let mlx = render(&app, 80, 25);
-    for row in ["MTPLX · Loaded · via llama-swap", "mlx-vlm · Available · via llama-swap", "mlx-serve · Available", "oMLX · Available"] {
+    for row in ["via llama-swap · MTPLX · Loaded", "via llama-swap · mlx-vlm · Available", "mlx-serve · Available", "oMLX · Available"] {
         assert!(mlx.contains(row), "missing {row}:\n{mlx}");
     }
     assert!(mlx.contains("m5 / llama-swap · MTPLX via llama-swap"), "{mlx}");
@@ -395,7 +395,7 @@ fn llama_swap_lanes_list_under_the_engine_their_cmd_starts() {
     assert_eq!(open(&mut app, "llama_swap"), ["mystery-lane"]);
     let unknown = render(&app, 80, 25);
     assert!(unknown.contains("Devices · m5 › llama-swap (unknown engine) › mystery-lane "), "{unknown}");
-    assert!(unknown.contains("engine unknown · Available · via llama-swap"), "{unknown}");
+    assert!(unknown.contains("via llama-swap · engine unknown · Available"), "{unknown}");
     assert!(unknown.contains("m5 / llama-swap · via llama-swap"), "{unknown}");
 }
 
@@ -1068,4 +1068,41 @@ fn favorites_and_recent_starts_show_the_devices_path() {
     open_kind(&mut app, "llama_cpp");
     let screen = render(&app, 100, 30);
     assert!(screen.contains("m5 › llama.cpp via llama-swap › cpp-lane  · recent"), "{screen}");
+}
+
+#[test]
+fn strata_model_rows_name_the_service_in_a_narrow_panel() {
+    let mut app = App::new(vec!["workstation".into()], false);
+    let mut status = workstation_status();
+    let mut basalt = workload("basalt", "Running", "Ready", "running", Some("qwen4-35b-basalt"));
+    basalt.engine_kind = Some("strata".into());
+    basalt.model = "qwen4-35b-basalt".into();
+    status.workloads = vec![basalt];
+    app.on_msg(Msg::Hosts(vec![snapshot("workstation", status, true)]), Instant::now());
+    press(&mut app, KeyCode::Enter);
+    let reqs = press(&mut app, KeyCode::Enter);
+    let [Request::EngineModels { generation, .. }] = reqs.as_slice() else { panic!("{reqs:?}") };
+    let inv = EngineInventory {
+        hosts: [(
+            "workstation".into(),
+            HostEngineInventory {
+                services: Default::default(),
+                catalog: vec![],
+                strata: vec![StrataVariant {
+                    weights: "/models/qwen4-35b-basalt-nvfp4".into(),
+                    pack: None,
+                    served_name: Some("qwen4-35b-basalt".into()),
+                    configs: vec!["basalt.yaml".into()],
+                    workloads: vec!["basalt".into()],
+                }],
+                presets: vec![],
+                catalog_unavailable: false,
+            },
+        )]
+        .into(),
+    };
+    app.on_msg(Msg::EngineModels { generation: *generation, kind: "strata".into(), inventory: inv }, Instant::now());
+    // The owner's panel was 52 columns: the service name must survive truncation.
+    let text = render(&app, 54, 25);
+    assert!(text.contains("service basalt"), "{text}");
 }
