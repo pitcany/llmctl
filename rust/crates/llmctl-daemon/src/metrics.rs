@@ -211,6 +211,63 @@ fn parse_static_loopback_port(proxy: &str) -> Option<u16> {
     rest.parse::<u16>().ok().filter(|p| *p > 0)
 }
 
+/// Strata's JSON `/metrics`: the model it serves, the active slots now, and
+/// the mean decode tok/s of the requests it keeps (`None` before the first).
+/// `None` when the body is not Strata's shape.
+fn parse_strata_metrics(body: &[u8]) -> Option<(String, ParsedMetrics)> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let served = v.get("engine")?.get("model")?.as_str()?.to_string();
+    let active_slots = v.get("live")?.get("slots")?.get("active")?.as_u64();
+    let rates: Vec<f64> = v
+        .get("requests")?
+        .as_array()?
+        .iter()
+        .filter(|r| r.get("output_tokens").and_then(|t| t.as_u64()).unwrap_or(0) > 0)
+        .filter_map(|r| r.get("decode_tok_s")?.as_f64())
+        .filter(|x| x.is_finite() && *x > 0.0)
+        .collect();
+    let avg_gen_tok_s = (!rates.is_empty()).then(|| rates.iter().sum::<f64>() / rates.len() as f64);
+    Some((served, ParsedMetrics { active_slots, avg_gen_tok_s }))
+}
+
+/// The last requests llama-swap's `/api/metrics` keeps for one lane.
+const SWAP_RECENT: usize = 20;
+
+/// llama-swap's `/api/metrics` (a JSON list of recent requests): the mean
+/// tok/s of the last [`SWAP_RECENT`] successful requests to `lane` that
+/// generated tokens. `None` when the body is not a list; `Some(None)` when
+/// the lane has no such request yet.
+fn parse_swap_api_metrics(body: &[u8], lane: &str) -> Option<Option<f64>> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let rates: Vec<f64> = v
+        .as_array()?
+        .iter()
+        .filter(|r| r.get("model").and_then(|m| m.as_str()) == Some(lane))
+        .filter(|r| r.get("resp_status_code").and_then(|c| c.as_u64()) == Some(200))
+        .filter_map(|r| {
+            let t = r.get("tokens")?;
+            (t.get("output_tokens")?.as_u64()? > 0).then_some(())?;
+            t.get("tokens_per_second")?.as_f64()
+        })
+        .filter(|x| x.is_finite() && *x > 0.0)
+        .collect();
+    let recent = &rates[rates.len().saturating_sub(SWAP_RECENT)..];
+    Some((!recent.is_empty()).then(|| recent.iter().sum::<f64>() / recent.len() as f64))
+}
+
+fn sample(workload: &str, model: &str, m: ParsedMetrics, reason: Option<String>) -> WorkloadMetricsResponse {
+    WorkloadMetricsResponse {
+        workload: workload.to_string(),
+        model: model.to_string(),
+        available: true,
+        scope: Some(MetricsScope::Model),
+        active_slots: m.active_slots,
+        avg_gen_tok_s: m.avg_gen_tok_s,
+        reason,
+        sampled_at: Utc::now(),
+    }
+}
+
 fn unavailable(workload: &str, model: &str, reason: impl Into<String>) -> WorkloadMetricsResponse {
     WorkloadMetricsResponse {
         workload: workload.to_string(),
@@ -633,11 +690,24 @@ pub(crate) async fn query_with_timeout(
                 ));
             };
             if lane.engine_kind != EngineKind::LlamaCpp {
-                return Ok(unavailable(
-                    workload,
-                    model,
-                    "lane backend is not llama.cpp",
-                ));
+                // Other lane engines (MLX, oMLX, MTPLX) have no /metrics: read
+                // llama-swap's own record of the lane's recent requests.
+                return Ok(match crate::probe_http::request(def.port, hyper::Method::GET, "/api/metrics", None, timeout).await {
+                    Ok((200, body)) => match parse_swap_api_metrics(&body, model) {
+                        Some(avg) => sample(
+                            workload,
+                            model,
+                            ParsedMetrics { active_slots: None, avg_gen_tok_s: avg },
+                            Some(if avg.is_some() {
+                                format!("llama-swap /api/metrics, last {SWAP_RECENT} requests; no slot count")
+                            } else {
+                                "no finished request yet; no slot count".into()
+                            }),
+                        ),
+                        None => unavailable(workload, model, "llama-swap /api/metrics is not a request list"),
+                    },
+                    _ => unavailable(workload, model, "llama-swap /api/metrics did not answer"),
+                });
             }
             let Some(lane_port) = lane
                 .str_field("proxy")
@@ -679,6 +749,25 @@ pub(crate) async fn query_with_timeout(
             }
             Ok(resp)
         }
+        EngineKind::Strata => {
+            let verified = matches!(&obs.served_model, ServedModel::Verified { model: id } if id == model);
+            if !verified {
+                return Ok(unavailable(workload, model, "model identity not verified on this backend"));
+            }
+            Ok(match crate::probe_http::request(def.port, hyper::Method::GET, "/metrics", None, timeout).await {
+                Ok((200, body)) => match parse_strata_metrics(&body) {
+                    Some((served, m)) if served == model => sample(workload, model, m, None),
+                    Some((served, _)) => unavailable(workload, model, format!("the engine serves {served}, not {model}")),
+                    None => unavailable(workload, model, "Strata /metrics is not its JSON shape"),
+                },
+                _ => unavailable(workload, model, "Strata /metrics did not answer"),
+            })
+        }
+        EngineKind::Ollama | EngineKind::LmStudio => Ok(unavailable(
+            workload,
+            model,
+            "the engine has no metrics endpoint",
+        )),
         _ => Ok(unavailable(
             workload,
             model,
@@ -692,6 +781,31 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn strata_and_llama_swap_json_metrics_parse_and_fail_closed() {
+        let strata = br#"{"engine": {"model": "qwen4-35b-basalt"}, "live": {"slots": {"total": 8, "active": 2}},
+            "requests": [{"output_tokens": 445, "decode_tok_s": 560.0}, {"output_tokens": 0, "decode_tok_s": 9.0},
+                         {"output_tokens": 10, "decode_tok_s": 440.0}]}"#;
+        let (served, m) = parse_strata_metrics(strata).unwrap();
+        assert_eq!((served.as_str(), m.active_slots, m.avg_gen_tok_s), ("qwen4-35b-basalt", Some(2), Some(500.0)));
+        let idle = br#"{"engine": {"model": "m"}, "live": {"slots": {"active": 0}}, "requests": []}"#;
+        assert_eq!(parse_strata_metrics(idle).unwrap().1.avg_gen_tok_s, None);
+        assert!(parse_strata_metrics(b"# HELP not json").is_none());
+
+        let rec = |model: &str, code: u64, out: u64, tps: f64| {
+            serde_json::json!({"model": model, "resp_status_code": code, "tokens": {"output_tokens": out, "tokens_per_second": tps}})
+        };
+        let mut list = vec![rec("flash-m5", 200, 64, 70.0), rec("flash-m5", 500, 64, 1.0), rec("other", 200, 9, 5.0),
+                            rec("flash-m5", 200, 0, 1.0), rec("flash-m5", 200, 30, 80.0)];
+        let body = serde_json::to_vec(&list).unwrap();
+        assert_eq!(parse_swap_api_metrics(&body, "flash-m5"), Some(Some(75.0)));
+        assert_eq!(parse_swap_api_metrics(&body, "nobody"), Some(None));
+        // Only the last SWAP_RECENT requests count.
+        list.extend((0..SWAP_RECENT).map(|_| rec("flash-m5", 200, 10, 10.0)));
+        assert_eq!(parse_swap_api_metrics(&serde_json::to_vec(&list).unwrap(), "flash-m5"), Some(Some(10.0)));
+        assert_eq!(parse_swap_api_metrics(b"{}", "flash-m5"), None);
+    }
 
     #[test]
     fn parses_gauges_independently_accepts_zero_and_sci_rejects_bad_and_ambiguous() {

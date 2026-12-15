@@ -160,7 +160,7 @@ impl App {
             !w.observation_unknown && w.process.eq_ignore_ascii_case("running")
         });
         let kind = workload.map(hosts::engine_kind).unwrap_or("unspecified");
-        let supports_metrics = matches!(kind, "llama_cpp" | "llama_cpp_router")
+        let supports_metrics = matches!(kind, "llama_cpp" | "llama_cpp_router" | "strata")
             || (probe_swap && kind == "llama_swap");
         if stale || !running {
             self.serving_metrics_generation += 1;
