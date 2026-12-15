@@ -90,12 +90,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Router aliases of the Python gateway (`router_aliases.json` beside
-    /// settings.yaml, over settings.yaml `router.aliases`). A file on
-    /// this host: `--host` cannot reach it.
+    /// Retired 2026-12-15: the gateway owns aliases. Prints where they are.
+    #[command(hide = true)]
     Alias {
-        #[command(subcommand)]
-        cmd: config_cmds::AliasCmd,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _args: Vec<String>,
     },
     /// Plan (and by default execute) running a workload. --dry-run only previews.
     ///
@@ -1060,7 +1059,14 @@ async fn dispatch(cli: &Cli, command: Command) -> Result<u8, CliError> {
             json,
         } => cmd_audit(cli, since.as_deref(), all, unexplained, json).await,
         Command::Health { all, json } => health_cmd::cmd_health(cli, all, json).await,
-        Command::Alias { cmd } => config_cmds::cmd_alias(cli, cmd).await,
+        Command::Alias { .. } => {
+            eprintln!(
+                "llmctl alias is retired (2026-12-15): the gateway owns aliases. \
+                 List them with `ccl --list`; edit ~/AI/llm-router/config/names.yaml, \
+                 then run ~/AI/llm-router/litellm/apply.sh."
+            );
+            Ok(2)
+        }
         // Before `cmd_stores`: the roots check must work with no agent.
         Command::Stores { cmd: Some(StoresCmd::Roots), json } => {
             config_cmds::cmd_roots(cli, json).await

@@ -1,28 +1,18 @@
-//! Two config files of the Python llmctl that llmctl-next reads in place
-//! (M5 close-out gaps C4 and C5): the router alias overlay
-//! (`router_aliases.json`) and the model roots (`model_dirs.yaml`). Both
-//! sit beside settings.yaml.
+//! A config file of the Python llmctl that llmctl-next reads in place
+//! (M5 close-out gap C5): the model roots (`model_dirs.yaml`), beside
+//! settings.yaml. The router alias overlay (gap C4) was retired on
+//! 2026-12-15: the gateway owns aliases.
 //!
 //! shortcut: plain functions that the CLI calls on its own host; there is
-//! no API route, so `--host` cannot reach these files. Add routes when the
+//! no API route, so `--host` cannot reach this file. Add routes when the
 //! TUI or a remote host needs them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde_yaml::Value;
 
-use crate::presets::{atomic_write, home, settings_path};
-
-/// Alias name to target. A `None` target is an alias that is declared
-/// and not bound.
-pub type Aliases = BTreeMap<String, Option<String>>;
-
-pub fn alias_overlay_path() -> PathBuf {
-    settings_path().with_file_name("router_aliases.json")
-}
+use crate::presets::{home, settings_path};
 
 pub fn model_dirs_path() -> PathBuf {
     settings_path().with_file_name("model_dirs.yaml")
@@ -36,113 +26,6 @@ fn read_yaml(path: &Path) -> Result<Option<Value>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
-}
-
-fn scalar(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) => Some(s.clone()),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    }
-}
-
-/// The roles Python declares, with no target, when settings.yaml has no
-/// `router.aliases` (`_DEFAULT_ROUTER_ALIASES` in `llmctl/config.py`).
-const DEFAULT_ROLES: [&str; 7] =
-    ["reasoning", "coding", "fast", "long-context", "tutoring", "adtech", "quant"];
-
-/// `router.aliases` of settings.yaml, else the default roles. Only that
-/// subtree is kept: the file holds a token elsewhere, and it never leaves
-/// this function.
-fn settings_aliases(settings: &Path) -> Result<Aliases, String> {
-    let doc = read_yaml(settings)?;
-    let map = doc
-        .as_ref()
-        .and_then(|v| v.get("router")?.get("aliases")?.as_mapping());
-    Ok(match map {
-        Some(map) => map.iter().filter_map(|(k, t)| Some((scalar(k)?, scalar(t)))).collect(),
-        None => DEFAULT_ROLES.iter().map(|role| (role.to_string(), None)).collect(),
-    })
-}
-
-/// The overlay file. A missing file is empty. A file that is not a JSON
-/// object is an error: Python reads it as empty and its next `set-alias`
-/// then drops every alias in it.
-fn read_overlay(overlay: &Path) -> Result<Aliases, String> {
-    let text = match std::fs::read_to_string(overlay) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Aliases::new()),
-        Err(e) => return Err(format!("{}: {e}", overlay.display())),
-    };
-    let map: BTreeMap<String, serde_json::Value> = serde_json::from_str(&text)
-        .map_err(|e| format!("{}: not a JSON object: {e}", overlay.display()))?;
-    Ok(map
-        .into_iter()
-        .map(|(k, v)| {
-            let target = match v {
-                serde_json::Value::Null => None,
-                serde_json::Value::String(s) => Some(s),
-                other => Some(other.to_string()),
-            };
-            (k, target)
-        })
-        .collect())
-}
-
-/// settings.yaml `router.aliases` overlaid by the overlay file, as
-/// Python's `GatewayService._merged_aliases`.
-pub fn aliases_at(settings: &Path, overlay: &Path) -> Result<Aliases, String> {
-    let mut merged = settings_aliases(settings)?;
-    merged.extend(read_overlay(overlay)?);
-    Ok(merged)
-}
-
-pub fn aliases() -> Result<Aliases, String> {
-    aliases_at(&settings_path(), &alias_overlay_path())
-}
-
-/// Bind `alias` to `target` in the overlay, or remove it with `None` (an
-/// alias of settings.yaml then shows again). settings.yaml is never
-/// written.
-pub fn set_alias_at(overlay: &Path, alias: &str, target: Option<&str>) -> Result<(), String> {
-    if alias.trim().is_empty() {
-        return Err("the alias name is empty".into());
-    }
-    if let Some(dir) = overlay.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    // The lock file of Python's `set-alias`: two writers never drop each
-    // other's alias. Released when `lock` drops.
-    let lock_path = PathBuf::from(format!("{}.lock", overlay.display()));
-    let lock = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&lock_path)
-        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
-    // SAFETY: `lock` is an open file; flock has no other precondition.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        let e = std::io::Error::last_os_error();
-        return Err(format!("locking {}: {e}", lock_path.display()));
-    }
-    let mut map = read_overlay(overlay)?;
-    match target {
-        Some(t) => {
-            map.insert(alias.to_string(), Some(t.to_string()));
-        }
-        None => {
-            map.remove(alias);
-        }
-    }
-    // Sorted keys, two spaces, no final newline: the bytes of Python's
-    // `json.dumps(overlay, indent=2, sort_keys=True)` for ASCII text.
-    let bytes = serde_json::to_vec_pretty(&map).map_err(|e| e.to_string())?;
-    let mode = std::fs::metadata(overlay).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o644);
-    atomic_write(overlay, &bytes, mode).map_err(|e| e.to_string())
-}
-
-pub fn set_alias(alias: &str, target: Option<&str>) -> Result<(), String> {
-    set_alias_at(&alias_overlay_path(), alias, target)
 }
 
 /// One enabled root of model_dirs.yaml. `path` is `None` when no field
@@ -254,54 +137,6 @@ pub fn check_roots(dirs: &ModelDirs) -> BTreeMap<String, Vec<PathBuf>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
-
-    #[test]
-    fn the_overlay_wins_over_settings_and_set_writes_the_python_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = dir.path().join("settings.yaml");
-        let overlay = dir.path().join("router_aliases.json");
-        std::fs::write(
-            &settings,
-            "api:\n  token: SECRET\nrouter:\n  aliases:\n    coding: from-settings\n    reasoning: null\n",
-        )
-        .unwrap();
-        // No overlay yet: the settings aliases, an unbound one included.
-        let only_settings = aliases_at(&settings, &overlay).unwrap();
-        assert_eq!(only_settings["coding"].as_deref(), Some("from-settings"));
-        assert_eq!(only_settings["reasoning"], None);
-
-        set_alias_at(&overlay, "long-context", Some("qwen3.8-27b")).unwrap();
-        set_alias_at(&overlay, "coding", Some("flash")).unwrap();
-        // What `json.dumps(overlay, indent=2, sort_keys=True)` writes.
-        assert_eq!(
-            std::fs::read_to_string(&overlay).unwrap(),
-            "{\n  \"coding\": \"flash\",\n  \"long-context\": \"qwen3.8-27b\"\n}"
-        );
-        let merged = aliases_at(&settings, &overlay).unwrap();
-        assert_eq!(merged["coding"].as_deref(), Some("flash"));
-        assert_eq!(merged.len(), 3);
-        assert!(!format!("{merged:?}").contains("SECRET"));
-
-        // Clearing the overlay entry shows the settings alias again.
-        set_alias_at(&overlay, "coding", None).unwrap();
-        assert_eq!(aliases_at(&settings, &overlay).unwrap()["coding"].as_deref(), Some("from-settings"));
-        assert!(set_alias_at(&overlay, " ", Some("x")).is_err());
-    }
-
-    #[test]
-    fn a_malformed_overlay_is_refused_and_left_as_it_is() {
-        let dir = tempfile::tempdir().unwrap();
-        let overlay = dir.path().join("router_aliases.json");
-        std::fs::write(&overlay, "[\"not\", \"an object\"]").unwrap();
-        assert!(aliases_at(&dir.path().join("none.yaml"), &overlay).is_err());
-        assert!(set_alias_at(&overlay, "coding", Some("x")).is_err());
-        assert_eq!(std::fs::read_to_string(&overlay).unwrap(), "[\"not\", \"an object\"]");
-
-        // No `router.aliases` in settings.yaml: Python's seven roles, unbound.
-        let roles = aliases_at(&dir.path().join("none.yaml"), &dir.path().join("none.json")).unwrap();
-        assert_eq!(roles.len(), 7);
-        assert!(roles.contains_key("quant") && roles.values().all(Option::is_none));
-    }
 
     #[test]
     fn roots_resolve_as_python_does() {

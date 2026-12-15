@@ -4232,17 +4232,14 @@ fn health_passes_or_fails_and_the_python_config_files_are_read_in_place() {
     assert!(text(&out).contains("healthy"), "{}", text(&out));
 
     // An alias is bound in the overlay file; its target serves now.
-    let out = run(&["alias", "set", "coding", "fake/coder"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(
-        std::fs::read_to_string(config.path().join("router_aliases.json")).unwrap(),
-        "{\n  \"coding\": \"fake/coder\"\n}"
-    );
-    let listed = text(&run(&["alias", "list"]));
-    assert!(listed.contains("coding") && listed.contains("healthy"), "{listed}");
-    // The file is local: another host's agent cannot read it.
-    let out = run(&["--host", "elsewhere", "alias", "list"]);
-    assert_eq!(out.status.code(), Some(1));
+    // `alias` is retired: it names where the gateway keeps aliases.
+    let out = run(&["alias", "list"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("names.yaml"));
+    assert!(!config.path().join("router_aliases.json").exists());
+    // The model roots file is local: another host's agent cannot read it (a refusal).
+    let out = run(&["--host", "elsewhere", "stores", "roots"]);
+    assert_eq!(out.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--host elsewhere cannot reach it"));
 
     // A manual stop holds; a start from outside then goes against the intent.
