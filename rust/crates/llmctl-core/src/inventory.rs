@@ -408,9 +408,21 @@ impl HostInventory {
     /// structural — the revision does not move (an idempotent
     /// normalization, like the daemon's version re-pin, not a semantic
     /// change). Returns `None` when nothing needed filling.
+    ///
+    /// ADR-147 M4: a Mac drops its GPU ids (one memory pool, no cards).
+    /// The file then needs an agent at M1 or later to load.
     pub fn migrated(&self) -> Option<HostInventory> {
         let mut changed = false;
         let mut next = self.clone();
+        if next.platform == Platform::Macos
+            && (!next.gpus.is_empty() || next.workloads.iter().any(|w| !w.gpus.is_empty()))
+        {
+            next.gpus.clear();
+            for w in &mut next.workloads {
+                w.gpus.clear();
+            }
+            changed = true;
+        }
         for w in &mut next.workloads {
             if w.engine == "systemd" && w.recipe.is_none()
                 && (w.engine_kind.is_legacy() || matches!(&w.engine_kind, EngineKind::Other(k) if k == "systemd"))
@@ -665,6 +677,21 @@ mod tests {
         assert_eq!(back.memory_budget_gib, Some(104));
         // A file from before ADR-147 has no budget key.
         assert!(!serde_json::to_string(&inv()).unwrap().contains("memory_budget_gib"));
+    }
+
+    #[test]
+    fn mac_inventory_migration_strips_gpu_ids() {
+        let mut mac = inv();
+        mac.platform = Platform::Macos;
+        let next = mac.migrated().expect("a Mac with GPU ids migrates");
+        assert!(next.gpus.is_empty() && next.workloads.iter().all(|w| w.gpus.is_empty()));
+        assert_eq!(next.revision, mac.revision, "structural: the revision does not move");
+        next.validate().expect("the result loads");
+        assert_eq!(next.migrated(), None, "idempotent");
+        // Linux keeps every id.
+        let linux = inv();
+        let kept = linux.migrated().unwrap_or_else(|| linux.clone());
+        assert_eq!((kept.gpus.clone(), kept.workloads[0].gpus.clone()), (linux.gpus.clone(), linux.workloads[0].gpus.clone()));
     }
 
     #[test]
