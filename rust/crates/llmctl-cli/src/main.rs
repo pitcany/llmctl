@@ -1269,16 +1269,16 @@ async fn cmd_status(cli: &Cli, json: bool) -> Result<u8, CliError> {
         }
     );
     for w in &status.workloads {
-        let serves = match (&w.served_model, w.served_model_verified) {
-            (Some(m), true) => format!("{m} ✓"),
-            (Some(m), false) => format!("{m} ~"),
-            (None, _) => "-".to_string(),
-        };
+        let (serves, mismatch) = serves_column(w);
         let observed = match w.observed_at {
             Some(t) => t.format("%H:%M:%S").to_string(),
             None => "never".to_string(),
         };
-        let recovery = recovery_suffix(w);
+        let recovery = [recovery_suffix(w), mismatch.unwrap_or_default()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ");
         if recovery.is_empty() {
             println!(
                 "{:<10} {:<14} gpus={:<28} {:<8} {:<8} serves={:<18} intent={:<18} {:<8} seen {}",
@@ -1328,6 +1328,18 @@ async fn cmd_status(cli: &Cli, json: bool) -> Result<u8, CliError> {
         );
     }
     Ok(0)
+}
+
+/// The `serves=` column and, when the agent verified a name other than the
+/// recorded model (systemd lists every id it read), the note
+/// `expected X, serves Y`: `✓` only when the recorded model is served.
+fn serves_column(w: &llmctl_client::wire::WorkloadView) -> (String, Option<String>) {
+    match (&w.served_model, w.served_model_verified) {
+        (Some(m), true) if llmctl_client::resolve::ollama_tag_eq(m, &w.model) => (format!("{m} ✓"), None),
+        (Some(m), true) => (format!("{m} ~"), Some(format!("expected {}, serves {m}", w.model))),
+        (Some(m), false) => (format!("{m} ~"), None),
+        (None, _) => ("-".to_string(), None),
+    }
 }
 
 /// The `recover=` / `state=` suffix of a status line. `gave_up` is the
@@ -3457,6 +3469,27 @@ fn print_operation(op: &OperationView) {
 #[cfg(test)]
 mod tests {
     use super::printable;
+
+    #[test]
+    fn a_verified_other_model_is_not_a_check_mark() {
+        let w = |model: &str, served: &str, verified: bool| {
+            serde_json::from_value::<llmctl_client::wire::WorkloadView>(serde_json::json!({
+                "name": "w", "engine": "systemd", "model": model, "gpus": [], "port": 1,
+                "unit": "user/w.service", "intent": "unmanaged", "process": "Running",
+                "readiness": "Ready", "served_model": served, "served_model_verified": verified,
+                "observed_at": null, "observation_unknown": false, "recovery_state": "alive",
+            }))
+            .unwrap()
+        };
+        let c = super::serves_column;
+        assert_eq!(c(&w("m/y", "m/y", true)), ("m/y ✓".into(), None));
+        assert_eq!(c(&w("qwen3", "qwen3:latest", true)), ("qwen3:latest ✓".into(), None));
+        assert_eq!(
+            c(&w("m/y", "m/z,m/q", true)),
+            ("m/z,m/q ~".into(), Some("expected m/y, serves m/z,m/q".into()))
+        );
+        assert_eq!(c(&w("m/y", "m/z", false)), ("m/z ~".into(), None));
+    }
 
     #[test]
     fn gave_up_is_not_shown_for_a_stopped_intent_or_a_serving_workload() {
