@@ -8,6 +8,7 @@ use std::time::Duration;
 struct Agent {
     child: Child,
     _dir: tempfile::TempDir,
+    root: PathBuf,
     socket: PathBuf,
 }
 
@@ -45,6 +46,14 @@ fn start() -> Agent {
         "revision": 1
     }});
     std::fs::write(root.join("inventory.json"), inv.to_string()).unwrap();
+    // A measured need and a lane store keyed by `big`: a rename moves both.
+    std::fs::write(
+        root.join("vram.json"),
+        r#"{"big|fake/big": {"workload": "big", "model": "fake/big", "per_card": {"0": 100}, "measured_at": "2026-12-14T00:00:00Z"}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("lanes")).unwrap();
+    std::fs::write(root.join("lanes/big.json"), "{}").unwrap();
     let socket = root.join("control.sock");
     let child = Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
         .arg("--socket").arg(&socket).arg("--data-dir").arg(&root).arg("daemon")
@@ -54,7 +63,7 @@ fn start() -> Agent {
         assert!(std::time::Instant::now() < deadline, "daemon did not come up");
         std::thread::sleep(Duration::from_millis(50));
     }
-    Agent { child, _dir: dir, socket }
+    Agent { child, _dir: dir, root, socket }
 }
 
 fn cli(a: &Agent, args: &[&str]) -> (i32, String) {
@@ -139,4 +148,53 @@ fn enroll_an_unadoptable_record_and_change_authority_by_verb() {
     assert!(code == 6 && text.contains("release big"), "{text}");
     let (code, text) = cli(&a, &["authority", "nope", "--observe", "http://127.0.0.1:1"]);
     assert_eq!(code, 5, "{text}");
+}
+
+#[test]
+fn rename_moves_inventory_and_db_rows() {
+    let a = start();
+    let (code, out) = cli(&a, &["run", "big", "--wait"]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = cli(&a, &["rename", "big", "big-fp8"]);
+    assert_ne!(code, 0, "a running workload is not renamed: {out}");
+    assert!(out.contains("stop big"), "{out}");
+    let (code, out) = cli(&a, &["stop", "big", "--wait"]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = cli(&a, &["model", "id", "set", "big-model", "main", "--workload", "big", "--engine-id", "fake/big"]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = cli(&a, &["rename", "big", "big-model"]);
+    assert_ne!(code, 0);
+    assert!(out.contains("is a model id"), "{out}");
+    let (code, out) = cli(&a, &["rename", "big", "coder"]);
+    assert_ne!(code, 0);
+    assert!(out.contains("already a workload"), "{out}");
+    let (code, out) = cli(&a, &["rename", "big", "big-fp8"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("would rename big -> big-fp8"), "{out}");
+    assert!(out.contains("operations: 2 rows") && out.contains("intents: 1 rows"), "{out}");
+    assert!(out.contains("vram.json: 1 records") && out.contains("lanes/big.json") && out.contains("model-id variants: 1"), "{out}");
+    assert!(workload(&a, "big").is_some(), "a preview writes nothing");
+    let t = token(&out);
+    let (code, out) = cli(&a, &["rename", "big", "big-fp8", "--confirm", &t]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("renamed big -> big-fp8"), "{out}");
+    assert!(workload(&a, "big").is_none());
+    let w = workload(&a, "big-fp8").expect("renamed record");
+    assert_eq!(w["intent"], "{\"state\":\"stopped\",\"manual\":true}", "the intent follows: {w}");
+    assert_eq!(w["unit"], "user/llmctl-next-fake-big.service", "the unit does not change: {w}");
+    let vram = std::fs::read_to_string(a.root.join("vram.json")).unwrap();
+    assert!(vram.contains("big-fp8|fake/big") && !vram.contains("\"big|"), "{vram}");
+    assert!(a.root.join("lanes/big-fp8.json").exists() && !a.root.join("lanes/big.json").exists());
+    let (code, out) = cli(&a, &["model", "id", "show", "big-model"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("big-fp8") && !out.contains(" big "), "the variant follows: {out}");
+    // The history follows the new name; the old token is spent.
+    let (code, out) = cli(&a, &["ops"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("big-fp8") && !out.contains(" big "), "{out}");
+    let (code, _) = cli(&a, &["rename", "big", "big-fp8", "--confirm", &t]);
+    assert_ne!(code, 0);
+    // And it runs under the new name.
+    let (code, out) = cli(&a, &["run", "big-fp8", "--wait"]);
+    assert_eq!(code, 0, "{out}");
 }

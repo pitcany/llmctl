@@ -14,7 +14,9 @@ use llmctl_core::{
     UnitScopeMarker, WorkloadDefinition, WorkloadName,
 };
 
-use llmctl_client::catalog::{AuthorityRequest, EnrollAuthority, EnrollRequest, RecordResponse};
+use llmctl_client::catalog::{
+    AuthorityRequest, EnrollAuthority, EnrollRequest, RecordResponse, RenameRequest, RenameResponse,
+};
 
 use crate::app::AppState;
 use crate::ops::OpsError;
@@ -197,6 +199,152 @@ pub async fn set_authority(state: &AppState, req: &AuthorityRequest) -> Result<R
     resp.applied = true;
     tracing::info!(workload = %name, "authority changed by verb");
     Ok(resp)
+}
+
+/// The per-workload files a rename moves, as (old path, new path).
+fn workload_files(data_dir: &std::path::Path, old: &str, new: &str) -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
+    [("lanes", ".json"), ("llamacpp", ".json"), ("llamacpp", ".hooks.json"), ("ownership", ".apply-undo"), ("ownership", ".previous")]
+        .iter()
+        .map(|(dir, ext)| (data_dir.join(dir).join(format!("{old}{ext}")), data_dir.join(dir).join(format!("{new}{ext}"))))
+        .collect()
+}
+
+/// Undo what a failed rename already moved, newest first. Best effort:
+/// what cannot be undone is named in the error.
+async fn undo_rename(state: &AppState, old: &str, new: &str, done: &[&str], files: &[(std::path::PathBuf, std::path::PathBuf)]) -> Vec<String> {
+    let mut left = Vec::new();
+    for step in done.iter().rev() {
+        let r = match *step {
+            "catalog" => crate::catalog::rename_workload(state, new, old, true).await.map(|_| ()).map_err(|e| e.to_string()),
+            "vram" => crate::vram::rename_workload(&crate::vram::store_path(&state.paths.data_dir), new, old, true).await.map(|_| ()),
+            "files" => {
+                let mut r = Ok(());
+                for (a, b) in files {
+                    if b.exists() {
+                        if let Err(e) = std::fs::rename(b, a) {
+                            r = Err(format!("{}: {e}", b.display()));
+                        }
+                    }
+                }
+                r
+            }
+            "db" => state.ops.db().rename_workload(new, old, true).await.map(|_| ()).map_err(|e| e.to_string()),
+            _ => Ok(()),
+        };
+        if let Err(e) = r {
+            left.push(format!("{step}: {e}"));
+        }
+    }
+    left
+}
+
+/// Rename a workload record and everything keyed by its name: the
+/// journal rows, `vram.json` keys, the per-workload store files and the
+/// model-id variants (ADR-145 M4). The workload must be stopped; the
+/// unit, its definition and adoption digest do not change (they carry
+/// no workload name). A preview until `confirm`.
+pub async fn rename(state: &AppState, req: &RenameRequest) -> Result<RenameResponse, OpsError> {
+    let old = WorkloadName::new(&req.old).map_err(|e| OpsError::Invalid(e.to_string()))?;
+    let new = WorkloadName::new(&req.new).map_err(|e| OpsError::Invalid(e.to_string()))?;
+    if old == new {
+        return Err(OpsError::Invalid("the new name is the old one".into()));
+    }
+    let _quiet = state.ops.quiesce().await?;
+    let inv = state.ops.inventory().await;
+    let def = inv.workload(&old).ok_or_else(|| OpsError::UnknownWorkload(req.old.clone()))?;
+    if inv.workload(&new).is_some() {
+        return Err(OpsError::Invalid(format!("{new} is already a workload")));
+    }
+    if let Ownership::Managed { service_file: Some(_), .. } = &def.ownership {
+        return Err(OpsError::Invalid(format!(
+            "{old}: llmctl wrote its unit file and keeps a backup by name; `release {old}` first"
+        )));
+    }
+    let catalog = crate::catalog::load(state).await.map_err(|e| OpsError::Engine(e.to_string()))?;
+    if catalog.identities.iter().any(|m| m.id.as_str() == new.as_str()) {
+        return Err(OpsError::Invalid(format!("{new} is a model id; one name means one thing")));
+    }
+    let observed = state.ops.engine().observe(&inv).await.map_err(|e| OpsError::Engine(e.to_string()))?;
+    match observed.iter().find(|o| o.workload == old) {
+        Some(o) if o.process == llmctl_core::ProcessState::Stopped => {}
+        Some(o) => {
+            return Err(OpsError::Invalid(format!(
+                "{old} is {:?}; `llmctl stop {old}` first (a rename keeps nothing running under two names)",
+                o.process
+            )))
+        }
+        None => return Err(OpsError::Invalid(format!("{old} could not be observed; nothing renamed"))),
+    }
+    let (o, n) = (old.as_str(), new.as_str());
+    let db = state.ops.db();
+    let counts = db.rename_workload(o, n, false).await.map_err(|e| OpsError::Invalid(e.to_string()))?;
+    let files: Vec<_> = workload_files(&state.paths.data_dir, o, n).into_iter().filter(|(a, _)| a.exists()).collect();
+    if let Some((_, b)) = files.iter().find(|(_, b)| b.exists()) {
+        return Err(OpsError::Invalid(format!("{} already exists", b.display())));
+    }
+    let vram_path = crate::vram::store_path(&state.paths.data_dir);
+    let vram = crate::vram::rename_workload(&vram_path, o, n, false).await.map_err(OpsError::Engine)?;
+    let variants = crate::catalog::rename_workload(state, o, n, false).await.map_err(|e| OpsError::Engine(e.to_string()))?;
+    let mut moves = vec![format!("inventory record {o} -> {n} (unit {} unchanged)", def.unit.name)];
+    moves.extend(counts.iter().filter(|(_, c)| *c > 0).map(|(t, c)| format!("{t}: {c} rows")));
+    moves.extend(files.iter().map(|(a, b)| format!("file {} -> {}", a.display(), b.display())));
+    if vram > 0 {
+        moves.push(format!("vram.json: {vram} records"));
+    }
+    if variants > 0 {
+        moves.push(format!("catalog model-id variants: {variants}"));
+    }
+    // Row counts grow with every sample tick: the token binds the names,
+    // the inventory revision and the files, not the counts.
+    let file_list: Vec<String> = files.iter().map(|(f, _)| f.display().to_string()).collect();
+    let t = crate::profile::digest(format!("rename\n{o}\n{n}\n{}\n{}", inv.revision, file_list.join("\n")).as_bytes());
+    let mut resp = RenameResponse {
+        old: o.into(),
+        new: n.into(),
+        moves,
+        confirm: t.clone(),
+        applied: false,
+        inventory_revision: inv.revision,
+    };
+    let Some(confirm) = &req.confirm else { return Ok(resp) };
+    if confirm != &t {
+        return Err(OpsError::Invalid("the confirm token is not this preview's (the request or the records changed): preview again".into()));
+    }
+    let mut next = (*inv).clone();
+    if let Some(slot) = next.workloads.iter_mut().find(|w| w.name == old) {
+        slot.name = new.clone();
+    }
+    let mut done: Vec<&str> = Vec::new();
+    let result: Result<u64, String> = async {
+        db.rename_workload(o, n, true).await.map_err(|e| format!("journal: {e}"))?;
+        done.push("db");
+        done.push("files");
+        for (a, b) in &files {
+            std::fs::rename(a, b).map_err(|e| format!("{}: {e}", a.display()))?;
+        }
+        crate::vram::rename_workload(&vram_path, o, n, true).await.map_err(|e| format!("vram.json: {e}"))?;
+        done.push("vram");
+        crate::catalog::rename_workload(state, o, n, true).await.map_err(|e| format!("catalog: {e}"))?;
+        done.push("catalog");
+        crate::pin::commit_inventory(state, next, "rename").await.map_err(|e| e.to_string())
+    }
+    .await;
+    match result {
+        Ok(rev) => {
+            resp.inventory_revision = rev;
+            resp.applied = true;
+            tracing::info!(%old, %new, "workload renamed by verb");
+            Ok(resp)
+        }
+        Err(e) => {
+            let left = undo_rename(state, o, n, &done, &files).await;
+            Err(OpsError::Engine(if left.is_empty() {
+                format!("rename failed and was undone: {e}")
+            } else {
+                format!("rename failed: {e}; NOT undone: {}", left.join("; "))
+            }))
+        }
+    }
 }
 
 #[cfg(test)]

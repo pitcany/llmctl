@@ -162,6 +162,10 @@ enum Command {
     /// adopted workload keeps the unit adoption pinned). A preview until
     /// --confirm.
     Authority(records_cmds::AuthorityArgs),
+    /// Rename a stopped workload and everything keyed by its name: journal
+    /// rows, vram records, lane/router store files, model-id variants. The
+    /// unit does not change. A preview until --confirm.
+    Rename(records_cmds::RenameArgs),
     /// Presets (`~/.config/llmctl/presets/*.yaml`), edited in place.
     Preset {
         #[command(subcommand)]
@@ -1091,6 +1095,7 @@ async fn dispatch(cli: &Cli, command: Command) -> Result<u8, CliError> {
         Command::Preset { cmd } => preset_cmds::cmd_preset(cli, cmd).await,
         Command::Enroll(a) => records_cmds::cmd_enroll(cli, a).await,
         Command::Authority(a) => records_cmds::cmd_authority(cli, a).await,
+        Command::Rename(a) => records_cmds::cmd_rename(cli, a).await,
         Command::Catalog { cmd } => catalog_cmds::cmd_catalog(cli, cmd).await,
         Command::History { cmd } => catalog_cmds::cmd_history(cli, cmd).await,
         Command::Vram { measure, json } => cmd_vram(cli, measure.as_deref(), json).await,

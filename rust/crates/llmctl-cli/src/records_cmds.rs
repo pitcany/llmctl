@@ -3,7 +3,7 @@
 
 use llmctl_client::wire::PROTOCOL_VERSION;
 use llmctl_core::{ControlAuthority, UnitScope};
-use llmctl_client::catalog::{AuthorityRequest, EnrollAuthority, EnrollRequest, RecordResponse};
+use llmctl_client::catalog::{AuthorityRequest, EnrollAuthority, EnrollRequest, RecordResponse, RenameRequest};
 
 use super::{connect, ensure_protocol, Cli, CliError};
 
@@ -148,5 +148,39 @@ pub async fn cmd_authority(cli: &Cli, a: AuthorityArgs) -> Result<u8, CliError> 
     let req = AuthorityRequest { protocol: PROTOCOL_VERSION, name: a.name, authority, confirm: a.confirm };
     let resp = client.set_authority(&req).await?;
     print(&resp, a.json, "changed");
+    Ok(0)
+}
+
+/// `rename` arguments.
+#[derive(clap::Args, Clone)]
+pub struct RenameArgs {
+    pub old: String,
+    pub new: String,
+    /// The token the preview printed.
+    #[arg(long)]
+    pub confirm: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+pub async fn cmd_rename(cli: &Cli, a: RenameArgs) -> Result<u8, CliError> {
+    let client = connect(cli)?;
+    ensure_protocol(&client).await?;
+    let resp = client
+        .rename_record(&RenameRequest { protocol: PROTOCOL_VERSION, old: a.old, new: a.new, confirm: a.confirm })
+        .await?;
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        return Ok(0);
+    }
+    println!("{} {} -> {}", if resp.applied { "renamed" } else { "would rename" }, resp.old, resp.new);
+    for m in &resp.moves {
+        println!("  {m}");
+    }
+    if resp.applied {
+        println!("  inventory revision {}", resp.inventory_revision);
+    } else {
+        println!("  dry run. Rename exactly this with --confirm {}", resp.confirm);
+    }
     Ok(0)
 }

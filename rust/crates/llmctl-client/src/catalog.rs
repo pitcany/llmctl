@@ -638,6 +638,28 @@ pub struct RecordResponse {
     pub inventory_revision: u64,
 }
 
+/// Rename a workload record and everything keyed by its name (ADR-145
+/// M4). Without `confirm` a preview of what moves.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameRequest {
+    pub protocol: u32,
+    pub old: String,
+    pub new: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameResponse {
+    pub old: String,
+    pub new: String,
+    /// One line per store: what moves (`operations: 78 rows`).
+    pub moves: Vec<String>,
+    pub confirm: String,
+    pub applied: bool,
+    pub inventory_revision: u64,
+}
+
 impl ControlClient {
     pub async fn enroll_record(&self, req: &EnrollRequest) -> Result<RecordResponse, ClientError> {
         self.post_json("/v1/records/enroll", req).await
@@ -645,5 +667,9 @@ impl ControlClient {
 
     pub async fn set_authority(&self, req: &AuthorityRequest) -> Result<RecordResponse, ClientError> {
         self.post_json("/v1/records/authority", req).await
+    }
+
+    pub async fn rename_record(&self, req: &RenameRequest) -> Result<RenameResponse, ClientError> {
+        self.post_json("/v1/records/rename", req).await
     }
 }

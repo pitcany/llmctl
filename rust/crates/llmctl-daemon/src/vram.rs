@@ -75,6 +75,24 @@ pub async fn insert(path: &Path, key: String, record: VramRecord) -> Result<(), 
         .map_err(|e| e.to_string())
 }
 
+/// Move every record of workload `old` to `new` (`records rename`).
+/// Returns how many moved; with `apply` false, only counts.
+pub async fn rename_workload(path: &Path, old: &str, new: &str, apply: bool) -> Result<usize, String> {
+    let _held = STORE_LOCK.lock().await;
+    let mut store = load(path).await;
+    let keys: Vec<String> = store.keys().filter(|k| k.split_once('|').is_some_and(|(w, _)| w == old)).cloned().collect();
+    if !apply || keys.is_empty() {
+        return Ok(keys.len());
+    }
+    for k in &keys {
+        let mut rec = store.remove(k).expect("listed above");
+        rec.workload = new.to_string();
+        store.insert(format!("{new}|{}", rec.model), rec);
+    }
+    crate::engine::write_json_atomic(path, &store).await.map_err(|e| e.to_string())?;
+    Ok(keys.len())
+}
+
 /// Measure a serving workload and remember it. Best effort: returns what
 /// was recorded, or `None` when nothing could be measured or written.
 pub async fn remember(

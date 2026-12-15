@@ -128,6 +128,7 @@ enum DbMsg {
     SetSeen(String, String, DateTime<Utc>, oneshot::Sender<Result<(), DbError>>),
     /// Keep `audit_seen` rows only for these workloads (inventory left one).
     PruneSeen(Vec<String>, oneshot::Sender<Result<(), DbError>>),
+    RenameWorkload(String, String, bool, oneshot::Sender<Result<Vec<(String, u64)>, DbError>>),
     /// One sampler tick: insert its rows and prune past retention, one transaction.
     InsertSamples(Vec<SampleDbRow>, oneshot::Sender<Result<(), DbError>>),
     SamplesSince(DateTime<Utc>, oneshot::Sender<Result<Vec<SampleDbRow>, DbError>>),
@@ -476,6 +477,16 @@ impl Db {
     pub async fn prune_seen(&self, keep: Vec<String>) -> Result<(), DbError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::PruneSeen(keep, tx))?;
+        rx.await.map_err(|_| DbError::Closed)?
+    }
+
+    /// The rows keyed by workload `old`, per table; with `apply`, moved to
+    /// `new` in one transaction (`records rename`, ADR-145 M4). Refused
+    /// when `new` already keys a row of a table whose key it is. Imported
+    /// `legacy_history` is never rewritten.
+    pub async fn rename_workload(&self, old: &str, new: &str, apply: bool) -> Result<Vec<(String, u64)>, DbError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::RenameWorkload(old.into(), new.into(), apply, tx))?;
         rx.await.map_err(|_| DbError::Closed)?
     }
 
@@ -1017,6 +1028,35 @@ fn handle(conn: &mut Connection, msg: DbMsg) -> Result<(), Box<dyn std::error::E
                 )
                 .map(|_| ())
                 .map_err(DbError::from);
+            let _ = tx.send(out);
+        }
+        DbMsg::RenameWorkload(old, new, apply, tx) => {
+            let out = (|| -> Result<Vec<(String, u64)>, DbError> {
+                const TABLES: [&str; 7] =
+                    ["operations", "intents", "recoveries", "upgrades", "audit_findings", "audit_seen", "samples"];
+                let t = conn.transaction()?;
+                for keyed in ["intents", "audit_seen"] {
+                    let taken: i64 =
+                        t.query_row(&format!("SELECT COUNT(*) FROM {keyed} WHERE workload = ?1"), [&new], |r| r.get(0))?;
+                    if taken > 0 {
+                        return Err(DbError::Corrupt(format!("{keyed} already has a row for {new}")));
+                    }
+                }
+                let mut counts = Vec::new();
+                for table in TABLES {
+                    let n: i64 =
+                        t.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE workload = ?1"), [&old], |r| r.get(0))?;
+                    let n = n as u64;
+                    if apply && n > 0 {
+                        t.execute(&format!("UPDATE {table} SET workload = ?2 WHERE workload = ?1"), [&old, &new])?;
+                    }
+                    counts.push((table.to_string(), n));
+                }
+                if apply {
+                    t.commit()?;
+                }
+                Ok(counts)
+            })();
             let _ = tx.send(out);
         }
         DbMsg::PruneSeen(keep, tx) => {

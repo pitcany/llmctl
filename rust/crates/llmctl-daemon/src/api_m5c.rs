@@ -42,6 +42,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/catalog/scan", post(catalog_scan))
         .route("/v1/records/enroll", post(records_enroll))
         .route("/v1/records/authority", post(records_authority))
+        .route("/v1/records/rename", post(records_rename))
 }
 
 pub struct M5cError {
@@ -290,6 +291,14 @@ async fn records_enroll(
 ) -> Result<Json<cat::RecordResponse>, M5cError> {
     check_protocol(req.protocol)?;
     Ok(Json(crate::records::enroll(&state, &req).await?))
+}
+
+async fn records_rename(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<cat::RenameRequest>,
+) -> Result<Json<cat::RenameResponse>, M5cError> {
+    check_protocol(req.protocol)?;
+    Ok(Json(crate::records::rename(&state, &req).await?))
 }
 
 async fn records_authority(

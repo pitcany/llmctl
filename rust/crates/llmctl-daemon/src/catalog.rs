@@ -572,6 +572,25 @@ pub(crate) fn check_identities(ids: &[cat::ModelIdentity], t: &Targets) -> Resul
     Ok(())
 }
 
+/// Point every variant on workload `old` at `new` (`records rename`).
+/// Returns how many; with `apply` false, only counts.
+pub async fn rename_workload(state: &AppState, old: &str, new: &str, apply: bool) -> Result<usize, CatalogError> {
+    let _one = state.adopt_lock.lock().await;
+    let mut store = load(state).await?;
+    let new_name = llmctl_core::WorkloadName::new(new).map_err(|e| CatalogError::Invalid(e.to_string()))?;
+    let mut n = 0;
+    for v in store.identities.iter_mut().flat_map(|m| m.variants.iter_mut()) {
+        if v.workload.as_str() == old {
+            n += 1;
+            v.workload = new_name.clone();
+        }
+    }
+    if apply && n > 0 {
+        save(state, store).await?;
+    }
+    Ok(n)
+}
+
 pub async fn list_ids(state: &AppState) -> Result<ModelIdListResponse, CatalogError> {
     let store = load(state).await?;
     Ok(ModelIdListResponse { identities: store.identities, revision: store.revision })
