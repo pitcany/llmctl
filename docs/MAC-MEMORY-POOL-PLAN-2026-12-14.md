@@ -1,6 +1,6 @@
 # Plan: Macs as one memory pool (ADR-147)
 
-Status: draft, awaiting owner answers Q1-Q4. Written by a Fable planner 2026-12-14; no code.
+Status: owner answered "all 1" on 2026-12-14 (Q1-Q4 option 1). Written by a Fable planner 2026-12-14; no code.
 Spot-checked: inventory.rs:439 "has no GPUs declared", :521 per-workload gpus check, llamacpp.rs:912 Macos -> MemoryCheck::Budget. 59 `.gpus` uses in daemon/cli/tui: grep each before M1.
 
 Pool test: `inventory.platform == Platform::Macos` (already used at llamacpp.rs:912, vendor_load.rs:133). Linux takes no new branch.
