@@ -98,6 +98,8 @@ pub(crate) async fn snapshot(client: &ControlClient, host: Option<&str>, name: &
         // An agent without presets has none to match.
         snap.presets = bounded(client.presets()).await.map(|p| p.presets).unwrap_or_default();
     }
+    // An agent before model ids (ADR-145 M2) has none.
+    snap.identities = bounded(client.model_ids()).await.map(|r| r.identities).unwrap_or_default();
     if snap.workloads.iter().any(|w| w.name == name) || snap.presets.iter().any(|p| p.alias == name) {
         return Ok(snap);
     }

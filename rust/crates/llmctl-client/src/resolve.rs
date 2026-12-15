@@ -236,6 +236,8 @@ pub struct HostSnapshot {
     pub presets: Vec<PresetSummary>,
     /// The models of each model server that could be read, by workload name.
     pub models: BTreeMap<String, ModelList>,
+    /// The host's model ids (ADR-145); none from an agent before M2.
+    pub identities: Vec<llmctl_core::catalog::ModelIdentity>,
 }
 
 /// How a name reaches a model: the old verb family it maps to.
@@ -268,6 +270,8 @@ impl Origin {
 /// Which name matched (the plan's rules 1-8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameKind {
+    /// A model id or a variant alias (ADR-145): tier 0.
+    ModelId,
     WorkloadName,
     PresetAlias,
     ServedId,
@@ -282,6 +286,7 @@ impl NameKind {
     /// The lowest tier with a candidate wins: workload name, then preset alias, then model ids.
     pub fn tier(self) -> u8 {
         match self {
+            NameKind::ModelId => 0,
             NameKind::WorkloadName => 1,
             NameKind::PresetAlias => 2,
             _ => 3,
@@ -307,6 +312,10 @@ pub struct Candidate {
     pub service_stopped: bool,
     pub supports_load: bool,
     pub supports_unload: bool,
+    /// The model-id variant this candidate is (tier 0 only).
+    pub variant: Option<String>,
+    /// That variant is this host's default for its model.
+    pub default_variant: bool,
 }
 
 impl Candidate {
@@ -325,7 +334,8 @@ impl Candidate {
 
     /// `host · workload · origin · id · state`.
     pub fn line(&self) -> String {
-        format!("{} · {} · {} · {} · {}", self.host, self.workload, self.origin.label(), self.id, self.state)
+        let variant = self.variant.as_ref().map(|v| format!("variant {v} · ")).unwrap_or_default();
+        format!("{}{} · {} · {} · {} · {}", variant, self.host, self.workload, self.origin.label(), self.id, self.state)
     }
 }
 
@@ -383,6 +393,8 @@ pub fn candidates(snapshots: &[HostSnapshot], name: &str) -> Vec<Candidate> {
             service_stopped: stopped(w),
             supports_load: false,
             supports_unload: false,
+            variant: None,
+            default_variant: false,
         };
         for w in &snap.workloads {
             if w.name == name {
@@ -421,6 +433,8 @@ pub fn candidates(snapshots: &[HostSnapshot], name: &str) -> Vec<Candidate> {
                         service_stopped: stopped(w),
                         supports_load: list.supports_load,
                         supports_unload: list.supports_unload,
+                        variant: None,
+                        default_variant: false,
                     });
                 }
             }
@@ -453,7 +467,56 @@ pub fn candidates(snapshots: &[HostSnapshot], name: &str) -> Vec<Candidate> {
                 service_stopped: linked.is_some_and(stopped),
                 supports_load: false,
                 supports_unload: false,
+                variant: None,
+                default_variant: false,
             });
+        }
+        out.extend(model_id_candidates(snap, name));
+    }
+    out
+}
+
+/// Tier 0: `name` is a model id (every variant) or a variant alias (that
+/// variant). Each variant becomes the candidate its own names already
+/// reach on its workload. Serving means the verified served id is the
+/// variant's `engine_id`, never only that the unit runs something.
+fn model_id_candidates(snap: &HostSnapshot, name: &str) -> Vec<Candidate> {
+    if snap.identities.is_empty() {
+        return Vec::new();
+    }
+    let plain = HostSnapshot { identities: Vec::new(), ..snap.clone() };
+    let mut out = Vec::new();
+    for m in &snap.identities {
+        for v in &m.variants {
+            if m.id.as_str() != name && !v.aliases.iter().any(|a| a == name) {
+                continue;
+            }
+            let wname = v.workload.as_str();
+            let Some(w) = snap.workloads.iter().find(|w| w.name == wname) else { continue };
+            let unit = v.preset.is_none() && !model_server(engine_kind(w));
+            let key = if unit { wname } else { v.preset.as_deref().unwrap_or(&v.engine_id) };
+            let hit = candidates(std::slice::from_ref(&plain), key)
+                .into_iter()
+                .filter(|c| c.workload == wname && (v.preset.is_none() || c.preset == v.preset))
+                .min_by_key(|c| c.name_kind.tier());
+            let Some(mut c) = hit else { continue };
+            if unit {
+                c.id = v.engine_id.clone();
+                c.state = if w.observation_unknown {
+                    "Unknown"
+                } else if verified_model(w) == Some(v.engine_id.as_str()) {
+                    "Serving"
+                } else if stopped(w) || verified_model(w).is_some() {
+                    "Available"
+                } else {
+                    "Unknown"
+                }
+                .to_string();
+            }
+            c.name_kind = NameKind::ModelId;
+            c.variant = Some(v.name.clone());
+            c.default_variant = v.default;
+            out.push(c);
         }
     }
     out
@@ -477,6 +540,21 @@ pub fn resolve(snapshots: &[HostSnapshot], name: &str, workload: Option<&str>) -
         return Err(Unresolved::NotFound);
     };
     found.retain(|c| c.name_kind.tier() == tier);
+    if tier == 0 && found.len() > 1 {
+        // The variant rule: the one verified serving, else the host default.
+        let serving: Vec<&Candidate> = found.iter().filter(|c| matches!(c.state.as_str(), "Serving" | "Loaded")).collect();
+        let pick = match serving.as_slice() {
+            [one] => Some((*one).clone()),
+            [] => match found.iter().filter(|c| c.default_variant).collect::<Vec<_>>().as_slice() {
+                [one] => Some((*one).clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(c) = pick {
+            return Ok(c);
+        }
+    }
     if found.len() == 1 {
         Ok(found.remove(0))
     } else {
@@ -742,7 +820,84 @@ mod tests {
                 ("llama-swap".to_string(), swap),
             ]
             .into(),
+            identities: vec![],
         }
+    }
+
+    /// Model `qwen4` on the workstation fixture: a unit variant on basalt
+    /// (default), a vendor variant on Ollama, and a lane variant.
+    fn with_qwen4(default: &str) -> HostSnapshot {
+        let mut ws = workstation();
+        ws.identities = serde_json::from_value(serde_json::json!([{"id": "qwen4", "variants": [
+            {"name": "basalt", "workload": "basalt", "engine_id": "qwen4-35b", "default": default == "basalt", "aliases": ["qwen4-gw"]},
+            {"name": "ol", "workload": "ollama", "engine_id": "qwen3:4b", "default": default == "ol"},
+            {"name": "lane", "workload": "llama-swap", "engine_id": "lane-a", "default": default == "lane"}]}]))
+        .unwrap();
+        ws
+    }
+
+    #[test]
+    fn a_model_id_picks_the_verified_serving_variant() {
+        // basalt serves qwen4-35b, ollama has qwen3:4b loaded, lane-a runs: three serve.
+        let ws = with_qwen4("basalt");
+        assert!(matches!(resolve(std::slice::from_ref(&ws), "qwen4", None), Err(Unresolved::Ambiguous(v)) if v.len() == 3));
+        // Only the unit serves: it is picked, default or not.
+        let mut ws = with_qwen4("ol");
+        ws.models.get_mut("ollama").unwrap().loaded = Some(vec![]);
+        ws.models.get_mut("llama-swap").unwrap().loaded = Some(vec![]);
+        let c = one(&[ws], "qwen4");
+        assert_eq!((c.variant.as_deref(), c.state.as_str(), c.origin), (Some("basalt"), "Serving", Origin::Unit));
+        assert_eq!(c.name_kind, NameKind::ModelId);
+    }
+
+    #[test]
+    fn nothing_serving_picks_the_host_default() {
+        let mut ws = with_qwen4("ol");
+        ws.workloads.iter_mut().find(|w| w.name == "basalt").unwrap().process = "Stopped".into();
+        let b = ws.workloads.iter_mut().find(|w| w.name == "basalt").unwrap();
+        b.served_model = None;
+        b.served_model_verified = false;
+        ws.models.get_mut("ollama").unwrap().loaded = Some(vec![]);
+        ws.models.get_mut("llama-swap").unwrap().loaded = Some(vec![]);
+        let c = one(&[ws], "qwen4");
+        assert_eq!((c.variant.as_deref(), c.origin, c.id.as_str()), (Some("ol"), Origin::VendorModel, "qwen3:4b"));
+        // An alias names one variant outright.
+        let c = one(&[with_qwen4("ol")], "qwen4-gw");
+        assert_eq!(c.variant.as_deref(), Some("basalt"));
+    }
+
+    #[test]
+    fn no_default_is_ambiguous() {
+        let mut ws = with_qwen4("none");
+        ws.models.get_mut("ollama").unwrap().loaded = Some(vec![]);
+        ws.models.get_mut("llama-swap").unwrap().loaded = Some(vec![]);
+        ws.workloads.iter_mut().find(|w| w.name == "basalt").unwrap().process = "Stopped".into();
+        let b = ws.workloads.iter_mut().find(|w| w.name == "basalt").unwrap();
+        b.served_model = None;
+        b.served_model_verified = false;
+        assert!(matches!(resolve(&[ws.clone()], "qwen4", None), Err(Unresolved::Ambiguous(v)) if v.len() == 3));
+        // --workload still narrows to one.
+        assert_eq!(resolve(&[ws], "qwen4", Some("ollama")).unwrap().variant.as_deref(), Some("ol"));
+    }
+
+    #[test]
+    fn a_wrong_model_on_the_unit_is_not_serving() {
+        let mut ws = with_qwen4("basalt");
+        let b = ws.workloads.iter_mut().find(|w| w.name == "basalt").unwrap();
+        b.served_model = Some("something-else".into());
+        ws.models.get_mut("ollama").unwrap().loaded = Some(vec![]);
+        ws.models.get_mut("llama-swap").unwrap().loaded = Some(vec![]);
+        let c = one(&[ws], "qwen4");
+        assert_eq!((c.variant.as_deref(), c.state.as_str()), (Some("basalt"), "Available"), "picked as default, not as serving");
+    }
+
+    #[test]
+    fn old_engine_names_still_resolve() {
+        let ws = with_qwen4("basalt");
+        assert_eq!(one(std::slice::from_ref(&ws), "basalt").name_kind, NameKind::WorkloadName);
+        assert_eq!(one(std::slice::from_ref(&ws), "qwen3:4b").name_kind, NameKind::OllamaTag);
+        assert_eq!(one(std::slice::from_ref(&ws), "lane-a").name_kind, NameKind::LaneId);
+        assert_eq!(one(&[ws], "heretic").name_kind, NameKind::PresetAlias);
     }
 
     fn one(snaps: &[HostSnapshot], name: &str) -> Candidate {
