@@ -75,6 +75,9 @@ Limits:
 - A model server that is stopped is not started. Its models are not read, so
   the CLI prints `not read: W is stopped (llmctl run W)`.
 - `serve qwen4-35b` resolves to the workload that serves that id, as `run` does.
+- `serve` of a workload name, a served id or a preset sends `run` in every state.
+  On a workload that serves now, `run` can plan a stop and a start (a restart).
+  Use `--dry-run` to see the plan.
 
 ## Authority
 

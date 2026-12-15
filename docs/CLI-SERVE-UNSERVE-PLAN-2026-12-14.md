@@ -440,3 +440,7 @@ Implemented on branch `feat/serve-unserve` (M0-M6 and the repo docs of M7). Thes
    `llmctl load W M --force` is the old verb with the fit skip.
 7. **State `Unknown`** (load list not read, observation unknown): `serve` and `unserve` of a preset, lane or model
    refuse with exit 4 and name `llmctl status` / `llmctl engine W`. The plan's table has no row for it.
+8. **`serve` of a serving unit or preset is not a no-op.** Section 4 says "a run of a serving workload is its own
+   no-op plan". Live on 2026-12-14, `run basalt --dry-run` on a serving basalt planned `stop basalt`, `start basalt`.
+   `serve` keeps the alias of `run` (check 1 needs the same plan), so `serve basalt` restarts a serving basalt.
+   Owner decision: keep, or make `serve` of a Serving unit/preset a local no-op (exit 0).
