@@ -186,7 +186,7 @@ pub async fn preview(state: &AppState, req: &AdoptRequest) -> Result<AdoptionPre
 
     let probe = state
         .supervisor
-        .probe_unenrolled(&parsed.unit, req.port, &req.model, &requested_kind(req))
+        .probe_unenrolled(&parsed.unit, req.port, &req.model, &requested_kind(req, Some(&definition)))
         .await;
     checks.push(
         match (probe.process, probe.readiness, &probe.served_model) {
@@ -325,15 +325,12 @@ pub async fn transfer(state: &AppState, req: AdoptRequest) -> Result<AdoptRespon
         .definition
         .as_ref()
         .and_then(|d| state.supervisor.program_digest_pin(d));
+    let claim = requested_claim(&req, Some(&definition));
     let mut next = (*inv).clone();
     next.workloads.push(WorkloadDefinition {
         name: parsed.workload,
         engine: state.supervisor.engine_name().into(),
-        engine_kind: if req.engine_kind.is_none() && definition.starts_strata_server() {
-            llmctl_core::EngineKind::Strata
-        } else {
-            requested_kind(&req)
-        },
+        engine_kind: requested_kind(&req, Some(&definition)),
         model: req.model.clone(),
         gpus: req
             .gpus
@@ -363,7 +360,7 @@ pub async fn transfer(state: &AppState, req: AdoptRequest) -> Result<AdoptRespon
         recovery: None,
         recipe: None,
         readiness_timeout_secs: req.readiness_timeout_secs,
-        gpu_claim: requested_claim(&req),
+        gpu_claim: claim,
         hooks: Vec::new(),
         pin_files: Vec::new(),
         observed_version: None,
@@ -408,7 +405,7 @@ fn readiness_check(req: &AdoptRequest) -> AdoptionCheck {
         ),
         None => {
             let default = llmctl_core::planner::DEFAULT_READINESS_TIMEOUT_SECS;
-            let status = if requested_claim(req).is_at_start() {
+            let status = if requested_claim(req, None).is_at_start() {
                 CheckStatus::Warn
             } else {
                 CheckStatus::Pass
@@ -426,18 +423,24 @@ fn readiness_check(req: &AdoptRequest) -> AdoptionCheck {
 
 /// The GPU claim the request names, else the kind's default (vendor
 /// services load on demand).
-fn requested_claim(req: &AdoptRequest) -> llmctl_core::GpuClaim {
+fn requested_claim(req: &AdoptRequest, definition: Option<&llmctl_core::LaunchDefinition>) -> llmctl_core::GpuClaim {
     match req.gpu_claim.as_deref() {
         Some("on_demand") | Some("on-demand") => llmctl_core::GpuClaim::OnDemand,
         Some(_) => llmctl_core::GpuClaim::AtStart,
-        None => llmctl_core::GpuClaim::default_for(&requested_kind(req)),
+        None => llmctl_core::GpuClaim::default_for(&requested_kind(req, definition)),
     }
 }
 
-/// The engine kind the adoption request names, or legacy.
-fn requested_kind(req: &AdoptRequest) -> llmctl_core::EngineKind {
-    req.engine_kind
-        .as_deref()
-        .map(llmctl_core::EngineKind::infer)
-        .unwrap_or_else(llmctl_core::EngineKind::legacy)
+/// The engine kind the adoption request names; else the Strata server or
+/// the engine its program names (a legacy kind lost load/unload: engine
+/// audit 2026-12-14); else legacy.
+fn requested_kind(req: &AdoptRequest, definition: Option<&llmctl_core::LaunchDefinition>) -> llmctl_core::EngineKind {
+    if let Some(k) = req.engine_kind.as_deref() {
+        return llmctl_core::EngineKind::infer(k);
+    }
+    match definition {
+        Some(d) if d.starts_strata_server() => llmctl_core::EngineKind::Strata,
+        Some(d) => d.program_kind().unwrap_or_else(llmctl_core::EngineKind::legacy),
+        None => llmctl_core::EngineKind::legacy(),
+    }
 }

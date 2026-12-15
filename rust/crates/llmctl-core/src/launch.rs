@@ -180,6 +180,23 @@ impl LaunchDefinition {
                 || args.iter().any(|arg| arg == "--engine=strata"))
     }
 
+    /// The engine its program names (`ollama`, `llama-server`, `lms`,
+    /// `llama-swap`, ...), or `None` when the file name names none (a
+    /// `python3` or `bash` wrapper). Adoption uses it when no kind is given.
+    pub fn program_kind(&self) -> Option<crate::EngineKind> {
+        let program = self
+            .exec_start
+            .first()
+            .map(|c| c.path.as_str())
+            .or_else(|| self.launchd.as_ref()?.program.as_deref())?;
+        let base = std::path::Path::new(program).file_name()?.to_str()?;
+        match crate::EngineKind::infer(base) {
+            crate::EngineKind::Other(_) if base == "llama-swap" => Some(crate::EngineKind::Other("llama_swap".into())),
+            crate::EngineKind::Other(_) | crate::EngineKind::FakeEngine => None,
+            k => Some(k),
+        }
+    }
+
     /// `sha256:<hex>` over the canonical JSON form. Field order is fixed by
     /// the struct, so equal definitions always digest equally.
     pub fn digest(&self) -> String {
@@ -409,6 +426,35 @@ mod tests {
             kill_mode: "control-group".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn program_kind_names_the_engine_from_its_program() {
+        let with = |path: &str| {
+            let mut d = def();
+            d.exec_start[0].path = path.into();
+            d.program_kind().map(|k| k.to_string())
+        };
+        assert_eq!(with("/opt/homebrew/bin/ollama").as_deref(), Some("ollama"));
+        assert_eq!(with("/x/llama-server").as_deref(), Some("llama_cpp"));
+        assert_eq!(with("/Users/y/.lmstudio/bin/lms").as_deref(), Some("lm_studio"));
+        assert_eq!(with("/Users/y/AI/llama-swap/bin/llama-swap").as_deref(), Some("llama_swap"));
+        assert_eq!(with("/usr/bin/python3"), None, "a wrapper names no engine");
+        let mut plist = def();
+        plist.exec_start.clear();
+        plist.launchd = Some(LaunchdExtras {
+            label: "x".into(),
+            plist_path: "/x.plist".into(),
+            program: Some("/opt/homebrew/bin/ollama".into()),
+            run_at_load: false,
+            keep_alive: KeepAliveValue::Bool(false),
+            stdout_path: None,
+            stderr_path: None,
+            throttle_interval_secs: None,
+            process_type: None,
+            disabled: None,
+        });
+        assert_eq!(plist.program_kind().map(|k| k.to_string()).as_deref(), Some("ollama"));
     }
 
     #[test]
