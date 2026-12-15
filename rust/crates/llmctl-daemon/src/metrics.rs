@@ -230,6 +230,30 @@ fn parse_strata_metrics(body: &[u8]) -> Option<(String, ParsedMetrics)> {
     Some((served, ParsedMetrics { active_slots, avg_gen_tok_s }))
 }
 
+/// Strata's JSON `/metrics` as an advise sample: the model it serves, and
+/// running = active slots, waiting = queued, the counters gen tokens
+/// (`gaps.decode_tokens`, since engine start), prompt tokens and prefix
+/// hits/queries in tokens (`totals.reused` / `totals.prompt`), requests
+/// (`totals.requests`). No KV-use figure: Strata reports none.
+pub(crate) fn strata_engine_sample(body: &[u8]) -> Option<(String, llmctl_core::advise::EngineSample)> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let served = v.get("engine")?.get("model")?.as_str()?.to_string();
+    let live = v.get("live")?;
+    let totals = v.get("totals");
+    let num = |x: Option<&serde_json::Value>| x.and_then(|x| x.as_f64()).filter(|f| f.is_finite() && *f >= 0.0);
+    let s = llmctl_core::advise::EngineSample {
+        running: num(live.get("slots").and_then(|s| s.get("active"))),
+        waiting: num(live.get("queued")),
+        gen_tokens: num(v.get("gaps").and_then(|g| g.get("decode_tokens"))),
+        prompt_tokens: num(totals.and_then(|t| t.get("prompt"))),
+        prefix_hits: num(totals.and_then(|t| t.get("reused"))),
+        prefix_queries: num(totals.and_then(|t| t.get("prompt"))),
+        e2e_count: num(totals.and_then(|t| t.get("requests"))),
+        ..Default::default()
+    };
+    Some((served, s))
+}
+
 /// The last requests llama-swap's `/api/metrics` keeps for one lane.
 const SWAP_RECENT: usize = 20;
 
@@ -782,6 +806,17 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn a_strata_body_becomes_an_advise_sample_without_kv() {
+        let body = br#"{"engine": {"model": "qwen4-35b-basalt"}, "live": {"queued": 1, "slots": {"active": 3}},
+            "gaps": {"decode_tokens": 358096}, "totals": {"requests": 44667, "prompt": 1000, "reused": 830}}"#;
+        let (served, s) = strata_engine_sample(body).unwrap();
+        assert_eq!(served, "qwen4-35b-basalt");
+        assert_eq!((s.running, s.waiting, s.gen_tokens, s.e2e_count), (Some(3.0), Some(1.0), Some(358096.0), Some(44667.0)));
+        assert_eq!((s.prefix_hits, s.prefix_queries, s.kv_usage), (Some(830.0), Some(1000.0), None));
+        assert!(strata_engine_sample(b"# HELP vllm text").is_none());
+    }
 
     #[test]
     fn strata_and_llama_swap_json_metrics_parse_and_fail_closed() {

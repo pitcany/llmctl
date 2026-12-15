@@ -1,7 +1,7 @@
 //! Passive observation history and `GET /v1/advise` (recommend only).
 //!
 //! The sampler rides the watcher loop: once per interval it scrapes
-//! `/metrics` of vLLM workloads whose serving identity is verified (loopback
+//! `/metrics` of vLLM and Strata workloads whose serving identity is verified (loopback
 //! only, same rule as the metrics probe) and records host GPU and RAM facts.
 //! It never changes health or readiness and never writes the operation
 //! journal. The route gathers evidence and hands it to the pure
@@ -49,22 +49,31 @@ pub async fn sample(state: &AppState) {
     };
     let ts = Utc::now();
     let mut rows = Vec::new();
-    for def in inv.workloads.iter().filter(|d| d.engine_kind == EngineKind::Vllm) {
-        let verified = observations.iter().any(|o| {
-            o.workload == def.name
-                && o.process == ProcessState::Running
-                && matches!(o.served_model, ServedModel::Verified { .. })
+    for def in inv.workloads.iter().filter(|d| matches!(d.engine_kind, EngineKind::Vllm | EngineKind::Strata)) {
+        let verified = observations.iter().find_map(|o| match &o.served_model {
+            ServedModel::Verified { model } if o.workload == def.name && o.process == ProcessState::Running => {
+                Some(model.clone())
+            }
+            _ => None,
         });
-        if !verified {
+        let Some(verified) = verified else {
             continue;
-        }
+        };
         let Ok((200..=299, body)) =
             crate::probe_http::request(def.port, hyper::Method::GET, "/metrics", None, PROBE_TIMEOUT)
                 .await
         else {
             continue;
         };
-        let mut s = crate::metrics::parse_vllm_metrics(&String::from_utf8_lossy(&body));
+        let mut s = if def.engine_kind == EngineKind::Strata {
+            // Strata answers JSON; a sample only when it names the verified model.
+            match crate::metrics::strata_engine_sample(&body) {
+                Some((served, s)) if served == verified => s,
+                _ => continue,
+            }
+        } else {
+            crate::metrics::parse_vllm_metrics(&String::from_utf8_lossy(&body))
+        };
         s.gpus = def.gpus.iter().map(|g| g.index).collect();
         if let Ok(payload) = serde_json::to_string(&s) {
             rows.push(SampleDbRow { ts, workload: def.name.to_string(), payload });
