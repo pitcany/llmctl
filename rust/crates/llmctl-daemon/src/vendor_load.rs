@@ -13,10 +13,15 @@
 //! fresh observations, the way `unload` re-plans.
 
 use llmctl_core::plan::Plan;
-use llmctl_core::{CoreError, HostInventory, Observation, WorkloadName};
+use llmctl_core::{CoreError, HostInventory, Observation, Platform, WorkloadName};
 
 use crate::catalog::CatalogStore;
 use crate::vram::Store as VramStore;
+
+/// The refusal on a host whose free VRAM cannot be read at all.
+const NO_FREE_READER: &str = "this host cannot read free VRAM (the macOS agent has no reader), so \
+     no load passes the fit here and a measured need does not change that: `load --force` loads \
+     without the fit.";
 
 /// Free VRAM kept on every card the load touches (the M5d router rule).
 pub const HEADROOM_MIB: u64 = 1024;
@@ -123,6 +128,9 @@ pub fn plan_load(
     if resident {
         return Ok(plan);
     }
+    // The macOS agent reads no free VRAM (the launchd adapter has no
+    // reader), so no fit can pass there and a measured need admits nothing.
+    let no_free_reader = inputs.free.is_none() && inputs.inventory.platform == Platform::Macos;
     // The need: a measured record first, else the catalog's estimate.
     let key = format!("{}|{}", def.name, model.trim());
     let cards: Vec<u32> = def.gpus.iter().map(|g| g.index).collect();
@@ -141,6 +149,13 @@ pub fn plan_load(
                     let each = ((gb * 1024.0).ceil() as u64).div_ceil(cards.len() as u64);
                     vec![each; cards.len()]
                 }
+                _ if no_free_reader => {
+                    return Err(LoadPlanError::Refused(format!(
+                        "{model:?} has no measured VRAM record and the catalog carries no \
+                         estimated_vram_gb; {NO_FREE_READER} `llmctl model edit {model} --set \
+                         estimated_vram_gb=<n>` declares the need in the catalog"
+                    )))
+                }
                 _ => {
                     return Err(LoadPlanError::Refused(format!(
                         "{model:?} has no measured VRAM record and the catalog carries no \
@@ -151,6 +166,9 @@ pub fn plan_load(
             }
         }
     };
+    if no_free_reader {
+        return Err(LoadPlanError::Refused(NO_FREE_READER.to_string()));
+    }
     let free = inputs.free.ok_or_else(|| {
         LoadPlanError::Refused(format!(
             "the free VRAM of gpu(s) {:?} could not be read; unknown is never free \
@@ -246,6 +264,56 @@ mod tests {
     #[test]
     fn headroom_is_one_gib() {
         assert_eq!(HEADROOM_MIB, 1024);
+    }
+
+    #[test]
+    fn a_host_without_a_free_vram_reader_says_only_force_loads() {
+        use llmctl_core::{ProcessState, Readiness, ServedModel};
+        let host = llmctl_core::HostId::new("m5").unwrap();
+        let mut inv = crate::app::sample_inventory(&host);
+        inv.platform = Platform::Macos;
+        inv.workloads[0].engine_kind = llmctl_core::EngineKind::Ollama;
+        inv.workloads[0].model = "ollama".into();
+        let obs = vec![Observation {
+            workload: inv.workloads[0].name.clone(),
+            unit: Some(inv.workloads[0].unit.clone()),
+            process: ProcessState::Running,
+            readiness: Readiness::Ready,
+            served_model: ServedModel::Verified { model: "ollama".into() },
+            pid: None,
+            gpus: inv.workloads[0].gpus.clone(),
+            loaded_models: None,
+            observed_at: chrono::Utc::now(),
+        }];
+        let record = |extra: serde_json::Value| -> CatalogStore {
+            serde_json::from_value(serde_json::json!({"models": [{
+                "id": "1", "name": "qwen3:8b", "engine": "ollama", "source": "qwen3:8b",
+                "enabled": true, "origin": "test", "extra": extra
+            }]}))
+            .unwrap()
+        };
+        let vram = VramStore::new();
+        let refusal = |catalog: &CatalogStore| {
+            let inputs = LoadInputs {
+                inventory: &inv,
+                observations: &obs,
+                catalog,
+                vram: &vram,
+                free: None,
+                resident: Some(&[]),
+            };
+            match plan_load(&inputs, "coder", "qwen3:8b", -1, false) {
+                Err(LoadPlanError::Refused(m)) => m,
+                other => panic!("{other:?}"),
+            }
+        };
+        // No need known: no promise that --force records one; the catalog way out named.
+        let m = refusal(&record(serde_json::json!({})));
+        assert!(m.contains("cannot read free VRAM") && m.contains("model edit qwen3:8b"), "{m}");
+        assert!(!m.contains("records the measured need"), "{m}");
+        // A declared need does not help either: the same answer, no "retry".
+        let m = refusal(&record(serde_json::json!({"estimated_vram_gb": 5.0})));
+        assert!(m.contains("cannot read free VRAM") && !m.contains("retry"), "{m}");
     }
 }
 

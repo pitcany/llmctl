@@ -185,8 +185,10 @@ enum Command {
         #[arg(long)]
         temporary: bool,
     },
-    /// Unload one model from a running vendor service (Ollama, LM Studio)
-    /// without stopping it; confirmed through the engine's loaded list.
+    /// Unload one model from a running model server (Ollama, LM Studio, a
+    /// llama.cpp router) without stopping it; confirmed through the
+    /// engine's loaded list. For a router, `llamacpp unload` also runs the
+    /// model hooks. A llama-swap lane: `lanes stop`.
     ///
     /// `serve` / `unserve` select this verb by model name.
     Unload {
@@ -201,7 +203,8 @@ enum Command {
     /// resident; the model must be in this host's catalog and the VRAM
     /// must fit (a measured need or the catalog's estimate against the
     /// free cards; --force skips the fit once and records the measured
-    /// need). The mirror of `unload`.
+    /// need). A macOS agent cannot read free VRAM, so there every load
+    /// needs --force. The mirror of `unload`.
     ///
     /// `serve` / `unserve` select this verb by model name.
     Load {
@@ -3255,7 +3258,25 @@ async fn cmd_engine(cli: &Cli, name: &str, json: bool) -> Result<u8, CliError> {
     if r.supports_load {
         println!("  load:     llmctl load {} <model>", r.workload);
     }
+    for line in engine_verb_hints(&r.engine_kind, &r.workload) {
+        println!("{line}");
+    }
     Ok(if r.state == "ready" { 0 } else { 1 })
+}
+
+/// The verbs that work where `load` / `unload` do not: the wire flags
+/// describe those two verbs only.
+fn engine_verb_hints(engine_kind: &str, w: &str) -> Vec<String> {
+    match llmctl_core::recipe::workload_kind(Some(engine_kind), "", w) {
+        "llama_swap" => vec![
+            format!("  load:     llmctl lanes swap {w} <lane>  (or llmctl serve <lane>)"),
+            format!("  unload:   llmctl lanes stop {w} <lane>  (or llmctl unserve <lane>)"),
+        ],
+        "llama_cpp_router" => {
+            vec![format!("  load:     llmctl llamacpp load {w} <model>  (or llmctl serve <model>)")]
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// How long `--wait` watches by default.
@@ -3419,6 +3440,17 @@ fn print_operation(op: &OperationView) {
 #[cfg(test)]
 mod tests {
     use super::printable;
+
+    #[test]
+    fn engine_names_the_lane_and_router_verbs() {
+        use super::engine_verb_hints as h;
+        // A live llama-swap record says `launchd`; the name tells.
+        let swap = h("launchd", "llama-swap").join("\n");
+        assert!(swap.contains("lanes swap llama-swap <lane>") && swap.contains("lanes stop llama-swap <lane>"), "{swap}");
+        let router = h("llama_cpp_router", "router").join("\n");
+        assert!(router.contains("llamacpp load router <model>"), "{router}");
+        assert!(h("ollama", "ollama").is_empty() && h("vllm", "vllm-engine").is_empty());
+    }
 
     #[test]
     fn the_remote_status_limit_defaults_to_ten_seconds_and_rejects_nonsense() {

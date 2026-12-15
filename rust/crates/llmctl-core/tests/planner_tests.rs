@@ -512,6 +512,39 @@ fn load_is_planned_only_for_a_running_loadable_service_with_one_model() {
     assert!(matches!(err, CoreError::NotRunning { .. }), "{err:?}");
 }
 
+#[test]
+fn refusals_name_the_verb_that_works_for_lanes_and_routers() {
+    let mut inv = inventory();
+    let running = [obs("coder", &[0], true)];
+    let reason = |e: CoreError| match e {
+        CoreError::InvalidConfig { reason, .. } => reason,
+        other => panic!("{other:?}"),
+    };
+    // A live llama-swap record says kind `launchd`; the name tells.
+    let swap = wn("llama-swap");
+    inv.workloads[0].name = swap.clone();
+    inv.workloads[0].engine = "launchd".into();
+    inv.workloads[0].engine_kind = EngineKind::Other("launchd".into());
+    let obs_swap = [obs("llama-swap", &[0], true)];
+    let r = reason(llmctl_core::plan_unload(&inv, &obs_swap, &swap, "lane-a").unwrap_err());
+    assert!(r.contains("no engine-level unload"), "{r}");
+    assert!(r.contains("llmctl lanes stop llama-swap LANE") && r.contains("llmctl unserve LANE"), "{r}");
+    assert!(!r.contains("stop the workload"), "{r}");
+    let r = reason(llmctl_core::plan_load(&inv, &obs_swap, &swap, "lane-a", -1).unwrap_err());
+    assert!(r.contains("llmctl lanes swap llama-swap LANE"), "{r}");
+
+    let mut inv = inventory();
+    inv.workloads[0].engine_kind = EngineKind::LlamaCppRouter;
+    let r = reason(llmctl_core::plan_load(&inv, &running, &wn("coder"), "m", -1).unwrap_err());
+    assert!(r.contains("llmctl llamacpp load coder MODEL") && r.contains("llmctl serve MODEL"), "{r}");
+    assert!(!r.contains("a request loads it"), "{r}");
+
+    // A single-model engine keeps its advice.
+    let inv = inventory();
+    let r = reason(llmctl_core::plan_unload(&inv, &running, &wn("coder"), "m").unwrap_err());
+    assert!(r.contains("stop the workload instead"), "{r}");
+}
+
 // ---- M4c: on-demand GPU claims ------------------------------------------------
 
 #[test]

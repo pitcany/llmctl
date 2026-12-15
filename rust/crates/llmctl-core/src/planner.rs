@@ -580,12 +580,17 @@ pub fn plan_unload(
         });
     }
     if !def.engine_kind.has_engine_unload() {
+        let kind = def.engine_kind.to_string();
+        // Stopping a llama-swap workload would stop every lane.
+        let way_out = match crate::recipe::workload_kind(Some(&kind), &def.engine, target.as_str()) {
+            "llama_swap" => format!(
+                "stop one lane with `llmctl lanes stop {target} LANE` or `llmctl unserve LANE`"
+            ),
+            _ => "stop the workload instead".to_string(),
+        };
         return Err(CoreError::InvalidConfig {
             workload: target.to_string(),
-            reason: format!(
-                "engine kind {} has no engine-level unload; stop the workload instead",
-                def.engine_kind
-            ),
+            reason: format!("engine kind {kind} has no engine-level unload; {way_out}"),
         });
     }
     let model = model.trim();
@@ -650,12 +655,20 @@ pub fn plan_load(
         });
     }
     if !def.engine_kind.has_engine_load() {
+        let kind = def.engine_kind.to_string();
+        let way_out = match crate::recipe::workload_kind(Some(&kind), &def.engine, target.as_str()) {
+            // A router started with --no-models-autoload loads nothing by request.
+            "llama_cpp_router" => format!(
+                "load it with `llmctl llamacpp load {target} MODEL` or `llmctl serve MODEL`"
+            ),
+            "llama_swap" => format!(
+                "load one lane with `llmctl lanes swap {target} LANE` or `llmctl serve LANE`"
+            ),
+            _ => "a request loads it, or use the engine's own tool".to_string(),
+        };
         return Err(CoreError::InvalidConfig {
             workload: target.to_string(),
-            reason: format!(
-                "engine kind {} has no engine-level load; a request loads it, or use the engine's own tool",
-                def.engine_kind
-            ),
+            reason: format!("engine kind {kind} has no engine-level load; {way_out}"),
         });
     }
     let model = model.trim();
