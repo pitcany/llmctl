@@ -59,37 +59,14 @@ impl ModelList {
     }
 }
 
-pub fn known_kind(kind: &str) -> Option<&str> {
-    (!matches!(
-        kind,
-        "" | "legacy" | "launchd" | "systemd" | "fake" | "fake_engine" | "unknown"
-    ))
-    .then_some(kind)
-}
-
-pub fn canonical_kind(kind: &str) -> &str {
-    match kind {
-        "lmstudio" | "lm-studio" => "lm_studio",
-        "llama-swap" => "llama_swap",
-        "llama.cpp" => "llama_cpp",
-        "llamacpp-router" | "llama.cpp router" => "llama_cpp_router",
-        _ => kind,
-    }
-}
+pub use llmctl_core::recipe::{canonical_kind, known_kind};
 
 pub fn engine_kind(workload: &WorkloadView) -> &str {
-    workload
-        .engine_kind
-        .as_deref()
-        .and_then(known_kind)
-        .or_else(|| known_kind(&workload.engine))
-        .map(canonical_kind)
-        .unwrap_or_else(|| match workload.name.as_str() {
-            "llama-swap" => "llama_swap",
-            "ollama" => "ollama",
-            "lm-studio" => "lm_studio",
-            _ => "unspecified",
-        })
+    llmctl_core::recipe::workload_kind(
+        workload.engine_kind.as_deref(),
+        &workload.engine,
+        &workload.name,
+    )
 }
 
 /// Devices groups services by engine family. Operations still use the service's own kind.

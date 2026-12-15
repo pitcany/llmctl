@@ -102,6 +102,44 @@ impl std::fmt::Display for EngineKind {
     }
 }
 
+/// A kind string that names an engine, or `None` for the supervisor names
+/// and placeholders older records carry (`launchd`, `legacy`, ...).
+pub fn known_kind(kind: &str) -> Option<&str> {
+    (!matches!(
+        kind,
+        "" | "legacy" | "launchd" | "systemd" | "fake" | "fake_engine" | "unknown"
+    ))
+    .then_some(kind)
+}
+
+/// One spelling per engine kind.
+pub fn canonical_kind(kind: &str) -> &str {
+    match kind {
+        "lmstudio" | "lm-studio" => "lm_studio",
+        "llama-swap" => "llama_swap",
+        "llama.cpp" => "llama_cpp",
+        "llamacpp-router" | "llama.cpp router" => "llama_cpp_router",
+        _ => kind,
+    }
+}
+
+/// The one rule for what engine a workload runs: its recorded kind, else
+/// its engine name, else its workload name (live llama-swap records carry
+/// kind `launchd`, so only the name says llama-swap). `unspecified` when
+/// nothing says.
+pub fn workload_kind<'a>(engine_kind: Option<&'a str>, engine: &'a str, name: &'a str) -> &'a str {
+    engine_kind
+        .and_then(known_kind)
+        .or_else(|| known_kind(engine))
+        .map(canonical_kind)
+        .unwrap_or(match name {
+            "llama-swap" => "llama_swap",
+            "ollama" => "ollama",
+            "lm-studio" => "lm_studio",
+            _ => "unspecified",
+        })
+}
+
 /// How a workload's software is installed and versioned. One installer
 /// model, five recipe kinds (owner decision 1):
 ///
