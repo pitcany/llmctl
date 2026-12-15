@@ -35,9 +35,10 @@ pub struct ServeArgs {
     /// Idempotency key, as on the old verbs.
     #[arg(long)]
     pub key: Option<String>,
-    /// llama-swap lanes: keep this running lane loaded beside MODEL. When no
-    /// matrix set holds both, serve shows the set to add (budget-checked;
-    /// the write reloads llama-swap once) and the --confirm to add it.
+    /// llama-swap lanes: load this lane too, and keep it beside MODEL. When no
+    /// matrix set holds both, serve shows the set to add (budget-checked; the
+    /// write reloads llama-swap, which stops every running lane) and the
+    /// --confirm that adds it and loads both.
     #[arg(long, value_name = "LANE")]
     pub keep: Vec<String>,
     /// With --keep: the plan digest that serve printed; adds the set, then loads.
@@ -236,8 +237,9 @@ async fn serve(cli: &Cli, args: &ServeArgs, unserve: bool) -> Result<u8, CliErro
     keep_then_swap(cli, &client, args, workload, lane, keep).await
 }
 
-/// `serve LANE --keep OTHER`: add the matrix set that keeps OTHER running
-/// (plan first; `--confirm` writes it), then load LANE.
+/// `serve LANE --keep OTHER`: add the matrix set that holds both when none
+/// does (plan first; `--confirm` writes it), then load OTHER, then LANE.
+/// The write reloads llama-swap, and a reload stops every running lane.
 async fn keep_then_swap(
     cli: &Cli,
     client: &ControlClient,
@@ -261,7 +263,9 @@ async fn keep_then_swap(
         })
         .await?;
     let ids: std::collections::BTreeSet<&str> = status.lanes.iter().map(|l| l.id.as_str()).collect();
-    let plan = match llmctl_core::matrix_edit::keep_plan(status.matrix.as_ref(), &ids, &lane, &keep, &preview.running) {
+    let forwarders: Vec<String> =
+        status.lanes.iter().filter(|l| l.engine_kind == "forwarder").map(|l| l.id.clone()).collect();
+    let plan = match llmctl_core::matrix_edit::keep_plan(status.matrix.as_ref(), &ids, &lane, &keep, &forwarders, &preview.running) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
@@ -269,9 +273,21 @@ async fn keep_then_swap(
         }
     };
     let list = |v: &[String]| if v.is_empty() { "nothing".to_string() } else { v.join(", ") };
+    let load_all = |wait_last: bool| {
+        let (workload, lane, keep) = (workload.clone(), lane.clone(), keep.clone());
+        async move {
+            for k in keep.iter().filter(|k| args.dry_run || !preview.running.contains(k)) {
+                let code = super::lane_swap(client, workload.clone(), k.clone(), false, args.dry_run, true, None, args.force).await?;
+                if code != 0 {
+                    return Ok(code);
+                }
+            }
+            super::lane_swap(client, workload, lane, false, args.dry_run, wait_last, args.key.clone(), args.force).await
+        }
+    };
     if plan.edits.is_empty() {
         println!("  keeps {}: matrix set {} already allows them together", keep.join(", "), plan.set);
-        return super::lane_swap(client, workload, lane, false, args.dry_run, args.wait, args.key.clone(), args.force).await;
+        return load_all(args.wait).await;
     }
     let mut req = LaneEditRequest {
         protocol: PROTOCOL_VERSION,
@@ -289,8 +305,15 @@ async fn keep_then_swap(
                 println!("  REFUSED by validation: {}", p.validation.join("; "));
                 return Ok(4);
             }
-            println!("  the write reloads llama-swap, which restarts once: {}", list(&p.reload_restarts));
-            println!("  then loading {lane} evicts: {}", list(&plan.evicts));
+            println!("  the write reloads llama-swap, which stops every running lane: {}", list(&p.reload_restarts));
+            if !p.reload_preloads.is_empty() {
+                println!("  the reload then preloads: {}", p.reload_preloads.join(", "));
+            }
+            // After the reload only the preloads run: predict from them.
+            match llmctl_core::matrix_edit::keep_plan(status.matrix.as_ref(), &ids, &lane, &keep, &forwarders, &p.reload_preloads) {
+                Ok(after) => println!("  then serve loads {}, then {lane}, which evicts: {}", keep.join(", "), list(&after.evicts)),
+                Err(e) => println!("  WARNING: after the reload's preloads: {e}"),
+            }
             if !args.dry_run {
                 let host = cli.host.as_deref().map(|h| format!("--host {h} ")).unwrap_or_default();
                 let keeps: String = args.keep.iter().map(|k| format!(" --keep {k}")).collect();
@@ -305,6 +328,24 @@ async fn keep_then_swap(
     let code = super::watch_and_report(client, &op.id, std::time::Duration::from_secs(10 * 60)).await?;
     if code != 0 {
         return Ok(code);
+    }
+    // The reload stopped every lane: the preview's running list is stale.
+    let after = client
+        .lanes_swap(&LaneSwapRequest {
+            protocol: PROTOCOL_VERSION,
+            workload: workload.clone(),
+            lane: lane.clone(),
+            dry_run: true,
+            force: false,
+            idempotency_key: None,
+            unload: false,
+        })
+        .await?;
+    for k in keep.iter().filter(|k| !after.running.contains(k)) {
+        let code = super::lane_swap(client, workload.clone(), k.clone(), false, false, true, None, args.force).await?;
+        if code != 0 {
+            return Ok(code);
+        }
     }
     super::lane_swap(client, workload, lane, false, false, args.wait, args.key.clone(), args.force).await
 }

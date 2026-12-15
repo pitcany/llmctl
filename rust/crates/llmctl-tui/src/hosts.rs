@@ -1762,7 +1762,9 @@ impl App {
                     }
                     if !r.evicts.is_empty() {
                         let keeps: String = r.evicts.iter().map(|e| format!(" --keep {e}")).collect();
-                        lines.push(format!("To keep them loaded: llmctl --host {host} serve {lane}{keeps}"));
+                        let local = self.hosts.iter().any(|h| h.name == host && h.local);
+                        let flag = if local { String::new() } else { format!("--host {host} ") };
+                        lines.push(format!("To keep them (checked against the memory budget): llmctl {flag}serve {lane}{keeps}"));
                     }
                 }
                 ("Load lane", lines)

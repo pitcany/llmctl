@@ -9,7 +9,7 @@
 //!   preview's digest as confirmation, persists the store. Nothing is
 //!   written to the config.
 //! - `plan` applies edits to the records, validates, proves the render, and
-//!   lists what changes and which running lanes the reload restarts. A file
+//!   lists what changes and which running lanes the reload stops. A file
 //!   edited by hand since the import (drift) refuses: re-import first.
 //! - `apply` admits a `lane_write` operation whose one step writes the
 //!   render atomically, confirms llama-swap reloaded it, and rolls back to
@@ -560,7 +560,7 @@ pub async fn plan(
     Ok(plan_inner(state, workload, edits).await?.resp)
 }
 
-/// Lanes llama-swap has running now (`GET /running`); a reload restarts them.
+/// Lanes llama-swap has running now (`GET /running`); a reload stops them.
 async fn running_lanes(state: &AppState, workload: &str) -> Vec<String> {
     let Ok(name) = WorkloadName::new(workload) else {
         return Vec::new();

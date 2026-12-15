@@ -44,6 +44,8 @@ fn fake_swap(config: PathBuf, log: PathBuf) -> FakeSwap {
     let port = listener.local_addr().unwrap().port();
     let lanes = Arc::new(Mutex::new(lane_ids(&std::fs::read_to_string(&config).unwrap())));
     let l2 = lanes.clone();
+    let running = Arc::new(Mutex::new(vec!["fast".to_string()]));
+    let r_reload = running.clone();
     std::thread::spawn(move || {
         let mut last = std::fs::read(&config).unwrap();
         loop {
@@ -60,12 +62,13 @@ fn fake_swap(config: PathBuf, log: PathBuf) -> FakeSwap {
                 writeln!(f, "[ERROR] unable to load config: rejected by the fake").unwrap();
             } else {
                 *l2.lock().unwrap() = lane_ids(&text);
+                // llama-swap v230 shuts the old server down: every lane stops.
+                r_reload.lock().unwrap().clear();
                 writeln!(f, "[INFO] configuration reloaded").unwrap();
             }
         }
     });
     let l3 = lanes.clone();
-    let running = Arc::new(Mutex::new(vec!["fast".to_string()]));
     let evict_on_load = Arc::new(Mutex::new(Vec::<String>::new()));
     let (r2, e2) = (running.clone(), evict_on_load.clone());
     let inflight = Arc::new(Mutex::new(0u64));
@@ -291,7 +294,7 @@ fn import_plan_write_confirm_commit_then_a_rejected_write_rolls_back() {
     let (ok, text) = cli(&d.socket, &["lanes", "macro", "swap", "eng", "/opt/eng-2.0/bin/serve"]);
     assert!(ok, "{text}");
     assert!(text.contains("/macros/eng"), "{text}");
-    assert!(text.contains("reload restarts running lanes: fast"), "{text}");
+    assert!(text.contains("reload stops every running lane: fast"), "{text}");
     let plan = token_after(&text, "--confirm ");
     assert_eq!(std::fs::read_to_string(&config).unwrap(), CONFIG);
 
@@ -826,11 +829,9 @@ fn serve_keep_adds_the_set_that_keeps_a_lane_then_loads() {
     };
     assert_eq!(*fake.running.lock().unwrap(), vec!["fast"]);
 
-    // Refusals: unserve, a lane that does not run, no budget for the new set.
+    // Refusals: unserve, no budget for the new set.
     let (c, text) = code(&["unserve", "fast", "--keep", "coder"]);
     assert_eq!(c, Some(2), "{text}");
-    let (c, text) = code(&["serve", "big", "--keep", "coder"]);
-    assert!(c == Some(4) && text.contains("--keep coder: it is not running"), "{text}");
     let (c, text) = code(&["serve", "big", "--keep", "fast"]);
     assert!(c == Some(4) && text.contains("REFUSED") && text.contains("no memory budget recorded"), "{text}");
 
@@ -844,12 +845,24 @@ fn serve_keep_adds_the_set_that_keeps_a_lane_then_loads() {
     let before = std::fs::read_to_string(&config).unwrap();
     let (c, text) = code(&["serve", "big", "--keep", "fast"]);
     assert_eq!(c, Some(0), "{text}");
-    assert!(text.contains("matrix set keep_b_f = b & f") && text.contains("restarts once: fast"), "{text}");
-    assert!(text.contains("then loading big evicts: nothing"), "{text}");
+    assert!(text.contains("matrix set keep_b_f = b & f") && text.contains("stops every running lane: fast"), "{text}");
+    assert!(text.contains("then serve loads fast, then big, which evicts: nothing"), "{text}");
     assert_eq!(std::fs::read_to_string(&config).unwrap(), before, "a plan writes nothing");
     let plan = token_after(&text, "--confirm ");
     let (c, text) = code(&["serve", "big", "--keep", "fast", "--confirm", &plan, "--wait"]);
     assert_eq!(c, Some(0), "{text}");
     assert!(std::fs::read_to_string(&config).unwrap().contains("keep_b_f: b & f"));
-    assert_eq!(*fake.running.lock().unwrap(), vec!["fast", "big"]);
+    assert_eq!(*fake.running.lock().unwrap(), vec!["fast", "big"], "the reload stopped fast; serve loaded it again");
+
+    // Cold: coder does not run; serve loads it, then the target (set pair).
+    let (c, text) = code(&["unserve", "big", "--wait"]);
+    assert_eq!(c, Some(0), "{text}");
+    // With fast running, `pair` ties the new set and comes first: refused, the cost named.
+    let (c, text) = code(&["serve", "coder", "--keep", "big", "--dry-run"]);
+    assert!(c == Some(4) && text.contains("a tie goes to the earlier set") && text.contains("eviction cost of big"), "{text}");
+    let (c, text) = code(&["unserve", "fast", "--wait"]);
+    assert_eq!(c, Some(0), "{text}");
+    let (c, text) = code(&["serve", "fast", "--keep", "coder", "--wait"]);
+    assert!(c == Some(0) && text.contains("matrix set pair already allows them together"), "{text}");
+    assert_eq!(*fake.running.lock().unwrap(), vec!["coder", "fast"]);
 }

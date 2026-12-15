@@ -3232,9 +3232,9 @@ async fn cmd_lanes(cli: &Cli, cmd: LanesCmd) -> Result<u8, CliError> {
             return Ok(4);
         }
         if p.reload_restarts.is_empty() {
-            println!("  reload restarts: nothing running");
+            println!("  reload stops: nothing running");
         } else {
-            println!("  reload restarts running lanes: {}", p.reload_restarts.join(", "));
+            println!("  reload stops every running lane: {} (each loads again on its next request)", p.reload_restarts.join(", "));
         }
         if !p.reload_preloads.is_empty() {
             println!("  reload preloads: {}", p.reload_preloads.join(", "));

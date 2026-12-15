@@ -1025,7 +1025,8 @@ pub struct LanePlanResponse {
     /// Value paths that change (`/models/x/ttl: 3600 != 600`).
     pub changes: Vec<String>,
     pub validation: Vec<String>,
-    /// Lanes running now: llama-swap's reload restarts them.
+    /// Lanes running now: llama-swap's reload stops them (v230 shuts the
+    /// old server down; each loads again on its next request or a preload).
     pub reload_restarts: Vec<String>,
     /// Lanes the new config preloads (`hooks.on_startup.preload`): a
     /// reload starts loading them.

@@ -127,9 +127,11 @@ pub fn apply(cfg: &mut SwapConfig, e: &MatrixEdit) -> Result<String, String> {
     Ok(summary)
 }
 
-/// What `serve TARGET --keep K` must add so llama-swap loads TARGET without
-/// evicting K: no edit when a set already holds them together; else a var
-/// for each lane that has none and one set `keep_…` of exactly those lanes.
+/// What `serve TARGET --keep K` must add so llama-swap runs TARGET and K
+/// together: no edit when a set already holds them; else a var for each lane
+/// that has none and one set `keep_…` of those lanes plus `always` (the
+/// forwarder lanes: they weigh nothing, and every hand-written set keeps them).
+/// K need not run yet: serve loads it first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeepPlan {
     pub edits: Vec<MatrixEdit>,
@@ -139,13 +141,14 @@ pub struct KeepPlan {
     pub set: String,
 }
 
-/// `Err` when a kept lane is not running, there is no matrix to extend, or
-/// a cheaper set would still evict a kept lane after the edits.
+/// `Err` when there is no matrix to extend, or a set that costs no more would still
+/// evict a kept lane after the edits.
 pub fn keep_plan(
     matrix: Option<&Matrix>,
     lanes: &std::collections::BTreeSet<&str>,
     target: &str,
     keep: &[String],
+    always: &[String],
     running: &[String],
 ) -> Result<KeepPlan, String> {
     use crate::swap::{expand_matrix, resolved_costs, solve};
@@ -164,12 +167,12 @@ pub fn keep_plan(
         if !lanes.contains(k.as_str()) {
             return Err(format!("--keep {k}: no such lane"));
         }
-        if !running.contains(k) {
-            return Err(format!("--keep {k}: it is not running; load it first (`llmctl serve {k}`)"));
-        }
     }
+    // As serve leaves it just before TARGET loads: the kept lanes run.
+    let mut running = running.to_vec();
+    running.extend(keep.iter().filter(|k| !running.contains(k)).cloned().collect::<Vec<_>>());
     let predict = |m: &Matrix| -> Result<(Vec<String>, String), String> {
-        let (evicts, set, _) = solve(&expand_matrix(m, lanes)?, &resolved_costs(m), target, running);
+        let (evicts, set, _) = solve(&expand_matrix(m, lanes)?, &resolved_costs(m), target, &running);
         Ok((evicts, set))
     };
     let (evicts, set) = predict(m)?;
@@ -179,7 +182,13 @@ pub fn keep_plan(
     let mut next = m.clone();
     let mut edits = Vec::new();
     let mut ids = Vec::new();
-    for lane in std::iter::once(target).chain(keep.iter().map(String::as_str)) {
+    let mut members: Vec<&str> = std::iter::once(target).chain(keep.iter().map(String::as_str)).collect();
+    for a in always.iter().filter(|a| lanes.contains(a.as_str())) {
+        if !members.contains(&a.as_str()) {
+            members.push(a);
+        }
+    }
+    for lane in members {
         let var = match next.vars.iter().find(|(_, l)| l == lane) {
             Some((v, _)) => v.clone(),
             None => {
@@ -196,7 +205,7 @@ pub fn keep_plan(
         };
         ids.push(var);
     }
-    let name = format!("keep_{}", ids.join("_"));
+    let name = format!("keep_{}", ids[..1 + keep.len()].join("_"));
     let expr = ids.join(" & ");
     upsert(&mut next.sets, &name, &expr);
     edits.push(MatrixEdit::SetSet { name: name.clone(), expr });
@@ -204,7 +213,7 @@ pub fn keep_plan(
     if let Some(k) = keep.iter().find(|k| evicts.contains(k)) {
         return Err(format!(
             "even with set {name}, llama-swap would settle on set {set} and evict {k}: \
-             that set evicts cheaper lanes; raise the eviction cost of {k} (`llmctl lanes matrix <workload> cost <var> <n>`)"
+             that set evicts lanes that cost no more (a tie goes to the earlier set); raise the eviction cost of {k} (`llmctl lanes matrix <workload> cost <var> <n>`)"
         ));
     }
     Ok(KeepPlan { edits, evicts, set })
@@ -222,28 +231,31 @@ mod tests {
         let m = c.matrix.as_ref();
         let run = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         // `solo: a | b`: loading b evicts a, so keeping a needs a new set.
-        let p = keep_plan(m, &lanes, "lane-b", &run(&["lane-a"]), &run(&["lane-a"])).unwrap();
+        let p = keep_plan(m, &lanes, "lane-b", &run(&["lane-a"]), &[], &run(&["lane-a"])).unwrap();
         assert_eq!(p.edits, vec![MatrixEdit::SetSet { name: "keep_b_a".into(), expr: "b & a".into() }]);
         assert_eq!((p.evicts.len(), p.set.as_str()), (0, "keep_b_a"));
-        // A lane with no var gets one, named from the lane id.
-        let p = keep_plan(m, &lanes, "lane-c", &run(&["lane-a"]), &run(&["lane-a"])).unwrap();
+        // Cold: the kept lane does not run yet; the same set.
+        assert_eq!(keep_plan(m, &lanes, "lane-b", &run(&["lane-a"]), &[], &[]).unwrap(), p);
+        // A lane with no var gets one, named from the lane id; an `always`
+        // lane (a forwarder) joins the set but not its name.
+        let p = keep_plan(m, &lanes, "lane-b", &run(&["lane-a"]), &run(&["lane-c"]), &run(&["lane-a", "lane-c"])).unwrap();
         assert_eq!(p.edits[0], MatrixEdit::SetVar { var: "lanec".into(), lane: "lane-c".into() });
-        assert_eq!(p.set, "keep_lanec_a");
+        assert_eq!(p.edits[1], MatrixEdit::SetSet { name: "keep_b_a".into(), expr: "b & a & lanec".into() });
+        assert!(p.evicts.is_empty(), "{p:?}");
         // Already allowed together: nothing to add.
         let mut both = c.clone();
         apply(&mut both, &MatrixEdit::SetSet { name: "pair".into(), expr: "a & b".into() }).unwrap();
-        let p = keep_plan(both.matrix.as_ref(), &lanes, "lane-b", &run(&["lane-a"]), &run(&["lane-a"])).unwrap();
+        let p = keep_plan(both.matrix.as_ref(), &lanes, "lane-b", &run(&["lane-a"]), &[], &run(&["lane-a"])).unwrap();
         assert!(p.edits.is_empty() && p.set == "pair", "{p:?}");
-        // Refusals: not running, the target itself, no matrix.
-        assert!(keep_plan(m, &lanes, "lane-b", &run(&["lane-a"]), &[]).unwrap_err().contains("not running"));
-        assert!(keep_plan(m, &lanes, "lane-b", &run(&["lane-b"]), &run(&["lane-b"])).unwrap_err().contains("lane to load"));
-        assert!(keep_plan(None, &lanes, "lane-b", &run(&["lane-a"]), &run(&["lane-a"])).unwrap_err().contains("no matrix"));
+        // Refusals: the target itself, no matrix.
+        assert!(keep_plan(m, &lanes, "lane-b", &run(&["lane-b"]), &[], &run(&["lane-b"])).unwrap_err().contains("lane to load"));
+        assert!(keep_plan(None, &lanes, "lane-b", &run(&["lane-a"]), &[], &run(&["lane-a"])).unwrap_err().contains("no matrix"));
         // A cheaper set that evicts the kept lane wins: refuse, name the cost.
         let mut cheap = c.clone();
         apply(&mut cheap, &MatrixEdit::SetVar { var: "c".into(), lane: "lane-c".into() }).unwrap();
         apply(&mut cheap, &MatrixEdit::SetSet { name: "bc".into(), expr: "b & c".into() }).unwrap();
         apply(&mut cheap, &MatrixEdit::SetEvictCost { var: "c".into(), cost: Some(50) }).unwrap();
-        let err = keep_plan(cheap.matrix.as_ref(), &lanes, "lane-b", &run(&["lane-a"]), &run(&["lane-a", "lane-c"])).unwrap_err();
+        let err = keep_plan(cheap.matrix.as_ref(), &lanes, "lane-b", &run(&["lane-a"]), &[], &run(&["lane-a", "lane-c"])).unwrap_err();
         assert!(err.contains("eviction cost of lane-a"), "{err}");
     }
 
