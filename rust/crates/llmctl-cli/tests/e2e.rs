@@ -1104,6 +1104,42 @@ fn cli_run_wait_reports_success_and_json_status() {
 }
 
 #[test]
+fn status_all_json_is_one_array_with_an_error_entry_for_an_unreachable_host() {
+    let d = spawn_daemon();
+    // One enrolled host whose ssh alias cannot resolve: it must become an
+    // error entry, and stdout must stay one JSON document.
+    std::fs::write(
+        d.data_dir().join("hosts.json"),
+        serde_json::to_vec(&serde_json::json!({"hosts": [{
+            "name": "ghost", "io_platform_uuid": "u", "ssh_alias": "llmctl-e2e-ghost.invalid",
+            "remote_bin": "/nope", "remote_data_dir": "/nope", "arch": "arm64",
+            "enrolled_at": "2026-12-14T00:00:00Z"
+        }]}))
+        .unwrap(),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
+        .arg("--socket")
+        .arg(&d.socket)
+        .args(["status", "--all", "--json"])
+        .env("LLMCTL_NEXT_STATUS_TIMEOUT_S", "2")
+        .output()
+        .expect("run llmctl-next");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}): {}", String::from_utf8_lossy(&out.stdout)));
+    let hosts = doc.as_array().expect("an array");
+    assert_eq!(hosts.len(), 2, "{doc}");
+    // The local entry is the single-host `status --json` object.
+    let single: serde_json::Value =
+        serde_json::from_slice(&cli(&d.socket, &["status", "--json"]).stdout).unwrap();
+    assert_eq!(hosts[0]["host"], single["host"]);
+    assert!(hosts[0]["workloads"].as_array().unwrap().iter().any(|w| w["name"] == "coder"), "{doc}");
+    assert_eq!(hosts[1]["host"], "ghost");
+    assert!(hosts[1]["error"].as_str().is_some_and(|e| !e.is_empty()), "{doc}");
+}
+
+#[test]
 fn cli_restart_refuses_stopped_then_restarts_running_each_time() {
     let d = spawn_daemon();
     // Stopped workload: restart is refused (409 invalid_state → exit 4),

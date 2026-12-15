@@ -100,6 +100,10 @@ gateway alias file; that file alone does not create a live route.
 serve and what is loaded. `status` includes observed readiness and intent. A model
 name in a listing is not proof of successful generation.
 
+`status --all --json` prints one JSON array: one `status --json` object per host,
+this host first. A host that does not answer is `{"host": H, "error": "..."}`.
+Stdout holds only the JSON.
+
 In `llmctl tui`, **Engines** (`d`) opens first and groups configured engines across
 enrolled hosts. Press `Enter` on an engine to list its exact model variants with
 host and state (`Serving`, `Loaded`, `Available to load`, `Configured`, `Needs setup`,

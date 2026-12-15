@@ -65,7 +65,9 @@ enum Command {
         json: bool,
         /// Every enrolled host too: local first, then each remote with
         /// freshness (`seen 12 s ago` / `unreachable since ...` —
-        /// observations shown stale, never "stopped").
+        /// observations shown stale, never "stopped"). With --json: one
+        /// JSON array, one `status --json` object per host; a host that
+        /// does not answer is `{"host": H, "error": "..."}`.
         #[arg(long)]
         all: bool,
     },
@@ -1446,15 +1448,27 @@ async fn cmd_status_all(cli: &Cli, json: bool) -> Result<u8, CliError> {
     }
 
     // Local first (a missing local daemon is reported, not fatal).
+    // `--json`: one array on stdout, one entry per host, each the object
+    // `status --json` prints; a host that does not answer is
+    // `{"host", "error"}`. Nothing else goes to stdout.
+    let mut doc: Vec<serde_json::Value> = Vec::new();
     let local = match ControlClient::connect(socket_path(cli)) {
-        Ok(c) => c.status().await.ok(),
-        Err(_) => None,
+        Ok(c) => c.status().await.map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
     };
-    let local_label = local
-        .as_ref()
-        .map(|s| s.host.clone())
-        .unwrap_or_else(|| "local (daemon down)".into());
-    block(&local_label, local.as_ref(), None, None);
+    if json {
+        doc.push(match &local {
+            Ok(s) => serde_json::to_value(s).unwrap_or_default(),
+            Err(e) => serde_json::json!({"host": "local", "error": e}),
+        });
+    } else {
+        let local = local.ok();
+        let local_label = local
+            .as_ref()
+            .map(|s| s.host.clone())
+            .unwrap_or_else(|| "local (daemon down)".into());
+        block(&local_label, local.as_ref(), None, None);
+    }
 
     let mut hosts = enroll::load_hosts();
     let mut dirty = false;
@@ -1467,8 +1481,13 @@ async fn cmd_status_all(cli: &Cli, json: bool) -> Result<u8, CliError> {
                 if let Err(error) = llmctl_client::write_status_cache(&enroll::status_cache_path(&h.name), &status) {
                     eprintln!("could not cache status for {}: {error}", h.name);
                 }
-                block(&h.name, Some(&status), None, None);
+                if json {
+                    doc.push(serde_json::to_value(&status).unwrap_or_default());
+                } else {
+                    block(&h.name, Some(&status), None, None);
+                }
             }
+            Err(e) if json => doc.push(serde_json::json!({"host": h.name, "error": e})),
             Err(e) => {
                 let cached = std::fs::read_to_string(enroll::status_cache_path(&h.name))
                     .ok()
@@ -1484,9 +1503,7 @@ async fn cmd_status_all(cli: &Cli, json: bool) -> Result<u8, CliError> {
         }
     }
     if json {
-        // JSON mode: one object per host is printed above as text; a
-        // machine-readable --all lands with the remote-status tooling.
-        eprintln!("note: --all --json is not implemented yet");
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     }
     Ok(0)
 }
