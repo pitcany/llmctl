@@ -32,6 +32,8 @@ pub enum LlamacppCmd {
     },
     /// Load one model, after the VRAM fit (or Mac memory budget), the
     /// models-max bound and the pre-load guard said yes.
+    ///
+    /// `serve` / `unserve` select this verb by model name.
     Load {
         workload: String,
         model: String,
@@ -50,6 +52,8 @@ pub enum LlamacppCmd {
         key: Option<String>,
     },
     /// Unload one model; the router keeps running.
+    ///
+    /// `serve` / `unserve` select this verb by model name.
     Unload {
         workload: String,
         model: String,

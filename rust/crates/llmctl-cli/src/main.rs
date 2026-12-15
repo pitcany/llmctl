@@ -87,6 +87,8 @@ enum Command {
         cmd: config_cmds::AliasCmd,
     },
     /// Plan (and by default execute) running a workload. --dry-run only previews.
+    ///
+    /// `serve` / `unserve` select this verb by model name.
     Run {
         name: String,
         #[arg(long)]
@@ -160,6 +162,8 @@ enum Command {
         cmd: preset_cmds::PresetCmd,
     },
     /// Stop a workload (records a manual-stop intent that recovery respects).
+    ///
+    /// `serve` / `unserve` select this verb by model name.
     Stop {
         name: String,
         #[arg(long)]
@@ -177,6 +181,8 @@ enum Command {
     },
     /// Unload one model from a running vendor service (Ollama, LM Studio)
     /// without stopping it; confirmed through the engine's loaded list.
+    ///
+    /// `serve` / `unserve` select this verb by model name.
     Unload {
         name: String,
         model: String,
@@ -190,6 +196,8 @@ enum Command {
     /// must fit (a measured need or the catalog's estimate against the
     /// free cards; --force skips the fit once and records the measured
     /// need). The mirror of `unload`.
+    ///
+    /// `serve` / `unserve` select this verb by model name.
     Load {
         name: String,
         model: String,
@@ -634,6 +642,8 @@ enum LanesCmd {
     /// Load one lane: shows which running lanes llama-swap will evict
     /// (from the records' matrix), requests the lane, and confirms it runs
     /// and that the eviction matched. --dry-run only predicts.
+    ///
+    /// `serve` / `unserve` select this verb by model name.
     Swap {
         workload: String,
         lane: String,
@@ -650,6 +660,8 @@ enum LanesCmd {
     /// Unload one lane: llama-swap is asked to stop it, and it must leave
     /// the running list. Nothing else is evicted; the lane loads again on
     /// its next request. Held while requests are in flight unless --force.
+    ///
+    /// `serve` / `unserve` select this verb by model name.
     Stop {
         workload: String,
         lane: String,

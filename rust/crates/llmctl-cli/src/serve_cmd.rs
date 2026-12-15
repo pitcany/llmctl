@@ -323,7 +323,8 @@ async fn dispatch(cli: &Cli, client: &ControlClient, args: &ServeArgs, action: A
             if unload {
                 println!("  a lane stop records no intent: llama-swap loads it again on the next request");
             } else {
-                println!("  no fit check: llama-swap's matrix decides (llmctl lanes memory {workload})");
+                let host = cli.host.as_deref().map(|h| format!("--host {h} ")).unwrap_or_default();
+                println!("  no fit check: llama-swap's matrix decides (llmctl {host}lanes memory {workload})");
             }
             super::lane_swap(client, workload, lane, unload, dry_run, wait, key, force).await
         }
