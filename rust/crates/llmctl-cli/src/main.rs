@@ -3356,7 +3356,11 @@ fn engine_verb_hints(engine_kind: &str, w: &str) -> Vec<String> {
             format!("  unload:   llmctl lanes stop {w} <lane>  (or llmctl unserve <lane>)"),
         ],
         "llama_cpp_router" => {
-            vec![format!("  load:     llmctl llamacpp load {w} <model>  (or llmctl serve <model>)")]
+            vec![
+                format!("  load:     llmctl llamacpp load {w} <model>  (or llmctl serve <model>)"),
+                // Plain `unload` works on a router but skips the model hooks.
+                format!("  unload:   llmctl llamacpp unload {w} <model>  (runs the model hooks)"),
+            ]
         }
         _ => Vec::new(),
     }
@@ -3601,7 +3605,7 @@ mod tests {
         let swap = h("launchd", "llama-swap").join("\n");
         assert!(swap.contains("lanes swap llama-swap <lane>") && swap.contains("lanes stop llama-swap <lane>"), "{swap}");
         let router = h("llama_cpp_router", "router").join("\n");
-        assert!(router.contains("llamacpp load router <model>"), "{router}");
+        assert!(router.contains("llamacpp load router <model>") && router.contains("llamacpp unload router <model>"), "{router}");
         assert!(h("ollama", "ollama").is_empty() && h("vllm", "vllm-engine").is_empty());
     }
 
