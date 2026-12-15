@@ -45,8 +45,9 @@ pub fn under_lease() -> Option<u32> {
 /// workload that has cards. That includes the two lane operations — a
 /// lane swap makes llama-swap evict and load models, and a lane write
 /// reloads llama-swap, which restarts its running lanes.
-pub fn is_gpu_operation(kind: OpKind, def: &WorkloadDefinition) -> bool {
-    !def.gpus.is_empty()
+pub fn is_gpu_operation(kind: OpKind, def: &WorkloadDefinition, platform: &Platform) -> bool {
+    // A Mac has no card ids: its one memory pool counts (ADR-147).
+    (!def.gpus.is_empty() || *platform == Platform::Macos)
         && matches!(
             kind,
             OpKind::Run

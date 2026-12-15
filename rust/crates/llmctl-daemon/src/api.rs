@@ -481,9 +481,11 @@ async fn status(State(state): State<Arc<AppState>>) -> Result<Json<StatusRespons
     // Per card: enrolled workloads observed running vs foreign processes.
     let enrolled_units: std::collections::BTreeSet<String> =
         inv.workloads.iter().map(|d| d.unit.to_string()).collect();
-    let probe = state.ops.engine().gpu_occupancy(&inv.gpus).await;
-    let gpus = inv
-        .gpus
+    // A Mac reports its pool in `memory`, not card rows (ADR-147).
+    let mac = inv.platform == llmctl_core::Platform::Macos;
+    let cards = if mac { &[][..] } else { &inv.gpus[..] };
+    let probe = state.ops.engine().gpu_occupancy(cards).await;
+    let gpus = cards
         .iter()
         .map(|g| {
             let enrolled: Vec<String> = inv

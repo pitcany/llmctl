@@ -749,6 +749,47 @@ async fn a_target_that_will_not_stop_keeps_the_evicted_engine_off_its_cards() {
     assert_ne!(status.workloads.iter().find(|w| w.name == "helper").unwrap().process, "Running");
 }
 
+/// ADR-147 M4: a Mac adopts with no `--gpus`, and refuses one.
+#[tokio::test]
+async fn a_mac_adopts_without_gpu_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("control.sock");
+    let inv = serde_json::json!({"inventory": {
+        "host": "workstation", "platform": "macos", "gpus": [], "workloads": [], "revision": 1
+    }});
+    std::fs::write(dir.path().join("inventory.json"), inv.to_string()).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--data-dir")
+        .arg(dir.path())
+        .arg("daemon")
+        .env("PATH", dir.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let d = DaemonGuard { child, dir, socket };
+    wait_socket(&d.socket).await;
+    let enrollment = |extra: &[&str]| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
+            .arg("--socket")
+            .arg(&d.socket)
+            .args(["adopt", "llmctl-next-fake-lane.service", "--name", "lane", "--model", "fake/lane"])
+            .args(["--port", "8199", "--json"])
+            .args(extra)
+            .output()
+            .unwrap();
+        let preview: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+        preview["checks"].as_array().unwrap().iter().find(|c| c["name"] == "enrollment").cloned().unwrap_or_default()
+    };
+    assert_eq!(enrollment(&[])["status"], "pass", "{}", enrollment(&[]));
+    let with_ids = enrollment(&["--gpus", "0"]);
+    assert_eq!(with_ids["status"], "fail", "{with_ids}");
+    assert!(with_ids["detail"].as_str().unwrap().contains("leave out --gpus"), "{with_ids}");
+}
+
 /// `adopt --readiness-timeout`: shown by the preview, range-checked, and a
 /// default wait is called out (Strata lanes load for 11-20 minutes).
 #[tokio::test]

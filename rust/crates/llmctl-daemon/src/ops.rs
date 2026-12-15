@@ -468,7 +468,7 @@ impl OpManager {
     ) -> Result<Option<crate::coord::OpLock>, OpsError> {
         use crate::coord::{self, LockRefusal};
         use llmctl_client::lease;
-        if !coord::is_gpu_operation(kind, def) {
+        if !coord::is_gpu_operation(kind, def, &inv.platform) {
             return Ok(None);
         }
         let hold = if let Some(path) = coord::op_lock_path(&inv.platform, def) {

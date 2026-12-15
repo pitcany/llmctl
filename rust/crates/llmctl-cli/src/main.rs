@@ -362,8 +362,8 @@ enum Command {
         /// Port of its OpenAI-compatible endpoint.
         #[arg(long)]
         port: u16,
-        /// GPU indices it uses, comma-separated.
-        #[arg(long, value_delimiter = ',', required = true)]
+        /// GPU indices it uses, comma-separated. Required on Linux; a Mac declares none (ADR-147).
+        #[arg(long, value_delimiter = ',')]
         gpus: Vec<u32>,
         /// Digest from the preview: transfer ownership.
         #[arg(long)]
@@ -1289,12 +1289,14 @@ async fn cmd_status(cli: &Cli, json: bool) -> Result<u8, CliError> {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("  ");
+        // A Mac declares no card ids (ADR-147).
+        let gpus = if w.gpus.is_empty() { "-".to_string() } else { w.gpus.join(",") };
         if recovery.is_empty() {
             println!(
                 "{:<10} {:<14} gpus={:<28} {:<8} {:<8} serves={:<18} intent={:<18} {:<8} seen {}",
                 w.name,
                 w.model,
-                w.gpus.join(","),
+                gpus,
                 w.process,
                 w.readiness,
                 serves,
@@ -1305,7 +1307,7 @@ async fn cmd_status(cli: &Cli, json: bool) -> Result<u8, CliError> {
         } else {
             println!(
                 "{:<10} {:<14} gpus={:<28} {:<8} {:<8} serves={:<18} intent={:<18} {:<8} seen {}  {}",
-                w.name, w.model, w.gpus.join(","), w.process, w.readiness, serves, w.intent,
+                w.name, w.model, gpus, w.process, w.readiness, serves, w.intent,
                 w.ownership, observed, recovery
             );
         }
@@ -1574,12 +1576,16 @@ async fn cmd_adopt(cli: &Cli, req: AdoptRequest, json: bool) -> Result<u8, CliEr
                 println!("\nnot adoptable: fix the failed check(s) above, then preview again");
             } else if let Some(digest) = &preview.digest {
                 println!(
-                    "\nto transfer ownership:\n  llmctl adopt {} --name {} --model {} --port {} --gpus {}{} --confirm {}{}",
+                    "\nto transfer ownership:\n  llmctl adopt {} --name {} --model {} --port {}{}{} --confirm {}{}",
                     req.unit,
                     req.workload,
                     req.model,
                     req.port,
-                    req.gpus.iter().map(u32::to_string).collect::<Vec<_>>().join(","),
+                    if req.gpus.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" --gpus {}", req.gpus.iter().map(u32::to_string).collect::<Vec<_>>().join(","))
+                    },
                     // The transfer takes it from its own request, not from
                     // the preview.
                     req.readiness_timeout_secs

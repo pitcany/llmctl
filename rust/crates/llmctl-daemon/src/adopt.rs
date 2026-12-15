@@ -95,7 +95,10 @@ pub async fn preview(state: &AppState, req: &AdoptRequest) -> Result<AdoptionPre
             problems.push(format!("gpu {gpu} is not in this host's inventory"));
         }
     }
-    if req.gpus.is_empty() {
+    let mac = inv.platform == llmctl_core::Platform::Macos;
+    if mac && !req.gpus.is_empty() {
+        problems.push("a Mac has no GPU ids (ADR-147): leave out --gpus".into());
+    } else if req.gpus.is_empty() && !mac {
         problems.push("at least one gpu must be declared".into());
     }
     checks.push(if problems.is_empty() {
