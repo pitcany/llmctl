@@ -2,9 +2,10 @@
 //! in the logged-in user's gui domain. launchd semantics the adapter must
 //! honor (M0 Q5 spike on mbp2):
 //!
-//! * `KeepAlive` respawns SIGKILL *and* SIGTERM, so a stop is `bootout`,
-//!   and a durable manual stop also `disable`s (a bare bootout would be
-//!   undone by `RunAtLoad` at the next login).
+//! * `KeepAlive` respawns SIGKILL *and* SIGTERM, so a stop is `bootout`.
+//!   A stop does not `disable` (owner, 2026-12-14: stop means what
+//!   `systemctl stop` means on Linux), so `RunAtLoad` starts the job again
+//!   at the next login, as an enabled systemd unit starts at boot.
 //! * Effect identity = label + `runs` + pid (`kickstart`/`bootstrap`
 //!   increment `runs`), the InvocationID analogue.
 //! * A manager that cannot be asked yields `ProcessState::Unknown`, never
@@ -306,14 +307,14 @@ impl LaunchdEngine {
         combine(&ps, health, models.as_ref(), &target.model)
     }
 
-    /// Start: enable (clears a durable stop), then bootstrap (not loaded)
+    /// Start: enable (clears a disable left by an older stop), then bootstrap (not loaded)
     /// or kickstart (loaded). An already-running job is a no-op whose
     /// identity is the current run.
     async fn start(&self, unit: &UnitName, workload: &str, target: &Target) -> Result<String, EngineError> {
         if let Some(v) = &target.vendor {
             return self.vendor_start(unit, workload, target, v).await;
         }
-        // enable clears a durable stop; failing to clear it is a real
+        // enable clears an older stop's disable; failing to clear it is a real
         // error, not noise (a start that stays disabled is a lie).
         enable(&unit.name, self.show_timeout).await?;
         let before = print_job(&unit.name, self.show_timeout).await?;
@@ -353,9 +354,9 @@ impl LaunchdEngine {
         ))
     }
 
-    /// Stop: bootout (KeepAlive would respawn a mere signal), then disable
-    /// so RunAtLoad does not revive it at the next login. Stopping a
-    /// not-loaded job only ensures the disable.
+    /// Stop: bootout (KeepAlive would respawn a mere signal). No disable:
+    /// like `systemctl stop`, the job comes back at the next login if its
+    /// plist says `RunAtLoad`. Stopping a not-loaded job is a no-op.
     async fn stop(&self, unit: &UnitName, workload: &str, target: &Target) -> Result<String, EngineError> {
         if let Some(v) = &target.vendor {
             return self.vendor_stop(unit, workload, target, v).await;
@@ -365,7 +366,6 @@ impl LaunchdEngine {
         if before.loaded {
             bootout(&unit.name, self.effect_timeout).await?;
         }
-        disable(&unit.name, self.show_timeout).await?;
         // `bootout` returns while the process is still shutting down
         // (Ollama on m5 needed a few seconds; a restart read "still
         // loaded" at once, failed, and left the service down). The job is
@@ -928,18 +928,6 @@ pub async fn enable(label: &str, timeout: Duration) -> Result<(), EngineError> {
     }
     Err(EngineError::Io(format!(
         "launchctl enable {label}: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    )))
-}
-
-pub async fn disable(label: &str, timeout: Duration) -> Result<(), EngineError> {
-    let target = format!("gui/{}/{}", uid(), label);
-    let out = launchctl(&["disable", &target], timeout).await?;
-    if out.status.success() {
-        return Ok(());
-    }
-    Err(EngineError::Io(format!(
-        "launchctl disable {label}: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     )))
 }

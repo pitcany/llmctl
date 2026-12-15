@@ -326,8 +326,8 @@ fn run_and_stop_a_disposable_label() {
     assert_eq!(up["served_model"], "/usr/bin/python3", "{up}");
     assert!(job.pid().is_some(), "running pid observed");
 
-    // Durable stop: bootout + disable. A plain bootstrap of the plist (as
-    // RunAtLoad does at login) must NOT revive it.
+    // Stop = bootout only, like `systemctl stop`: the label is not
+    // disabled, so a plain bootstrap (what RunAtLoad does at login) runs it.
     let (ok, text) = cli(&d.socket, &["stop", "spike", "--wait", "--key", "spike-stop"]);
     assert!(ok, "{text}");
     assert_eq!(job.pid(), None);
@@ -336,12 +336,10 @@ fn run_and_stop_a_disposable_label() {
         &format!("gui/{}", uid()),
         &job.plist.display().to_string(),
     ]);
-    assert!(
-        !revived.status.success() || job.pid().is_none(),
-        "a disabled label must not run: {}",
-        String::from_utf8_lossy(&revived.stderr)
-    );
-    assert_eq!(job.pid(), None, "disabled job must stay down");
+    assert!(revived.status.success(), "a stopped label must stay enabled: {}", String::from_utf8_lossy(&revived.stderr));
+    let (ok, text) = cli(&d.socket, &["stop", "spike", "--wait", "--key", "spike-stop-2"]);
+    assert!(ok, "{text}");
+    assert_eq!(job.pid(), None);
 }
 
 #[test]
