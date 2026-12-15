@@ -62,7 +62,7 @@ fn base_app() -> App {
             lanes: vec![LaneHost {
                 workload: "llama-swap".into(),
                 lane_ids: vec!["qwen3-30b".into(), "gemma-27b".into()],
-                budget_gib: Some(96),
+                budget_gib: Some(104),
                 peaks: BTreeMap::from([("qwen3-30b".into(), 38.5), ("gemma-27b".into(), 30.0)]),
                 lines: vec![],
                 over: vec![],

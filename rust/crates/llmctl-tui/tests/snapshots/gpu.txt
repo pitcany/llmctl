@@ -12,7 +12,7 @@
 │m5                                                                                                                                │
 │  memory budget 104G held 39G free 65G                                                                                            │
 │    llama-swap/qwen3-30b                    39G  `llmctl lanes stop llama-swap qwen3-30b`                                         │
-│  llama-swap (llama-swap): budget 96 GiB, loaded peaks 38.5 GiB                                                                   │
+│  llama-swap (llama-swap): budget 104 GiB, loaded peaks 38.5 GiB                                                                  │
 │    loaded lanes: qwen3-30b                                                                                                       │
 │mbp2         STALE — not asked until it answers the status call again                                                             │
 │                                                                                                                                  │

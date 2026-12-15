@@ -640,7 +640,10 @@ impl OpManager {
         let Some(ctx) = &self.own_ctx else { return Ok(None) };
         let vram = crate::vram::load(&crate::vram::store_path(&ctx.paths.data_dir)).await;
         // shortcut: nothing records a run's pool need on a Mac yet, so only a hand-made record applies; record one after a run when a Mac measure exists.
-        let Some(need) = vram.get(&crate::vram::key(def)).and_then(|r| r.pool_gib()) else { return Ok(None) };
+        // `pool_mib` only: a per-card figure from elsewhere does not arm the fit.
+        let Some(need) = vram.get(&crate::vram::key(def)).and_then(|r| r.pool_mib).map(|m| m as f64 / 1024.0) else {
+            return Ok(None);
+        };
         let holders = crate::pool::held(&ctx.paths.data_dir, inv, observations, &self.engine, &vram, (def.name.as_str(), "")).await;
         let budget = inv.memory_budget_gib;
         crate::pool::fit(def.name.as_str(), budget, Some(need), &holders)

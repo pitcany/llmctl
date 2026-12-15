@@ -357,6 +357,9 @@ async fn gpu_screen_gathers_lanes_and_engine_models_and_hosts_show_them_as_rows(
     settle(&mut r, T, "gpu", |r| r.app.gpu.len() == 2).await;
     let text = screen_text(&r);
     assert!(text.contains("budget 96 GiB, loaded peaks 38.5 GiB"), "{text}");
+    // A Mac's pool from /v1/memory, the same lines as `llmctl status` (ADR-147 M3).
+    assert!(text.contains("memory budget 104G held 39G free 65G"), "{text}");
+    assert!(mac.calls().iter().any(|c| c == "memory"));
     assert!(text.contains("llama-router (llama_cpp): 1 loaded — gpt-oss-120b"), "{text}");
     // The running-lanes read is a dry run: nothing admitted.
     assert!(mac.calls().iter().any(|c| c == "lanes-running llama-swap qwen3-30b"));
