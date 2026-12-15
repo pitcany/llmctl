@@ -193,12 +193,19 @@ pub(crate) async fn report(state: &AppState) -> llmctl_client::wire::MemoryRespo
         }
         Err(e) => vec![Holder { id: inv.host.to_string(), gib: None, way_out: format!("the agent could not observe its workloads: {e}") }],
     };
-    let held_gib = holders.iter().map(|h| h.gib).sum::<Option<f64>>();
+    let held_gib = held_sum(&holders);
     MemoryResponse {
         budget_gib: inv.memory_budget_gib,
         holders: holders.into_iter().map(|h| MemoryHolderView { id: h.id, gib: h.gib, way_out: h.way_out }).collect(),
         held_gib,
     }
+}
+
+/// The pool held, GiB, rounded the way the fit rounds (each holder up,
+/// then summed), so the free figure status prints is a load that fits.
+/// `None` when a holder has no figure.
+pub fn held_sum(holders: &[Holder]) -> Option<f64> {
+    holders.iter().map(|h| h.gib.map(|g| g.max(0.0).ceil())).sum()
 }
 
 /// Read what every running workload on a Mac holds. Reads run at once,
@@ -281,6 +288,53 @@ mod tests {
     #[test]
     fn disagreeing_store_budgets_leave_host_budget_unset() {
         assert_eq!(budget_from_stores([Some(104), Some(96)]), None);
+    }
+
+    #[test]
+    fn the_printed_free_figure_is_a_load_that_fits() {
+        let h = |gib| Holder { id: "x".into(), gib: Some(gib), way_out: String::new() };
+        let holders = [h(97.0), h(4.3)];
+        let held = held_sum(&holders).unwrap();
+        let free = 104.0 - held;
+        assert_eq!(free, 2.0);
+        let loaded: Vec<(String, Option<f64>)> = holders.iter().map(|h| (h.id.clone(), h.gib)).collect();
+        assert!(llmctl_core::llamacpp::pool_fit("m", Some(104), Some(free), &loaded).is_ok());
+        assert!(llmctl_core::llamacpp::pool_fit("m", Some(104), Some(free + 1.0), &loaded).is_err());
+        assert_eq!(held_sum(&[h(1.0), Holder { gib: None, ..h(0.0) }]), None);
+    }
+
+    #[tokio::test]
+    async fn a_launchd_kind_llama_swap_is_read_as_lanes() {
+        use llmctl_core::{EngineKind, Observation, ProcessState, Readiness, ServedModel, WorkloadName};
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::open(crate::app::DevPaths::new(dir.path(), None), None).await.unwrap();
+        let mut inv = (*state.ops.inventory().await).clone();
+        inv.platform = Platform::Macos;
+        let w = &mut inv.workloads[0];
+        w.name = WorkloadName::new("llama-swap").unwrap();
+        w.engine = "launchd".into();
+        w.engine_kind = EngineKind::infer("launchd");
+        // Nothing listens there: the lanes cannot be asked.
+        w.port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        lane_store(&state, dir.path(), "llama-swap", Some(104)).await;
+        let obs = vec![Observation {
+            workload: inv.workloads[0].name.clone(),
+            unit: Some(inv.workloads[0].unit.clone()),
+            process: ProcessState::Running,
+            readiness: Readiness::Ready,
+            served_model: ServedModel::Unknown,
+            pid: None,
+            gpus: Vec::new(),
+            loaded_models: None,
+            observed_at: chrono::Utc::now(),
+        }];
+        let h = held(&state.paths.data_dir, &inv, &obs, state.ops.engine(), &Default::default(), ("ollama", "m")).await;
+        assert_eq!(h.len(), 1, "{h:?}");
+        assert_eq!((h[0].id.as_str(), h[0].gib), ("llama-swap", None));
+        assert!(h[0].way_out.contains("did not say what it holds"), "read as lanes, not as an unmeasured workload: {}", h[0].way_out);
+        // Stopped: holds nothing.
+        let stopped = vec![Observation { process: ProcessState::Stopped, ..obs[0].clone() }];
+        assert!(held(&state.paths.data_dir, &inv, &stopped, state.ops.engine(), &Default::default(), ("ollama", "m")).await.is_empty());
     }
 
     #[test]
