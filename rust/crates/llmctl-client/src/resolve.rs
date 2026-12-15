@@ -138,6 +138,118 @@ pub fn ollama_tag_eq(a: &str, b: &str) -> bool {
     a == b || a.strip_suffix(":latest") == Some(b) || b.strip_suffix(":latest") == Some(a)
 }
 
+/// What one model row or candidate is, as far as starting and stopping it goes.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelFacts<'a> {
+    /// The engine kind of the workload that owns the model (`engine_kind`).
+    pub kind: &'a str,
+    pub workload: &'a str,
+    pub id: &'a str,
+    /// `Available`, `Loaded`, `Serving`, `Unknown` or another word (`Needs setup`).
+    pub state: &'a str,
+    /// The preset alias when the model is a linked preset.
+    pub preset: Option<&'a str>,
+    /// The owning service is observed stopped.
+    pub service_stopped: bool,
+    pub supports_load: bool,
+    pub supports_unload: bool,
+}
+
+/// The write that starts or stops one model. Each maps to one old verb.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// `run W`.
+    Run { workload: String },
+    /// `run ALIAS` (a preset).
+    PresetRun { alias: String },
+    /// `stop W`.
+    Stop { workload: String },
+    /// `lanes swap W LANE` or, with `unload`, `lanes stop W LANE`.
+    LaneSwap { workload: String, lane: String, unload: bool },
+    /// `llamacpp load W M` or, with `unload`, `llamacpp unload W M`.
+    RouterLoad { workload: String, model: String, unload: bool },
+    /// `load W M` (Ollama).
+    VendorLoad { workload: String, model: String },
+    /// `unload W M` (Ollama, LM Studio).
+    VendorUnload { workload: String, model: String },
+}
+
+/// Why no write starts or stops the model now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// It already serves or is loaded: nothing to start.
+    AlreadyActive,
+    /// It does not serve and is not loaded: nothing to stop.
+    NotServing,
+    /// Its model server is stopped; `run W` starts the server first.
+    ServerStopped { workload: String },
+    /// LM Studio loads a model on the first request; llmctl cannot.
+    LmStudioLoad,
+    /// The engine cannot unload one model.
+    NoUnload,
+    /// The state is not known.
+    Unknown,
+    /// No write of llmctl starts it.
+    NotLoadable,
+}
+
+fn active(f: &ModelFacts<'_>) -> bool {
+    matches!(f.state, "Serving" | "Loaded")
+}
+
+/// The write that starts the model, or why there is none.
+pub fn start_action(f: &ModelFacts<'_>) -> Result<Action, Refusal> {
+    if active(f) {
+        return Err(Refusal::AlreadyActive);
+    }
+    if f.state == "Unknown" {
+        return Err(Refusal::Unknown);
+    }
+    if f.state != "Available" {
+        return Err(Refusal::NotLoadable);
+    }
+    let workload = f.workload.to_string();
+    if let Some(alias) = f.preset {
+        return Ok(Action::PresetRun { alias: alias.to_string() });
+    }
+    if !model_server(f.kind) {
+        return Ok(Action::Run { workload });
+    }
+    if f.service_stopped {
+        return Err(Refusal::ServerStopped { workload });
+    }
+    let model = f.id.to_string();
+    match f.kind {
+        "llama_cpp_router" => Ok(Action::RouterLoad { workload, model, unload: false }),
+        "llama_swap" => Ok(Action::LaneSwap { workload, lane: model, unload: false }),
+        "ollama" if f.supports_load => Ok(Action::VendorLoad { workload, model }),
+        "lm_studio" => Err(Refusal::LmStudioLoad),
+        _ => Err(Refusal::NotLoadable),
+    }
+}
+
+/// The write that stops the model, or why there is none. A preset or a
+/// unit stops its workload only when it serves: the workload may serve
+/// another model.
+pub fn stop_action(f: &ModelFacts<'_>) -> Result<Action, Refusal> {
+    let (workload, model) = (f.workload.to_string(), f.id.to_string());
+    if matches!(f.kind, "ollama" | "lm_studio") && !f.supports_unload {
+        return Err(Refusal::NoUnload);
+    }
+    if f.state == "Unknown" {
+        return Err(Refusal::Unknown);
+    }
+    if !active(f) {
+        return Err(Refusal::NotServing);
+    }
+    Ok(match f.kind {
+        "llama_cpp_router" => Action::RouterLoad { workload, model, unload: true },
+        "llama_swap" => Action::LaneSwap { workload, lane: model, unload: true },
+        "ollama" | "lm_studio" => Action::VendorUnload { workload, model },
+        _ => Action::Stop { workload },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +359,86 @@ mod tests {
         assert_eq!(verified_model(&w), Some("m"));
         w.readiness = "NotReady".into();
         assert_eq!(verified_model(&w), None);
+    }
+
+    fn facts<'a>(kind: &'a str, state: &'a str) -> ModelFacts<'a> {
+        ModelFacts {
+            kind,
+            workload: "w",
+            id: "m",
+            state,
+            preset: None,
+            service_stopped: false,
+            supports_load: kind == "ollama",
+            supports_unload: matches!(kind, "ollama" | "lm_studio" | "llama_cpp_router"),
+        }
+    }
+
+    fn w() -> String {
+        "w".into()
+    }
+
+    /// One case per row of the plan's dispatch table (section 4), both verbs.
+    #[test]
+    fn dispatch_table_rows() {
+        use Action::*;
+        let m = || "m".to_string();
+        // unit: the CLI sends run/stop as they are; the table here is the row rule.
+        assert_eq!(start_action(&facts("vllm", "Available")), Ok(Run { workload: w() }));
+        assert_eq!(stop_action(&facts("vllm", "Serving")), Ok(Stop { workload: w() }));
+        // preset, not serving / serving
+        let p = ModelFacts { preset: Some("p1"), ..facts("vllm", "Available") };
+        assert_eq!(start_action(&p), Ok(PresetRun { alias: "p1".into() }));
+        assert_eq!(stop_action(&p), Err(Refusal::NotServing));
+        let p = ModelFacts { state: "Serving", ..p };
+        assert_eq!(start_action(&p), Err(Refusal::AlreadyActive));
+        assert_eq!(stop_action(&p), Ok(Stop { workload: w() }));
+        // lane, not loaded / loaded
+        assert_eq!(start_action(&facts("llama_swap", "Available")), Ok(LaneSwap { workload: w(), lane: m(), unload: false }));
+        assert_eq!(stop_action(&facts("llama_swap", "Available")), Err(Refusal::NotServing));
+        assert_eq!(start_action(&facts("llama_swap", "Loaded")), Err(Refusal::AlreadyActive));
+        assert_eq!(stop_action(&facts("llama_swap", "Loaded")), Ok(LaneSwap { workload: w(), lane: m(), unload: true }));
+        // router model, not loaded / loaded
+        assert_eq!(start_action(&facts("llama_cpp_router", "Available")), Ok(RouterLoad { workload: w(), model: m(), unload: false }));
+        assert_eq!(stop_action(&facts("llama_cpp_router", "Available")), Err(Refusal::NotServing));
+        assert_eq!(start_action(&facts("llama_cpp_router", "Loaded")), Err(Refusal::AlreadyActive));
+        assert_eq!(stop_action(&facts("llama_cpp_router", "Loaded")), Ok(RouterLoad { workload: w(), model: m(), unload: true }));
+        // Ollama, not loaded / loaded
+        assert_eq!(start_action(&facts("ollama", "Available")), Ok(VendorLoad { workload: w(), model: m() }));
+        assert_eq!(stop_action(&facts("ollama", "Available")), Err(Refusal::NotServing));
+        assert_eq!(start_action(&facts("ollama", "Loaded")), Err(Refusal::AlreadyActive));
+        assert_eq!(stop_action(&facts("ollama", "Loaded")), Ok(VendorUnload { workload: w(), model: m() }));
+        // LM Studio, not loaded / loaded
+        assert_eq!(start_action(&facts("lm_studio", "Available")), Err(Refusal::LmStudioLoad));
+        assert_eq!(stop_action(&facts("lm_studio", "Available")), Err(Refusal::NotServing));
+        assert_eq!(start_action(&facts("lm_studio", "Loaded")), Err(Refusal::AlreadyActive));
+        assert_eq!(stop_action(&facts("lm_studio", "Loaded")), Ok(VendorUnload { workload: w(), model: m() }));
+        // any model on a stopped model server
+        for kind in ["llama_swap", "llama_cpp_router", "ollama", "lm_studio"] {
+            let f = ModelFacts { service_stopped: true, ..facts(kind, "Available") };
+            assert_eq!(start_action(&f), Err(Refusal::ServerStopped { workload: w() }), "{kind}");
+            assert_eq!(stop_action(&f), Err(Refusal::NotServing), "{kind}");
+        }
+    }
+
+    #[test]
+    fn unknown_state_and_engines_that_cannot_unload_are_refused() {
+        for kind in ["vllm", "llama_swap", "llama_cpp_router", "ollama"] {
+            assert_eq!(start_action(&facts(kind, "Unknown")), Err(Refusal::Unknown), "{kind}");
+            assert_eq!(stop_action(&facts(kind, "Unknown")), Err(Refusal::Unknown), "{kind}");
+        }
+        let f = ModelFacts { supports_unload: false, ..facts("ollama", "Loaded") };
+        assert_eq!(stop_action(&f), Err(Refusal::NoUnload));
+        let f = ModelFacts { supports_load: false, ..facts("ollama", "Available") };
+        assert_eq!(start_action(&f), Err(Refusal::NotLoadable));
+        assert_eq!(start_action(&facts("vllm", "Needs setup")), Err(Refusal::NotLoadable));
+    }
+
+    /// A preset whose workload serves another model is not serving: unserve
+    /// must not stop the other model.
+    #[test]
+    fn a_preset_that_does_not_serve_is_not_stopped() {
+        let f = ModelFacts { preset: Some("p2"), ..facts("vllm", "Available") };
+        assert_eq!(stop_action(&f), Err(Refusal::NotServing));
     }
 }

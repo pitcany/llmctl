@@ -2,7 +2,7 @@
 //! model rows carry State and evidence.
 use super::*;
 pub use llmctl_client::resolve::{canonical_kind, engine_family, engine_kind, lane_family, model_server, ModelList};
-use llmctl_client::resolve::known_kind;
+use llmctl_client::resolve::{known_kind, start_action, stop_action, Action, ModelFacts, Refusal};
 
 #[derive(Debug, Clone, Default)]
 pub struct HostEngineInventory {
@@ -1611,36 +1611,47 @@ impl App {
                 let on_server = model_server(kind);
                 let stale = owner.is_some_and(|o| o.stale);
                 let active = matches!(m.state, "Serving" | "Loaded");
+                let facts = owner.map(|o| ModelFacts {
+                    kind,
+                    workload: o.workload.name.as_str(),
+                    id: &m.id,
+                    state: m.state,
+                    preset: m.preset.as_deref(),
+                    service_stopped: stopped(o.workload),
+                    supports_load: m.supports_load,
+                    supports_unload: m.supports_unload,
+                });
                 let start = write_guard(m.host, stale).and_then(|()| {
                     if active {
                         return Err(format!("{} already runs on {}", m.id, m.host));
                     }
-                    if m.state == "Available" {
-                        if let Some(alias) = &m.preset {
-                            return Ok(RowAction::PresetRun(m.host.to_string(), alias.clone(), stale));
+                    if let (Some(o), Some(f)) = (owner, &facts) {
+                        match start_action(f) {
+                            Ok(Action::PresetRun { alias }) => return Ok(RowAction::PresetRun(m.host.to_string(), alias, stale)),
+                            // The TUI starts a stopped model server on Enter; the model needs a second Enter.
+                            Ok(Action::Run { .. }) | Err(Refusal::ServerStopped { .. }) => {
+                                return Ok(RowAction::Run(o.host.to_owned(), o.workload.name.clone(), o.stale));
+                            }
+                            Ok(Action::RouterLoad { workload, model, .. }) if m.supports_load => {
+                                return Ok(RowAction::Load(o.host.to_owned(), workload, model));
+                            }
+                            Ok(Action::LaneSwap { workload, lane, .. }) => {
+                                return match self.lane_preview.as_ref().filter(|p| p.key.host == m.host && p.key.workload == workload && p.key.lane == lane).map(|p| &p.state) {
+                                    Some(LanePreviewState::Ready(r)) if r.already_loaded => Err(format!("{} is already loaded", m.id)),
+                                    Some(LanePreviewState::Ready(_)) => Ok(RowAction::Confirm(m.host.to_string(), EngineWrite::LaneSwap {
+                                        workload, lane, unload: false })),
+                                    Some(LanePreviewState::Unavailable(why)) => Err(format!("swap preview unavailable: {why}")),
+                                    _ => Err("checking which lanes would unload…".into()),
+                                };
+                            }
+                            Ok(Action::VendorLoad { workload, model }) => {
+                                return Ok(RowAction::Confirm(m.host.to_string(), EngineWrite::Load { workload, model }));
+                            }
+                            Err(Refusal::LmStudioLoad) => {
+                                return Err("llmctl cannot load a model on LM Studio; LM Studio loads it on the first request".into());
+                            }
+                            _ => {}
                         }
-                        if let Some(o) = owner.filter(|o| !on_server || stopped(o.workload)) {
-                            return Ok(RowAction::Run(o.host.to_owned(), o.workload.name.clone(), o.stale));
-                        }
-                    }
-                    if let Some(o) = owner.filter(|_| kind == "llama_cpp_router" && m.state == "Available" && m.supports_load) {
-                        return Ok(RowAction::Load(o.host.to_owned(), o.workload.name.clone(), m.id.clone()));
-                    }
-                    let available = m.state == "Available";
-                    if let Some(o) = owner.filter(|_| kind == "llama_swap" && available) {
-                        return match self.lane_preview.as_ref().filter(|p| p.key.host == m.host && p.key.workload == o.workload.name && p.key.lane == m.id).map(|p| &p.state) {
-                            Some(LanePreviewState::Ready(r)) if r.already_loaded => Err(format!("{} is already loaded", m.id)),
-                            Some(LanePreviewState::Ready(_)) => Ok(RowAction::Confirm(m.host.to_string(), EngineWrite::LaneSwap {
-                                workload: o.workload.name.clone(), lane: m.id.clone(), unload: false })),
-                            Some(LanePreviewState::Unavailable(why)) => Err(format!("swap preview unavailable: {why}")),
-                            _ => Err("checking which lanes would unload…".into()),
-                        };
-                    }
-                    if let Some(o) = owner.filter(|_| kind == "ollama" && available && m.supports_load) {
-                        return Ok(RowAction::Confirm(m.host.to_string(), EngineWrite::Load { workload: o.workload.name.clone(), model: m.id.clone() }));
-                    }
-                    if kind == "lm_studio" && available {
-                        return Err("llmctl cannot load a model on LM Studio; LM Studio loads it on the first request".into());
                     }
                     Err(match (&m.evidence, m.state) {
                         (ModelEvidence::Preset { alias, missing: Some(why), .. }, _) => format!("preset {alias}: {why}"),
@@ -1656,26 +1667,19 @@ impl App {
                     None => (Err(not_running(&m.id, m.host)), Err(not_running(&m.id, m.host))),
                 };
                 let stop = match owner {
-                    Some(o) if kind == "llama_cpp_router" => write_guard(m.host, o.stale).and_then(|()| {
-                        if m.state == "Loaded" {
-                            Ok(RowAction::Unload(o.host.to_owned(), o.workload.name.clone(), m.id.clone()))
-                        } else {
-                            Err(not_running(&m.id, m.host))
+                    // A unit or preset row stops its service (the shared rule refuses a preset that does not serve).
+                    Some(o) if on_server => write_guard(m.host, o.stale).and_then(|()| match facts.as_ref().map(stop_action) {
+                        Some(Ok(Action::RouterLoad { workload, model, .. })) => Ok(RowAction::Unload(o.host.to_owned(), workload, model)),
+                        Some(Ok(Action::LaneSwap { workload, lane, unload })) => {
+                            Ok(RowAction::Confirm(m.host.to_string(), EngineWrite::LaneSwap { workload, lane, unload }))
                         }
-                    }),
-                    Some(o) if kind == "llama_swap" || (matches!(kind, "ollama" | "lm_studio") && m.supports_unload) => write_guard(m.host, o.stale).and_then(|()| {
-                        if m.state != "Loaded" {
-                            return Err(not_running(&m.id, m.host));
+                        Some(Ok(Action::VendorUnload { workload, model })) => {
+                            Ok(RowAction::Confirm(m.host.to_string(), EngineWrite::Unload { workload, model }))
                         }
-                        let (workload, id) = (o.workload.name.clone(), m.id.clone());
-                        Ok(RowAction::Confirm(m.host.to_string(), if kind == "llama_swap" {
-                            EngineWrite::LaneSwap { workload, lane: id, unload: true }
-                        } else {
-                            EngineWrite::Unload { workload, model: id }
-                        }))
-                    }),
-                    Some(o) if on_server => write_guard(m.host, o.stale).and_then(|()| {
-                        Err(format!("{} cannot unload one model yet; S stops the whole service", engine_label(kind)))
+                        Some(Err(Refusal::NoUnload)) => {
+                            Err(format!("{} cannot unload one model yet; S stops the whole service", engine_label(kind)))
+                        }
+                        _ => Err(not_running(&m.id, m.host)),
                     }),
                     _ => stop_service.clone(),
                 };
