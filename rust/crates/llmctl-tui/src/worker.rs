@@ -667,42 +667,17 @@ async fn logs_page(
 
 /// Read the IDs exposed by one multi-model service without changing its state.
 async fn service_models(api: Arc<dyn AgentApi>, name: &str, kind: &str, limit: Duration) -> Option<ModelList> {
-    let mut list = if kind == "llama_swap" {
+    if kind == "llama_swap" {
         let status = bounded(limit, api.lanes_status(name.to_owned())).await.ok()?;
-        let mut available = Vec::new();
-        let mut lane_engines = std::collections::BTreeMap::new();
-        for l in status.lanes {
-            if !l.engine_kind.is_empty() && l.engine_kind != "unknown" {
-                lane_engines.insert(l.id.clone(), l.engine_kind);
-            }
-            available.push(l.id);
-        }
-        let loaded = match available.first() {
-            Some(first) => bounded(limit, api.lanes_running(name.to_owned(), first.clone())).await.ok(),
+        let loaded = match status.lanes.first() {
+            Some(first) => bounded(limit, api.lanes_running(name.to_owned(), first.id.clone())).await.ok(),
             None => None,
         };
-        ModelList {
-            available,
-            loaded,
-            supports_load: true,
-            supports_unload: false,
-            lane_engines,
-        }
+        Some(ModelList::from_lanes(status, loaded))
     } else {
         let report = bounded(limit, api.engine_report(name.to_owned())).await.ok()?;
-        if report.state != "ready" { return None; }
-        ModelList {
-            available: report.servable,
-            loaded: report.loaded,
-            supports_load: report.supports_load,
-            supports_unload: report.supports_unload,
-            lane_engines: Default::default(),
-        }
-    };
-    list.available.extend(list.loaded.iter().flatten().cloned());
-    list.available.sort();
-    list.available.dedup();
-    Some(list)
+        ModelList::from_engine_report(report)
+    }
 }
 
 /// Read only one host's inventory for the selected engine. Catalog and presets

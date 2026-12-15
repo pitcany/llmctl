@@ -1,6 +1,8 @@
 //! Devices screen: device › engine › model. Each level lists the next one;
 //! model rows carry State and evidence.
 use super::*;
+pub use llmctl_client::resolve::{canonical_kind, engine_family, engine_kind, lane_family, model_server, ModelList};
+use llmctl_client::resolve::known_kind;
 
 #[derive(Debug, Clone, Default)]
 pub struct HostEngineInventory {
@@ -14,16 +16,6 @@ pub struct HostEngineInventory {
 #[derive(Debug, Clone, Default)]
 pub struct EngineInventory {
     pub hosts: BTreeMap<String, HostEngineInventory>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ModelList {
-    pub available: Vec<String>,
-    pub loaded: Option<Vec<String>>,
-    pub supports_load: bool,
-    pub supports_unload: bool,
-    /// For llama-swap lanes: optional underlying engine kind reported by the lane record.
-    pub lane_engines: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,59 +45,6 @@ pub struct LanePreview {
     pub observed_running: Option<Vec<String>>,
 }
 
-fn known_kind(kind: &str) -> Option<&str> {
-    (!matches!(
-        kind,
-        "" | "legacy" | "launchd" | "systemd" | "fake" | "fake_engine" | "unknown"
-    ))
-    .then_some(kind)
-}
-
-pub fn canonical_kind(kind: &str) -> &str {
-    match kind {
-        "lmstudio" | "lm-studio" => "lm_studio",
-        "llama-swap" => "llama_swap",
-        "llama.cpp" => "llama_cpp",
-        "llamacpp-router" | "llama.cpp router" => "llama_cpp_router",
-        _ => kind,
-    }
-}
-
-pub fn engine_kind(workload: &WorkloadView) -> &str {
-    workload
-        .engine_kind
-        .as_deref()
-        .and_then(known_kind)
-        .or_else(|| known_kind(&workload.engine))
-        .map(canonical_kind)
-        .unwrap_or_else(|| match workload.name.as_str() {
-            "llama-swap" => "llama_swap",
-            "ollama" => "ollama",
-            "lm-studio" => "lm_studio",
-            _ => "unspecified",
-        })
-}
-
-/// Devices groups services by engine family. Operations still use the service's own kind.
-pub fn engine_family(kind: &str) -> &str {
-    match kind {
-        "llama_cpp_router" => "llama_cpp",
-        "mtplx" | "mlx_vlm" | "mlx_serve" | "omlx" => "mlx",
-        _ => kind,
-    }
-}
-
-/// The engine a llama-swap lane lists under, from the kind the agent read off
-/// the lane's `cmd`. `None` is a forwarder: its model runs on another device
-/// and is listed there. A cmd the agent could not read stays under llama-swap.
-pub fn lane_family(kind: Option<&str>) -> Option<&str> {
-    match kind.and_then(known_kind).map(canonical_kind) {
-        Some("forwarder") => None,
-        Some(k) => Some(engine_family(k)),
-        None => Some("llama_swap"),
-    }
-}
-
 /// The name of an engine on the Devices screen. llama-swap is not an engine:
 /// under its name are only the lanes whose engine is not known.
 pub fn family_label(kind: &str) -> &str {
@@ -127,13 +66,6 @@ pub fn path_text(device: &str, engine: &str, model: &str, width: usize) -> Strin
     }
     let keep: String = engine.chars().take(room - 1).collect();
     format!("{device} › {keep}… › {model}")
-}
-
-pub fn model_server(kind: &str) -> bool {
-    matches!(
-        kind,
-        "ollama" | "lm_studio" | "llama_cpp_router" | "llama_swap"
-    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

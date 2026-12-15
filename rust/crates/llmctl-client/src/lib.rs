@@ -9,6 +9,7 @@ pub mod client;
 pub mod lease;
 pub mod llamacpp;
 pub mod oplock;
+pub mod resolve;
 pub mod wire;
 
 pub use client::{ClientError, ControlClient};

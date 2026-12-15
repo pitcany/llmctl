@@ -368,9 +368,7 @@ impl Unloaded {
 /// Ollama lists `name:latest` for a model asked for as `name`.
 pub(crate) fn same_model(protocol: EngineProtocol, listed: &str, model: &str) -> bool {
     listed == model
-        || (protocol == EngineProtocol::Ollama
-            && (listed.strip_suffix(":latest") == Some(model)
-                || model.strip_suffix(":latest") == Some(listed)))
+        || (protocol == EngineProtocol::Ollama && llmctl_client::resolve::ollama_tag_eq(listed, model))
 }
 
 /// Ask the engine to unload `model`, then confirm through the engine's own

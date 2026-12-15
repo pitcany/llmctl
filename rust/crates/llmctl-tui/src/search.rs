@@ -259,17 +259,7 @@ impl App {
     }
 }
 
-pub(crate) fn verified_model(w: &llmctl_client::wire::WorkloadView) -> Option<&str> {
-    if !w.observation_unknown
-        && w.process.eq_ignore_ascii_case("running")
-        && w.readiness.eq_ignore_ascii_case("ready")
-        && w.served_model_verified
-    {
-        w.served_model.as_deref()
-    } else {
-        None
-    }
-}
+pub(crate) use llmctl_client::resolve::verified_model;
 
 pub fn run_key(row: &RunRow<'_>) -> (String, bool, String) {
     match row {
