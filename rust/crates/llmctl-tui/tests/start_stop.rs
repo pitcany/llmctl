@@ -496,3 +496,119 @@ fn help_key_table_matches_what_each_key_does() {
         }
     }
 }
+
+/// Characterization (serve/unserve plan M0): `start` and `stop` of `row_actions`
+/// for each kind of model row and each state, pinned before the decisions move
+/// into `llmctl_client::resolve`. A change here is a behaviour change.
+#[test]
+fn model_row_start_and_stop_per_kind_and_state() {
+    use llmctl_tui::app::hosts::{EngineModelRow, LanePreview, LanePreviewKey, LanePreviewState, ModelEvidence};
+    use llmctl_tui::app::WorkloadRow;
+    let app = App::new(vec!["workstation".into()], false);
+    let svc = |name: &str, kind: &str, process: &str, serves: Option<&str>| {
+        let mut w = workload(name, process, if process == "Running" { "Ready" } else { "NotReady" }, "running", serves);
+        w.engine_kind = Some(kind.into());
+        w
+    };
+    let up = |name: &str, kind: &str| svc(name, kind, "Running", None);
+    let down = |name: &str, kind: &str| svc(name, kind, "Stopped", None);
+    // (label, workload, row state, preset alias, supports_load, supports_unload)
+    let cases: Vec<(&str, llmctl_client::wire::WorkloadView, &'static str, Option<&str>, bool, bool)> = vec![
+        ("vllm unit", down("vllm-engine", "vllm"), "Available", None, false, false),
+        ("vllm unit", svc("vllm-engine", "vllm", "Running", Some("m")), "Serving", None, false, false),
+        ("vllm unit", up("vllm-engine", "vllm"), "Unknown", None, false, false),
+        ("preset", down("vllm-engine", "vllm"), "Available", Some("p1"), false, false),
+        ("preset", up("vllm-engine", "vllm"), "Available", Some("p1"), false, false),
+        ("preset", svc("vllm-engine", "vllm", "Running", Some("m")), "Serving", Some("p1"), false, false),
+        ("preset", up("vllm-engine", "vllm"), "Unknown", Some("p1"), false, false),
+        ("llama_swap", up("llama-swap", "llama_swap"), "Available", None, true, false),
+        ("llama_swap", up("llama-swap", "llama_swap"), "Loaded", None, true, false),
+        ("llama_swap", up("llama-swap", "llama_swap"), "Unknown", None, true, false),
+        ("llama_swap", down("llama-swap", "llama_swap"), "Available", None, true, false),
+        ("router", up("router", "llama_cpp_router"), "Available", None, true, true),
+        ("router", up("router", "llama_cpp_router"), "Loaded", None, true, true),
+        ("router", up("router", "llama_cpp_router"), "Unknown", None, true, true),
+        ("router", down("router", "llama_cpp_router"), "Available", None, true, true),
+        ("ollama", up("ollama", "ollama"), "Available", None, true, true),
+        ("ollama", up("ollama", "ollama"), "Loaded", None, true, true),
+        ("ollama", up("ollama", "ollama"), "Unknown", None, true, true),
+        ("ollama", down("ollama", "ollama"), "Available", None, true, true),
+        ("ollama no-unload", up("ollama", "ollama"), "Loaded", None, true, false),
+        ("lm_studio", up("lm-studio", "lm_studio"), "Available", None, false, true),
+        ("lm_studio", up("lm-studio", "lm_studio"), "Loaded", None, false, true),
+        ("lm_studio", up("lm-studio", "lm_studio"), "Unknown", None, false, true),
+        ("lm_studio", down("lm-studio", "lm_studio"), "Available", None, false, true),
+    ];
+    let row = |w: &llmctl_client::wire::WorkloadView, state: &'static str, preset: Option<&str>, load: bool, unload: bool| {
+        let row = EngineModelRow {
+            host: "workstation",
+            id: "m".into(),
+            variant: preset.map(|a| format!("preset {a}")),
+            state,
+            state_detail: (state == "Unknown").then(|| "state unknown".into()),
+            owner: Some(WorkloadRow { host: "workstation", workload: w, stale: false }),
+            preset: preset.map(String::from),
+            evidence: match preset {
+                Some(a) => ModelEvidence::Preset { alias: a.into(), linked: true, missing: None },
+                None => ModelEvidence::Service,
+            },
+            lane_engine: None,
+            engine: "x".into(),
+            supports_load: load,
+            supports_unload: unload,
+            kind: llmctl_tui::kind::ModelKind::Chat,
+        };
+        let a = app.row_actions(&HostRow::Model(row));
+        format!("start={:?} stop={:?}", a.start, a.stop)
+    };
+    let mut got = Vec::new();
+    for (label, w, state, preset, load, unload) in &cases {
+        got.push(format!("{label} {state} {}: {}", w.process, row(w, state, *preset, *load, *unload)));
+    }
+    // The llama-swap start with a ready lane preview: the confirm box.
+    let mut app2 = App::new(vec!["workstation".into()], false);
+    let swap = up("llama-swap", "llama_swap");
+    app2.lane_preview = Some(LanePreview {
+        key: LanePreviewKey { host: "workstation".into(), workload: "llama-swap".into(), lane: "m".into(), generation: 0 },
+        state: LanePreviewState::Ready(llmctl_client::wire::LaneSwapResponse {
+            workload: "llama-swap".into(), lane: "m".into(), running: vec![], evicts: vec![], set: String::new(),
+            cost: 0, already_loaded: false, operation: None, replayed: false, unload: false, running_checked: None,
+        }),
+        offline: false,
+        observed_running: None,
+    });
+    let r = EngineModelRow {
+        host: "workstation", id: "m".into(), variant: None, state: "Available", state_detail: None,
+        owner: Some(WorkloadRow { host: "workstation", workload: &swap, stale: false }), preset: None,
+        evidence: ModelEvidence::Service, lane_engine: None, engine: "x".into(), supports_load: true,
+        supports_unload: false, kind: llmctl_tui::kind::ModelKind::Chat,
+    };
+    got.push(format!("llama_swap preview-ready: start={:?}", app2.row_actions(&HostRow::Model(r)).start));
+    let got = got.join("\n");
+    let want = r#"vllm unit Available Stopped: start=Ok(Run("workstation", "vllm-engine", false)) stop=Err("vllm-engine does not run on workstation; nothing to stop")
+vllm unit Serving Running: start=Err("m already runs on workstation") stop=Ok(Stop("workstation", "vllm-engine", false))
+vllm unit Unknown Running: start=Err("state unknown; press r") stop=Ok(Stop("workstation", "vllm-engine", false))
+preset Available Stopped: start=Ok(PresetRun("workstation", "p1", false)) stop=Err("vllm-engine does not run on workstation; nothing to stop")
+preset Available Running: start=Ok(PresetRun("workstation", "p1", false)) stop=Ok(Stop("workstation", "vllm-engine", false))
+preset Serving Running: start=Err("m already runs on workstation") stop=Ok(Stop("workstation", "vllm-engine", false))
+preset Unknown Running: start=Err("state unknown; press r") stop=Ok(Stop("workstation", "vllm-engine", false))
+llama_swap Available Running: start=Err("checking which lanes would unload…") stop=Err("m does not run on workstation; nothing to stop")
+llama_swap Loaded Running: start=Err("m already runs on workstation") stop=Ok(Confirm("workstation", LaneSwap { workload: "llama-swap", lane: "m", unload: true }))
+llama_swap Unknown Running: start=Err("state unknown; press r") stop=Err("m does not run on workstation; nothing to stop")
+llama_swap Available Stopped: start=Ok(Run("workstation", "llama-swap", false)) stop=Err("m does not run on workstation; nothing to stop")
+router Available Running: start=Ok(Load("workstation", "router", "m")) stop=Err("m does not run on workstation; nothing to stop")
+router Loaded Running: start=Err("m already runs on workstation") stop=Ok(Unload("workstation", "router", "m"))
+router Unknown Running: start=Err("state unknown; press r") stop=Err("m does not run on workstation; nothing to stop")
+router Available Stopped: start=Ok(Run("workstation", "router", false)) stop=Err("m does not run on workstation; nothing to stop")
+ollama Available Running: start=Ok(Confirm("workstation", Load { workload: "ollama", model: "m" })) stop=Err("m does not run on workstation; nothing to stop")
+ollama Loaded Running: start=Err("m already runs on workstation") stop=Ok(Confirm("workstation", Unload { workload: "ollama", model: "m" }))
+ollama Unknown Running: start=Err("state unknown; press r") stop=Err("m does not run on workstation; nothing to stop")
+ollama Available Stopped: start=Ok(Run("workstation", "ollama", false)) stop=Err("m does not run on workstation; nothing to stop")
+ollama no-unload Loaded Running: start=Err("m already runs on workstation") stop=Err("Ollama cannot unload one model yet; S stops the whole service")
+lm_studio Available Running: start=Err("llmctl cannot load a model on LM Studio; LM Studio loads it on the first request") stop=Err("m does not run on workstation; nothing to stop")
+lm_studio Loaded Running: start=Err("m already runs on workstation") stop=Ok(Confirm("workstation", Unload { workload: "lm-studio", model: "m" }))
+lm_studio Unknown Running: start=Err("state unknown; press r") stop=Err("m does not run on workstation; nothing to stop")
+lm_studio Available Stopped: start=Ok(Run("workstation", "lm-studio", false)) stop=Err("m does not run on workstation; nothing to stop")
+llama_swap preview-ready: start=Ok(Confirm("workstation", LaneSwap { workload: "llama-swap", lane: "m", unload: false }))"#;
+    assert_eq!(got, want, "\n{got}");
+}
