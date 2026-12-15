@@ -1760,6 +1760,10 @@ impl App {
                     if !r.set.is_empty() {
                         lines.push(format!("Set {} · cost {}", r.set, r.cost));
                     }
+                    if !r.evicts.is_empty() {
+                        let keeps: String = r.evicts.iter().map(|e| format!(" --keep {e}")).collect();
+                        lines.push(format!("To keep them loaded: llmctl --host {host} serve {lane}{keeps}"));
+                    }
                 }
                 ("Load lane", lines)
             }

@@ -323,6 +323,7 @@ async fn enter_loads_a_lane_after_a_confirm_showing_the_checked_eviction_and_s_s
     let frame = screen_text(&r);
     assert!(frame.contains("Load lane qwen27b-m5 on llama-swap (m5)?"), "{frame}");
     assert!(frame.contains(&format!("Would unload: {}", expected.evicts.join(", "))), "{frame}");
+    assert!(frame.contains("To keep them loaded: llmctl --host m5 serve qwen27b-m5 --keep"), "{frame}");
     assert_eq!(writes(&mac), 0);
     r.step(code(KeyCode::Esc)).unwrap();
     assert_eq!(writes(&mac), 0);
