@@ -334,6 +334,10 @@ async fn enter_loads_a_lane_after_a_confirm_showing_the_checked_eviction_and_s_s
     r.step(Some(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE))).unwrap();
     settle(&mut r, T, "keep refused", |r| r.app.message.as_deref().is_some_and(|m| m.starts_with("keep refused"))).await;
     assert!(r.app.message.as_deref().unwrap().contains("eviction cost of qwen35b-m5"), "{:?}", r.app.message);
+    // The footer wraps the refusal: its fix shows on screen at 100 columns.
+    r.step(None).unwrap();
+    let frame = screen_text(&r).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(frame.contains("llmctl lanes matrix"), "{frame}");
     assert_eq!(writes(&mac), 0);
     // With qwen35b-m5 dearer to evict, the keep set wins: the plan shows it.
     {

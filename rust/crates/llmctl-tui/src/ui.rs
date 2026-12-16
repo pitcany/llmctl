@@ -25,9 +25,11 @@ pub fn draw(f: &mut Frame, app: &App) {
         return;
     }
     let area = f.area();
+    // The message wraps (a refusal names its fix at the end); at most 4 lines.
+    let msg_rows = app.message.as_deref().map_or(1, |m| m.chars().count().div_ceil(area.width.max(1) as usize).clamp(1, 4)) as u16;
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(2)])
+        .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(msg_rows + 1)])
         .split(area);
     draw_tabs(f, app, rows[0]);
     match app.screen {
@@ -224,8 +226,10 @@ fn screen_hints(app: &App) -> &'static str {
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let hints = action_hints(app);
     let msg = app.message.clone().unwrap_or_default();
-    let lines = vec![Line::from(Span::styled(msg, BOLD)), Line::from(Span::styled(hints, DIM))];
-    f.render_widget(Paragraph::new(lines), area);
+    let hint_row = Rect { y: area.bottom().saturating_sub(1), height: area.height.min(1), ..area };
+    let msg_area = Rect { height: area.height.saturating_sub(1), ..area };
+    f.render_widget(Paragraph::new(Line::from(Span::styled(msg, BOLD))).wrap(Wrap { trim: false }), msg_area);
+    f.render_widget(Paragraph::new(Line::from(Span::styled(hints, DIM))), hint_row);
 }
 
 fn boxed(title: String) -> Block<'static> {
