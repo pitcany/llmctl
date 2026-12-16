@@ -16,7 +16,7 @@ use llmctl_client::wire::{
     AcquireSelectedRequest, AcquireSelectedResponse, HfGgufListRequest, HfGgufListResponse, StoresResponse,
     AdmitRequest, AdmitResponse, AuditResponse, EngineReport, HealthResponse, LaneLogsRequest,
     LaneLogsResponse, LaneMemoryRequest, LaneMemoryResponse, LaneStatusResponse,
-    LaneSwapRequest, LaneSwapResponse, LoadRequest, UnloadRequest, LogsRequest, LogsResponse, OperationListResponse,
+    LaneEditRequest, LanePlanResponse, LaneSwapRequest, LaneSwapResponse, LoadRequest, UnloadRequest, LogsRequest, LogsResponse, OperationListResponse,
     MemoryResponse, OperationView, PlanRequest, PlanResponse, StatusResponse, VramResponse,
     WorkloadMetricsResponse, PROTOCOL_VERSION,
 };
@@ -135,6 +135,10 @@ pub trait AgentApi: Send + Sync {
     fn lanes_swap_preview(&self, workload: String, lane: String) -> BoxFut<'_, LaneSwapResponse>;
     /// Load or stop one llama-swap lane for real (`dry_run=false`, keyed).
     fn lanes_swap(&self, req: LaneSwapRequest) -> BoxFut<'_, LaneSwapResponse>;
+    /// Plan a lane-records edit (`lanes matrix …` without `--confirm`): writes nothing.
+    fn lanes_plan(&self, req: LaneEditRequest) -> BoxFut<'_, LanePlanResponse>;
+    /// Write a planned lane-records edit; `req.confirm` carries the plan digest.
+    fn lanes_apply(&self, req: LaneEditRequest) -> BoxFut<'_, AdmitResponse>;
     /// Engine-level load of one model (`/v1/loads`): Ollama.
     fn load(&self, req: LoadRequest) -> BoxFut<'_, AdmitResponse>;
     /// Engine-level unload of one model (`/v1/unloads`): Ollama, LM Studio.
@@ -268,6 +272,12 @@ impl AgentApi for ClientApi {
     fn lanes_swap(&self, req: LaneSwapRequest) -> BoxFut<'_, LaneSwapResponse> {
         Box::pin(async move { self.0.lanes_swap(&req).await.map_err(ApiErr::from) })
     }
+    fn lanes_plan(&self, req: LaneEditRequest) -> BoxFut<'_, LanePlanResponse> {
+        Box::pin(async move { self.0.lanes_plan(&req).await.map_err(ApiErr::from) })
+    }
+    fn lanes_apply(&self, req: LaneEditRequest) -> BoxFut<'_, AdmitResponse> {
+        Box::pin(async move { self.0.lanes_apply(&req).await.map_err(ApiErr::from) })
+    }
     fn load(&self, req: LoadRequest) -> BoxFut<'_, AdmitResponse> {
         Box::pin(async move { self.0.load(&req).await.map_err(ApiErr::from) })
     }
@@ -358,6 +368,8 @@ impl AgentApi for Unreachable {
         lanes_running(workload: String, lane: String) -> Vec<String>;
         lanes_swap_preview(workload: String, lane: String) -> LaneSwapResponse;
         lanes_swap(req: LaneSwapRequest) -> LaneSwapResponse;
+        lanes_plan(req: LaneEditRequest) -> LanePlanResponse;
+        lanes_apply(req: LaneEditRequest) -> AdmitResponse;
         load(req: LoadRequest) -> AdmitResponse;
         unload(req: UnloadRequest) -> AdmitResponse;
         engine_report(workload: String) -> EngineReport;

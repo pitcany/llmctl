@@ -263,6 +263,10 @@ impl Worker {
                 .await;
             }
             Request::EngineWrite { attempt, host, write } => self.engine_write(attempt, host, write).await,
+            Request::KeepPlan { attempt, host, workload, lane, keep } => {
+                let result = self.keep_plan(&host, workload, lane, keep).await;
+                self.send(Msg::KeepPlanned { attempt, host, result });
+            }
             Request::Unload { attempt, host, workload, model, unload, dry_run } => {
                 self.unload(attempt, host, workload, model, unload, dry_run).await;
             }

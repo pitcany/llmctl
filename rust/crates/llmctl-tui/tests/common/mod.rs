@@ -17,7 +17,7 @@ use llmctl_client::wire::{
     AcquireSelectedRequest, AcquireSelectedResponse, HfGgufListResponse, StoresResponse, StoreView,
     AdmitRequest, AdmitResponse, AuditFinding, AuditResponse, EngineReport, GpuOccupantView,
     GpuView, HealthResponse, LaneLogsRequest, LaneLogsResponse, LaneMemoryResponse,
-    LaneStatusResponse, LaneSummary, LaneSwapRequest, LaneSwapResponse, LoadRequest, UnloadRequest, LogEntry, LogSource, LogsRequest,
+    LaneEditRequest, LanePlanResponse, LaneStatusResponse, LaneSummary, LaneSwapRequest, LaneSwapResponse, LoadRequest, UnloadRequest, LogEntry, LogSource, LogsRequest,
     LogsResponse, OpStatus, OperationListResponse, OperationView, PhaseStatus, PhaseView,
     PlanRequest, PlanResponse, StatusResponse, VramRecordView, VramResponse,
     WorkloadMetricsResponse, WorkloadView,
@@ -475,7 +475,7 @@ impl AgentApi for Fake {
                     validation: vec![],
                     updated_at: t0(),
                     memory: vec![],
-                    matrix: None,
+                    matrix: self.lane_preview_config.lock().unwrap().as_ref().and_then(|c| c.matrix.clone()),
                 }),
                 _ => Err(ApiErr::api("lanes_refused", format!("{workload} has no lane records"))),
             }
@@ -509,6 +509,21 @@ impl AgentApi for Fake {
             self.ops.lock().unwrap().push(op.clone());
             Ok(LaneSwapResponse { workload: req.workload, lane: req.lane, running, evicts: vec![], set: String::new(), cost: 0,
                 already_loaded: false, operation: Some(op), replayed: false, unload: req.unload, running_checked: Some(true) })
+        })
+    }
+    fn lanes_plan(&self, req: LaneEditRequest) -> BoxFut<'_, LanePlanResponse> {
+        fake!(self, format!("lanes-plan {} edits={}", req.workload, req.edits.len()), {
+            let running = self.lanes.lock().unwrap().clone().map(|l| l.running).unwrap_or_default();
+            Ok(LanePlanResponse { workload: req.workload, summary: "matrix set keep_fake".into(), changes: vec![],
+                validation: vec![], reload_restarts: running, reload_preloads: vec![], warnings: vec![],
+                plan_digest: "sha256:plan".into(), bytes_changed: true })
+        })
+    }
+    fn lanes_apply(&self, req: LaneEditRequest) -> BoxFut<'_, AdmitResponse> {
+        fake!(self, format!("lanes-apply {} confirm={}", req.workload, req.confirm.as_deref().unwrap_or("-")), {
+            let op = op("matrix-1", OpKind::LaneSwap, &req.workload, OpStatus::Executing, &[("write", PhaseStatus::Pending)]);
+            self.ops.lock().unwrap().push(op.clone());
+            Ok(AdmitResponse { operation: op, replayed: false })
         })
     }
     fn load(&self, req: LoadRequest) -> BoxFut<'_, AdmitResponse> {

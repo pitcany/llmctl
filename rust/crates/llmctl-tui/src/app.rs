@@ -119,6 +119,10 @@ impl Screen {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineWrite {
     LaneSwap { workload: String, lane: String, unload: bool },
+    /// Load `lane` and keep `keep` beside it: first write `edits` (the
+    /// matrix set, with plan `digest`) when there are any, then load the
+    /// kept lanes, then `lane` (`serve LANE --keep …`).
+    LaneKeep { workload: String, lane: String, keep: Vec<String>, edits: Vec<llmctl_core::matrix_edit::MatrixEdit>, digest: Option<String> },
     Load { workload: String, model: String },
     Unload { workload: String, model: String },
 }
@@ -126,14 +130,17 @@ pub enum EngineWrite {
 impl EngineWrite {
     pub fn kind(&self) -> OpKind {
         match self {
-            EngineWrite::LaneSwap { .. } => OpKind::LaneSwap,
+            EngineWrite::LaneSwap { .. } | EngineWrite::LaneKeep { .. } => OpKind::LaneSwap,
             EngineWrite::Load { .. } => OpKind::Load,
             EngineWrite::Unload { .. } => OpKind::Unload,
         }
     }
     pub fn workload(&self) -> &str {
         match self {
-            EngineWrite::LaneSwap { workload, .. } | EngineWrite::Load { workload, .. } | EngineWrite::Unload { workload, .. } => workload,
+            EngineWrite::LaneSwap { workload, .. }
+            | EngineWrite::LaneKeep { workload, .. }
+            | EngineWrite::Load { workload, .. }
+            | EngineWrite::Unload { workload, .. } => workload,
         }
     }
     pub fn unloads(&self) -> bool {
@@ -165,6 +172,8 @@ pub enum Request {
     Download { attempt: u64, host: String, action: download::DownloadRequest },
     /// One keyed engine write confirmed in a y/n box: lane swap/stop, Ollama load, unload.
     EngineWrite { attempt: u64, host: String, write: EngineWrite },
+    /// Plan `serve LANE --keep …` (read-only): which matrix set to add, if any.
+    KeepPlan { attempt: u64, host: String, workload: String, lane: String, keep: Vec<String> },
     /// A router model operation: load (`unload: false`) or unload one model.
     Unload { attempt: u64, host: String, workload: String, model: String, unload: bool, dry_run: bool },
     EngineModels {
@@ -290,6 +299,8 @@ pub enum Msg {
     Download { attempt: u64, result: download::DownloadReply },
     UnloadPlanned { attempt: u64, result: Result<llmctl_client::llamacpp::RouterLoadResponse, ApiErr> },
     UnloadSkipped { attempt: u64, reason: String },
+    /// The keep plan: the y/n lines and the write, or why it cannot be done.
+    KeepPlanned { attempt: u64, host: String, result: Result<(Vec<String>, EngineWrite), ApiErr> },
     EngineModels { generation: u64, kind: String, inventory: hosts::EngineInventory },
     LaneSwapPreview {
         generation: u64,
@@ -1626,6 +1637,28 @@ impl App {
                 self.message = Some(format!("{host}: read-only or offline; nothing was sent"));
                 Vec::new()
             }
+            Some(Modal::Confirm { on_yes: Request::EngineWrite { ref host, .. }, .. })
+                if key.code == KeyCode::Char('k') && (self.read_only || self.host_stale(host)) =>
+            {
+                self.message = Some(format!("{host}: read-only or offline; nothing was sent"));
+                Vec::new()
+            }
+            Some(Modal::Confirm { on_yes: Request::EngineWrite { attempt, host, write: EngineWrite::LaneSwap { workload, lane, unload: false } }, .. })
+                if key.code == KeyCode::Char('k') =>
+            {
+                let keep: Vec<String> = match self.lane_preview.as_ref().map(|p| &p.state) {
+                    Some(hosts::LanePreviewState::Ready(r)) if r.lane == lane && r.workload == workload => r.evicts.clone(),
+                    _ => Vec::new(),
+                };
+                if keep.is_empty() {
+                    self.message = Some(format!("{lane}: loading it unloads nothing; nothing to keep"));
+                    return Vec::new();
+                }
+                let _ = attempt;
+                self.last_admit_attempt += 1;
+                self.message = Some(format!("planning: load {lane} and keep {}…", keep.join(", ")));
+                vec![Request::KeepPlan { attempt: self.last_admit_attempt, host, workload, lane, keep }]
+            }
             Some(Modal::Confirm { on_yes: Request::EngineWrite { attempt, host, write }, .. }) if yes => {
                 self.modal = Some(Modal::Progress { attempt, host: host.clone(), kind: write.kind(),
                     workload: write.workload().to_owned(), alias: None, profile: None, state: Progress::Admitting });
@@ -2135,6 +2168,22 @@ impl App {
             Msg::UnloadPlanned { attempt, result } => {
                 if let Some(Modal::Unload { attempt: shown, plan, .. }) = &mut self.modal {
                     if *shown == attempt { *plan = Some(result); }
+                }
+                Vec::new()
+            }
+            Msg::KeepPlanned { attempt, host, result } => {
+                if attempt != self.last_admit_attempt {
+                    return Vec::new();
+                }
+                match result {
+                    Ok((lines, write)) => {
+                        self.modal = Some(Modal::Confirm {
+                            title: "Load and keep".into(),
+                            lines,
+                            on_yes: Request::EngineWrite { attempt, host, write },
+                        });
+                    }
+                    Err(e) => self.message = Some(format!("keep refused: {e}")),
                 }
                 Vec::new()
             }

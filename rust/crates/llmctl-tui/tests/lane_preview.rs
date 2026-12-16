@@ -323,10 +323,43 @@ async fn enter_loads_a_lane_after_a_confirm_showing_the_checked_eviction_and_s_s
     let frame = screen_text(&r);
     assert!(frame.contains("Load lane qwen27b-m5 on llama-swap (m5)?"), "{frame}");
     assert!(frame.contains(&format!("Would unload: {}", expected.evicts.join(", "))), "{frame}");
-    assert!(frame.contains("To keep them (checked against the memory budget): llmctl --host m5 serve"), "{frame}");
+    assert!(frame.contains("k: keep them loaded instead"), "{frame}");
     assert_eq!(writes(&mac), 0);
     r.step(code(KeyCode::Esc)).unwrap();
     assert_eq!(writes(&mac), 0);
+
+    // k plans the keep (read-only). Here set `single` ties and comes first:
+    // refused, the eviction cost named; nothing written.
+    r.step(code(KeyCode::Enter)).unwrap();
+    r.step(Some(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE))).unwrap();
+    settle(&mut r, T, "keep refused", |r| r.app.message.as_deref().is_some_and(|m| m.starts_with("keep refused"))).await;
+    assert!(r.app.message.as_deref().unwrap().contains("eviction cost of qwen35b-m5"), "{:?}", r.app.message);
+    assert_eq!(writes(&mac), 0);
+    // With qwen35b-m5 dearer to evict, the keep set wins: the plan shows it.
+    {
+        let mut cfg = mac.lane_preview_config.lock().unwrap();
+        let edit = llmctl_core::matrix_edit::MatrixEdit::SetEvictCost { var: "q35".into(), cost: Some(500) };
+        llmctl_core::matrix_edit::apply(cfg.as_mut().unwrap(), &edit).unwrap();
+    }
+    r.step(code(KeyCode::Enter)).unwrap();
+    r.step(Some(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE))).unwrap();
+    settle(&mut r, T, "keep planned", |r| matches!(&r.app.modal, Some(llmctl_tui::app::Modal::Confirm { title, .. }) if title == "Load and keep")).await;
+    let frame = screen_text(&r);
+    assert!(frame.contains("Adds matrix set keep_fake.") && frame.contains("The reload stops every running lane"), "{frame}");
+    assert!(mac.calls().iter().any(|c| c == "lanes-plan llama-swap edits=1"), "{:?}", mac.calls());
+    assert_eq!(writes(&mac), 0);
+    assert!(!mac.calls().iter().any(|c| c.starts_with("lanes-apply")));
+    // y writes the set with the plan digest, then loads the lane.
+    r.step(Some(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))).unwrap();
+    let m2 = mac.clone();
+    settle(&mut r, T, "keep loaded", move |_| m2.calls().iter().any(|c| c.starts_with("lanes-swap llama-swap qwen27b-m5 dry_run=false"))).await;
+    let calls = mac.calls();
+    let apply = calls.iter().position(|c| c == "lanes-apply llama-swap confirm=sha256:plan").expect("set written");
+    let swap = calls.iter().position(|c| c.starts_with("lanes-swap llama-swap qwen27b-m5 dry_run=false")).unwrap();
+    assert!(apply < swap, "{calls:?}");
+    r.step(code(KeyCode::Esc)).unwrap();
+    mac.ops.lock().unwrap().clear();
+    mac.calls.lock().unwrap().clear();
 
     // y sends exactly one keyed, non-dry swap.
     r.step(code(KeyCode::Enter)).unwrap();

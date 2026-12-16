@@ -1761,14 +1761,15 @@ impl App {
                         lines.push(format!("Set {} · cost {}", r.set, r.cost));
                     }
                     if !r.evicts.is_empty() {
-                        let keeps: String = r.evicts.iter().map(|e| format!(" --keep {e}")).collect();
-                        let local = self.hosts.iter().any(|h| h.name == host && h.local);
-                        let flag = if local { String::new() } else { format!("--host {host} ") };
-                        lines.push(format!("To keep them (checked against the memory budget): llmctl {flag}serve {lane}{keeps}"));
+                        lines.push("k: keep them loaded instead (plans a matrix set if needed; memory budget checked)".into());
                     }
                 }
                 ("Load lane", lines)
             }
+            EngineWrite::LaneKeep { workload, lane, keep, .. } => (
+                "Load and keep",
+                vec![format!("Load {lane} on {workload} ({host}) and keep {}?", keep.join(", "))],
+            ),
             EngineWrite::LaneSwap { workload, lane, unload: true } => (
                 "Stop lane",
                 vec![format!("Stop lane {lane} on {workload} ({host})?"), "Other lanes keep running.".into()],
