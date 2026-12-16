@@ -375,7 +375,8 @@ pub fn infer_lane_kind(lane: &Lane, macros: &[(String, String)]) -> EngineKind {
         EngineKind::MlxServe
     } else if t.contains("mtplx") {
         EngineKind::Mtplx
-    } else if t.contains("llama-server") {
+    } else if t.contains("llama-server") || t.contains("glm-split-serve") {
+        // glm-split-serve: the two-Mac script that runs llama-server over RPC.
         EngineKind::LlamaCpp
     } else if t.contains("ds4-server") || t.contains("/ds4") || t.contains("ds41") {
         EngineKind::Ds4

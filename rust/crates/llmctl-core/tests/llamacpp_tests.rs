@@ -358,6 +358,12 @@ fn a_mac_lane_renders_llama_server_with_one_model() {
     ))
     .unwrap();
     assert_eq!(cfg.lanes[0].engine_kind, EngineKind::LlamaCpp);
+    // The two-Mac lanes run llama-server through a script.
+    let split = llmctl_core::swap::import(
+        "models:\n  glm53-m5m1:\n    cmd: /bin/bash /Users/y/tb-lab/bin/glm-split-serve ${PORT}\n    proxy: http://127.0.0.1:${PORT}\n",
+    )
+    .unwrap();
+    assert_eq!(split.lanes[0].engine_kind, EngineKind::LlamaCpp);
 
     let bad = LlamaLane {
         binary_macro: "llama cpp".into(),
