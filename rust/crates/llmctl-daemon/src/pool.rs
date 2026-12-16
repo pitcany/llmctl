@@ -376,32 +376,39 @@ pub(crate) async fn held(
 }
 
 /// The holder of memory macOS reports in use that no llmctl workload
-/// holds (a server started by hand): what llmctl thinks is free, less the
-/// room macOS can give now. `None` under 1 GiB (noise) or when a figure is
-/// missing.
+/// holds (open apps, the system past its reserve, a server started by
+/// hand): what llmctl thinks is free, less the room macOS can give now.
+/// `None` under 1 GiB (noise) or when a figure is missing.
 pub fn outside_holder(budget: Option<u64>, holders: &[Holder], room_gib: Option<f64>) -> Option<Holder> {
     let outside = (budget? as f64 - held_sum(holders)?) - room_gib?;
     (outside >= 1.0).then(|| Holder {
         id: llmctl_client::wire::OUTSIDE_HOLDER.into(),
         gib: Some(outside),
-        way_out: "memory in use that no llmctl workload holds (a process started by hand?): \
-                  find it with `top -o mem`, stop it, or wait for it to end"
+        way_out: "memory that llmctl does not run holds (open apps, the system, or a process \
+                  started by hand): `top -o mem` lists them; quit one or wait for it to end"
             .into(),
     })
 }
 
-/// The room macOS can give a model now, GiB: reclaimable pages (free,
-/// inactive, speculative, purgeable), capped by the GPU wired limit less
-/// what is wired (Metal memory is wired). `None` when vm_stat is unreadable.
-pub fn mac_room_gib(vm_stat: &str, wired_limit_mb: Option<u64>) -> Option<f64> {
+/// The room macOS can give a model now, GiB: physical memory less what
+/// cannot be reclaimed (wired, anonymous, the compressor), so file cache
+/// counts as room even while macOS lists it active; capped by the GPU wired
+/// limit less what is wired (Metal memory is wired). Without `memsize`, the
+/// free, inactive, speculative and purgeable pages. `None` when vm_stat is
+/// unreadable.
+pub fn mac_room_gib(vm_stat: &str, wired_limit_mb: Option<u64>, memsize: Option<u64>) -> Option<f64> {
     let page: f64 = vm_stat.split("page size of ").nth(1)?.split_whitespace().next()?.parse().ok()?;
     let pages = |key: &str| -> Option<f64> {
         let line = vm_stat.lines().find(|l| l.trim_start().starts_with(key))?;
         line.rsplit(':').next()?.trim().trim_end_matches('.').parse().ok()
     };
     let gib = |p: f64| p * page / (1u64 << 30) as f64;
-    let reclaimable = gib(pages("Pages free:")? + pages("Pages inactive:")? + pages("Pages speculative:")? + pages("Pages purgeable:").unwrap_or(0.0));
     let wired = gib(pages("Pages wired down:")?);
+    let unreclaimable = pages("Anonymous pages:").map(|a| gib(a + pages("Pages occupied by compressor:").unwrap_or(0.0)));
+    let reclaimable = match (memsize, unreclaimable) {
+        (Some(m), Some(u)) => (m as f64 / (1u64 << 30) as f64 - wired - u).max(0.0),
+        _ => gib(pages("Pages free:")? + pages("Pages inactive:")? + pages("Pages speculative:")? + pages("Pages purgeable:").unwrap_or(0.0)),
+    };
     Some(match wired_limit_mb.filter(|m| *m > 0) {
         Some(limit) => reclaimable.min((limit as f64 / 1024.0 - wired).max(0.0)),
         None => reclaimable,
@@ -422,8 +429,8 @@ async fn mac_room(inv: &HostInventory) -> Option<f64> {
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
     };
     let vm = run("/usr/bin/vm_stat", &[]).await?;
-    let limit = run("/usr/sbin/sysctl", &["-n", "iogpu.wired_limit_mb"]).await.and_then(|t| t.trim().parse().ok());
-    mac_room_gib(&vm, limit)
+    let sysctl = |name: &'static [&'static str]| async move { run("/usr/sbin/sysctl", name).await.and_then(|t| t.trim().parse().ok()) };
+    mac_room_gib(&vm, sysctl(&["-n", "iogpu.wired_limit_mb"]).await, sysctl(&["-n", "hw.memsize"]).await)
 }
 
 #[cfg(test)]
@@ -438,11 +445,11 @@ mod tests {
                   Pages speculative:                             50578.\nPages throttled:                                   0.\n\
                   Pages wired down:                            6876739.\nPages purgeable:                                 977.\n";
         let reclaimable = (70144.0 + 1357809.0 + 50578.0 + 977.0) * 16384.0 / (1u64 << 30) as f64;
-        assert!((mac_room_gib(vm, None).unwrap() - reclaimable).abs() < 1e-9);
+        assert!((mac_room_gib(vm, None, None).unwrap() - reclaimable).abs() < 1e-9);
         // The wired limit binds: 115 GiB less 104.9 wired.
-        let room = mac_room_gib(vm, Some(117760)).unwrap();
+        let room = mac_room_gib(vm, Some(117760), None).unwrap();
         assert!((room - (115.0 - 6876739.0 * 16384.0 / (1u64 << 30) as f64)).abs() < 1e-9 && room < 11.0, "{room}");
-        assert_eq!(mac_room_gib("no header", None), None);
+        assert_eq!(mac_room_gib("no header", None, None), None);
         let h = outside_holder(Some(104), &[], Some(room)).unwrap();
         assert_eq!(h.id, "outside llmctl");
         assert!(h.gib.unwrap() > 93.0, "{h:?}");
@@ -453,6 +460,28 @@ mod tests {
         assert_eq!(outside_holder(Some(104), &[lane.clone()], Some(84.5)), None);
         assert_eq!(outside_holder(Some(104), &[lane], None), None);
         assert_eq!(outside_holder(None, &[], Some(1.0)), None);
+    }
+
+    #[test]
+    fn file_cache_macos_lists_active_is_room() {
+        // m5, 2026-12-16 20:52Z: no lane, DeepSeek's weights just read. Free +
+        // inactive alone said 95.5 GiB (a 9 GiB holder); 34 GiB were active,
+        // most of it file cache. Unreclaimable: 6.3 wired + 23.3 anonymous + 0.5.
+        let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                                  1373626.\n\
+                  Pages active:                                2231956.\nPages inactive:                              4859758.\n\
+                  Pages speculative:                             13877.\nPages wired down:                             413360.\n\
+                  Pages purgeable:                               26663.\nFile-backed pages:                           5578537.\n\
+                  Anonymous pages:                             1527054.\nPages occupied by compressor:                  35863.\n";
+        let room = mac_room_gib(vm, Some(117760), Some(128 << 30)).unwrap();
+        let expect = 128.0 - (413360.0 + 1527054.0 + 35863.0) * 16384.0 / (1u64 << 30) as f64;
+        assert!((room - expect).abs() < 1e-9 && room > 97.0, "{room}");
+        // The 24 GiB the budget leaves the system was 6 GiB short: apps, not cache.
+        let h = outside_holder(Some(104), &[], Some(room)).unwrap();
+        assert!(h.gib.unwrap() < 7.0 && h.way_out.contains("open apps"), "{h:?}");
+        // A 20 GiB process started by hand is anonymous: it shows.
+        let more = vm.replace("1527054", &(1527054 + 20 * 65536).to_string());
+        let h = outside_holder(Some(104), &[], mac_room_gib(&more, Some(117760), Some(128 << 30))).unwrap();
+        assert!(h.gib.unwrap() > 25.0, "{h:?}");
     }
 
     #[test]
