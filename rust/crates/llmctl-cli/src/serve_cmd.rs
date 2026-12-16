@@ -314,6 +314,7 @@ async fn keep_then_swap(
                 Ok(after) => println!("  then serve loads {}, then {lane}, which evicts: {}", keep.join(", "), list(&after.evicts)),
                 Err(e) => println!("  WARNING: after the reload's preloads: {e}"),
             }
+            super::warn_outside(client).await;
             if !args.dry_run {
                 let host = cli.host.as_deref().map(|h| format!("--host {h} ")).unwrap_or_default();
                 let keeps: String = args.keep.iter().map(|k| format!(" --keep {k}")).collect();

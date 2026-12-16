@@ -106,6 +106,9 @@ impl Worker {
             Ok(after) => lines.push(format!("Then loads {}, then {lane}; unloads: {}.", keep.join(", "), list(&after.evicts))),
             Err(e) => lines.push(format!("Warning after the reload: {e}")),
         }
+        if let Some(g) = bounded(self.timeout, api.memory()).await.ok().and_then(|m| m.outside_gib()) {
+            lines.push(format!("Warning: {g:.0}G of memory is in use outside llmctl: a load may fail."));
+        }
         let write = EngineWrite::LaneKeep { workload, lane, keep, edits: plan.edits, digest: Some(p.plan_digest) };
         Ok((lines, write))
     }

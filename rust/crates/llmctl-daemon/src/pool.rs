@@ -362,12 +362,98 @@ pub(crate) async fn held(
     let mut readings: Vec<(usize, String, Reading)> = set.join_all().await;
     readings.sort_by_key(|r| r.0);
     let readings: Vec<(String, Reading)> = readings.into_iter().map(|(_, n, r)| (n, r)).collect();
-    assemble(&readings, target)
+    let mut out = assemble(&readings, target);
+    // A run of a workload that already runs: its memory is in use but not
+    // read above, so the outside figure would count it twice.
+    let rerun = target.1.is_empty()
+        && observations.iter().any(|o| o.workload.as_str() == target.0 && o.process == llmctl_core::ProcessState::Running);
+    if !rerun {
+        if let Some(h) = outside_holder(inv.memory_budget_gib, &out, mac_room(inv).await) {
+            out.push(h);
+        }
+    }
+    out
+}
+
+/// The holder of memory macOS reports in use that no llmctl workload
+/// holds (a server started by hand): what llmctl thinks is free, less the
+/// room macOS can give now. `None` under 1 GiB (noise) or when a figure is
+/// missing.
+pub fn outside_holder(budget: Option<u64>, holders: &[Holder], room_gib: Option<f64>) -> Option<Holder> {
+    let outside = (budget? as f64 - held_sum(holders)?) - room_gib?;
+    (outside >= 1.0).then(|| Holder {
+        id: llmctl_client::wire::OUTSIDE_HOLDER.into(),
+        gib: Some(outside),
+        way_out: "memory in use that no llmctl workload holds (a process started by hand?): \
+                  find it with `top -o mem`, stop it, or wait for it to end"
+            .into(),
+    })
+}
+
+/// The room macOS can give a model now, GiB: reclaimable pages (free,
+/// inactive, speculative, purgeable), capped by the GPU wired limit less
+/// what is wired (Metal memory is wired). `None` when vm_stat is unreadable.
+pub fn mac_room_gib(vm_stat: &str, wired_limit_mb: Option<u64>) -> Option<f64> {
+    let page: f64 = vm_stat.split("page size of ").nth(1)?.split_whitespace().next()?.parse().ok()?;
+    let pages = |key: &str| -> Option<f64> {
+        let line = vm_stat.lines().find(|l| l.trim_start().starts_with(key))?;
+        line.rsplit(':').next()?.trim().trim_end_matches('.').parse().ok()
+    };
+    let gib = |p: f64| p * page / (1u64 << 30) as f64;
+    let reclaimable = gib(pages("Pages free:")? + pages("Pages inactive:")? + pages("Pages speculative:")? + pages("Pages purgeable:").unwrap_or(0.0));
+    let wired = gib(pages("Pages wired down:")?);
+    Some(match wired_limit_mb.filter(|m| *m > 0) {
+        Some(limit) => reclaimable.min((limit as f64 / 1024.0 - wired).max(0.0)),
+        None => reclaimable,
+    })
+}
+
+/// [`mac_room_gib`] on this host: only a Mac with a real engine (test
+/// daemons with fake engines never read the machine).
+async fn mac_room(inv: &HostInventory) -> Option<f64> {
+    if inv.platform != Platform::Macos || inv.workloads.iter().all(|d| d.engine == "fake") {
+        return None;
+    }
+    let run = |cmd: &'static str, args: &'static [&'static str]| async move {
+        let out = tokio::time::timeout(std::time::Duration::from_secs(2), tokio::process::Command::new(cmd).args(args).output())
+            .await
+            .ok()?
+            .ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
+    };
+    let vm = run("/usr/bin/vm_stat", &[]).await?;
+    let limit = run("/usr/sbin/sysctl", &["-n", "iogpu.wired_limit_mb"]).await.and_then(|t| t.trim().parse().ok());
+    mac_room_gib(&vm, limit)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_held_outside_llmctl_becomes_one_holder() {
+        // m5, 2026-12-16 00:13Z: a 70 GiB llama-server started by hand.
+        let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                                    70144.\n\
+                  Pages active:                                 304322.\nPages inactive:                              1357809.\n\
+                  Pages speculative:                             50578.\nPages throttled:                                   0.\n\
+                  Pages wired down:                            6876739.\nPages purgeable:                                 977.\n";
+        let reclaimable = (70144.0 + 1357809.0 + 50578.0 + 977.0) * 16384.0 / (1u64 << 30) as f64;
+        assert!((mac_room_gib(vm, None).unwrap() - reclaimable).abs() < 1e-9);
+        // The wired limit binds: 115 GiB less 104.9 wired.
+        let room = mac_room_gib(vm, Some(117760)).unwrap();
+        assert!((room - (115.0 - 6876739.0 * 16384.0 / (1u64 << 30) as f64)).abs() < 1e-9 && room < 11.0, "{room}");
+        assert_eq!(mac_room_gib("no header", None), None);
+        let h = outside_holder(Some(104), &[], Some(room)).unwrap();
+        assert_eq!(h.id, "outside llmctl");
+        assert!(h.gib.unwrap() > 93.0, "{h:?}");
+        // The fit sees it: a 20 GiB lane is refused.
+        assert!(fit("mimo9b-m5", Some(104), Some(20.0), &[h]).is_err());
+        // Room for all that llmctl thinks free, or a missing figure: no holder.
+        let lane = Holder { id: "llama-swap/mimo9b-m5".into(), gib: Some(20.0), way_out: String::new() };
+        assert_eq!(outside_holder(Some(104), &[lane.clone()], Some(84.5)), None);
+        assert_eq!(outside_holder(Some(104), &[lane], None), None);
+        assert_eq!(outside_holder(None, &[], Some(1.0)), None);
+    }
 
     #[test]
     fn budget_migrates_from_stores_when_they_agree() {

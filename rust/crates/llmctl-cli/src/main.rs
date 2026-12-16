@@ -2889,6 +2889,14 @@ async fn cmd_ack(cli: &Cli, id: &str) -> Result<u8, CliError> {
 }
 
 /// `lanes swap` (load one lane) or, with `unload`, `lanes stop`.
+/// A lane load has no memory check (llama-swap's matrix decides): warn when
+/// the agent sees memory in use outside llmctl.
+pub(crate) async fn warn_outside(client: &ControlClient) {
+    if let Some(g) = client.memory().await.ok().and_then(|m| m.outside_gib()) {
+        println!("  WARNING: {g:.0}G of memory is in use outside llmctl: this load may fail (`llmctl memory` lists it)");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn lane_swap(
     client: &ControlClient,
@@ -2939,6 +2947,7 @@ pub(crate) async fn lane_swap(
         if !resp.set.is_empty() {
             println!("  matrix set: {} (eviction cost {})", resp.set, resp.cost);
         }
+        warn_outside(client).await;
     }
     let Some(op) = resp.operation else {
         return Ok(0);

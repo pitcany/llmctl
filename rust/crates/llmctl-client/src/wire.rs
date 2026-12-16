@@ -308,7 +308,15 @@ pub struct MemoryResponse {
     pub held_gib: Option<f64>,
 }
 
+/// The holder id of memory in use that no llmctl workload holds (a Mac).
+pub const OUTSIDE_HOLDER: &str = "outside llmctl";
+
 impl MemoryResponse {
+    /// GiB in use that no llmctl workload holds, when the agent saw any.
+    pub fn outside_gib(&self) -> Option<f64> {
+        self.holders.iter().find(|h| h.id == OUTSIDE_HOLDER).and_then(|h| h.gib)
+    }
+
     /// The status lines of a Mac's pool: the summary, then one per holder.
     /// `memory` = `None` is an agent before ADR-147 M2: the budget alone.
     pub fn lines(budget_gib: Option<u64>, memory: Option<&MemoryResponse>) -> Vec<String> {
