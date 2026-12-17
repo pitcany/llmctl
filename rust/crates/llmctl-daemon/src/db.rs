@@ -202,6 +202,13 @@ impl Db {
     /// single worker thread that owns the connection.
     pub fn open(path: &std::path::Path) -> Result<Self, DbError> {
         let mut conn = Connection::open(path)?;
+        // Wait for another connection's write (a second process on the same
+        // journal) instead of failing at once with "database is locked".
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Take the write lock at BEGIN, where the busy timeout applies: a
+        // deferred transaction that reads, then writes, fails at once when
+        // another connection wrote in between.
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -900,7 +907,7 @@ fn handle(conn: &mut Connection, msg: DbMsg) -> Result<(), Box<dyn std::error::E
         DbMsg::InsertFinding(boxed, tx) => {
             let row = *boxed;
             let out = conn
-                .execute_batch("BEGIN")
+                .execute_batch("BEGIN IMMEDIATE")
                 .and_then(|_| {
                     let cutoff = (Utc::now() - chrono::Duration::days(FINDING_RETENTION_DAYS))
                         .to_rfc3339();
