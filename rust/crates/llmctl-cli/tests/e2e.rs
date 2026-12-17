@@ -285,6 +285,9 @@ async fn second_client_sees_the_same_operation() {
 #[tokio::test]
 async fn interrupted_client_leaves_operation_observable() {
     let mut d = spawn_daemon();
+    // The socket is bound before the journal opens: start the 300 ms clock
+    // on a daemon that answers, not one still starting.
+    d.client().health().await.expect("daemon answers");
     // The admission is durable and the executor is running, but the
     // acknowledgement is delayed past the client's patience.
     d.write_faults(serde_json::json!({"admit_delay_ms": 2000, "effect_delay_ms": 800}));
@@ -299,8 +302,16 @@ async fn interrupted_client_leaves_operation_observable() {
     .await;
     assert!(interrupted.is_err(), "client should time out");
 
-    // A second client finds it, watches it finish.
-    let ops = d.client().list_operations().await.unwrap();
+    // A second client finds it (the admission may land just after the
+    // client gave up), watches it finish.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let ops = loop {
+        let ops = d.client().list_operations().await.unwrap();
+        if !ops.operations.is_empty() || tokio::time::Instant::now() > deadline {
+            break ops;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     assert_eq!(ops.operations.len(), 1, "operation must be observable");
     let id = ops.operations[0].id.clone();
     let op = d.wait_terminal(&id).await;
@@ -460,23 +471,19 @@ async fn restart_after_effect_completes_auto_resolves_when_only_observation_rema
         .await
         .unwrap();
     let id = admitted.operation.id.clone();
-    // Wait until the start effect is durably applied (world.json says
-    // active), then kill while readiness is still pending.
-    let world_path = dir.path().join("world.json");
+    // Wait until the journal records the start effect done (world.json
+    // turns active a moment earlier: a kill in between leaves the effect
+    // pending, which rightly needs attention), then kill while readiness
+    // is still pending.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let world: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&world_path).unwrap_or_default())
-                .unwrap_or(serde_json::json!({}));
-        let active = world["units"]["user/llmctl-next-fake-coder.service"]["active"]
-            .as_bool()
-            .unwrap_or(false);
-        if active {
+        let op = client.operation(&id).await.unwrap();
+        if op.phases.iter().any(|p| p.label == "start coder" && p.status == llmctl_client::wire::PhaseStatus::Done) {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "start effect never applied"
+            "start effect never recorded done: {op:?}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -2969,10 +2976,15 @@ async fn recovery_budget_exhausts_blocks_and_survives_the_daemon_restart() {
     ]}));
     kill_fake_unit(&d, "coder");
 
-    // Two failed recoveries, then the exhaustion marker.
+    // Two failed recoveries, then the exhaustion marker. The marker lands
+    // once the second attempt is admitted; wait for that attempt to end too.
     let ops = wait_for_ops(&d, |ops| {
         ops.iter()
             .any(|o| o.idempotency_key.starts_with("recover-stalled-coder-"))
+            && ops
+                .iter()
+                .filter(|o| o.idempotency_key.starts_with("recover-coder-"))
+                .all(|o| !matches!(o.status, OpStatus::Admitted | OpStatus::Executing | OpStatus::CancelRequested))
     })
     .await;
     let recoveries: Vec<_> = ops
@@ -4021,6 +4033,9 @@ async fn audit_unexplained_keeps_unit_changes_and_filters_legacy_scheduler_rows(
     use llmctl_daemon::db::{Db, FindingRow};
 
     let d = spawn_managed().await;
+    // The socket is bound before the journal opens: a second connection
+    // creating the file at the same moment can deadlock the daemon's open.
+    d.client().health().await.expect("daemon opened its journal");
     let db = Db::open(&d.data_dir().join("ops.sqlite3")).unwrap();
     let now = chrono::Utc::now();
     let insert = |after: &str, observed_at| {
