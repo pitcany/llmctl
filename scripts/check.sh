@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # check.sh: run the checks of .github/workflows/test.yml on this machine. Exit 1 if any check fails.
 #   scripts/check.sh            run every check (about 2.5 min)
-#   scripts/check.sh --staged   run only the checks that the staged files can affect
-#                               (the git-mutex commit gate runs this form)
+#   scripts/check.sh --staged [PATH...]
+#                               run only the checks that the staged files, and PATH (files a
+#                               `git add` in the same command stages), can affect. The commit-gate
+#                               hook runs this form.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 py=1 rs=1
 if [ "${1:-}" = --staged ]; then
-  files=$(git diff --cached --name-only)
+  files=$({ git diff --cached --name-only; [ $# -gt 1 ] && printf '%s\n' "${@:2}"; } | sort -u)
   [ -n "$files" ] || exit 0
   # Python checks unless every staged file is Rust code or documentation.
   grep -qvE '^(rust/|docs/)|\.md$' <<<"$files" || py=0
