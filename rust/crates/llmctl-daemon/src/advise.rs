@@ -222,8 +222,14 @@ mod tests {
 
     use super::*;
 
+    const VLLM_BODY: &str = "vllm:num_requests_running{model_name=\"m\"} 1\nvllm:generation_tokens_total{model_name=\"m\"} 4096\n";
+
     /// A loopback vLLM stand-in: counts `/metrics` hits.
     async fn fake_vllm(hits: Arc<AtomicUsize>) -> (u16, tokio::task::JoinHandle<()>) {
+        fake_engine(hits, VLLM_BODY).await
+    }
+
+    async fn fake_engine(hits: Arc<AtomicUsize>, body: &'static str) -> (u16, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -236,7 +242,6 @@ mod tests {
                     if String::from_utf8_lossy(&buf[..n]).starts_with("GET /metrics ") {
                         hits.fetch_add(1, Ordering::SeqCst);
                     }
-                    let body = "vllm:num_requests_running{model_name=\"m\"} 1\nvllm:generation_tokens_total{model_name=\"m\"} 4096\n";
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -246,6 +251,50 @@ mod tests {
             }
         });
         (port, server)
+    }
+
+    #[tokio::test]
+    async fn sampler_reads_the_strata_json_of_a_basalt_unit() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let body = r#"{"engine": {"model": "org/b"}, "live": {"queued": 0, "slots": {"active": 2}}, "gaps": {"decode_tokens": 7}}"#;
+        let (port, server) = fake_engine(hits.clone(), body).await;
+        let dir = tempfile::tempdir().unwrap();
+        let inv = serde_json::json!({"inventory": {
+            "host": "ws", "platform": "linux", "gpus": [{"host": "ws", "index": 0}],
+            "workloads": [{
+                "name": "b", "engine": "fake", "engine_kind": "basalt", "model": "org/b",
+                "gpus": [{"host": "ws", "index": 0}], "port": port,
+                "unit": {"scope": "user", "name": "b.service"},
+                "authority": {"kind": "systemd_unit", "scope": "user", "unit": "b.service"},
+                "ownership": {"kind": "external"}
+            }],
+            "stores": [], "revision": 1
+        }});
+        std::fs::write(dir.path().join("inventory.json"), inv.to_string()).unwrap();
+        let state = AppState::open(crate::app::DevPaths::new(dir.path(), None), None).await.unwrap();
+        let inv = state.ops.inventory().await;
+        let def = &inv.workloads[0];
+        assert_eq!(def.engine_kind, EngineKind::Basalt);
+        state
+            .ops
+            .engine()
+            .apply(crate::engine::Effect::StartUnit {
+                workload: def.name.clone(),
+                unit: def.unit.clone(),
+                model: def.model.clone(),
+                gpus: def.gpus.clone(),
+            })
+            .await
+            .unwrap();
+
+        sample(&state).await;
+
+        let rows = state.ops.db().samples_since(Utc::now() - Duration::minutes(1)).await.unwrap();
+        assert_eq!(rows[0].workload, "b");
+        let s: EngineSample = serde_json::from_str(&rows[0].payload).unwrap();
+        assert_eq!((s.running, s.gen_tokens), (Some(2.0), Some(7.0)));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 
     #[tokio::test]

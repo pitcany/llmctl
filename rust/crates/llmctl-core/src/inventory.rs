@@ -856,6 +856,9 @@ mod tests {
         let fixed = inv.migrated().unwrap();
         assert_eq!(fixed.workloads[0].engine_kind, EngineKind::Basalt);
         assert!(fixed.migrated().is_none());
+        // Only `strata` is corrected: another kind given for a basalt program stays.
+        inv.workloads[0].engine_kind = EngineKind::Vllm;
+        assert!(inv.migrated().is_none());
     }
 
     /// The M4a schema bump: a pre-M4 file loads (flat recipe →

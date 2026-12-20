@@ -7,6 +7,8 @@
   inventory. Metrics and advise samples read Basalt's `/metrics` as before.
   The Strata catalog now finds the configs beside a Strata unit's
   environment file; it no longer depends on a Basalt unit for that folder.
+  Rollback: an older binary loads the kind `basalt` but gives such a unit no
+  metrics, no advise samples and no model probe.
 - TUI: the Run screen lists the models of `llmctl models` (state, where it runs,
   gateway routes) in place of exact engine ids. `Enter` lists the deployments
   of a model; the start, inspect and log keys are the same. Cloud models,
