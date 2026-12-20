@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- TUI: the Run screen lists the models of `llmctl models` (state, where it runs,
+  gateway routes) in place of exact engine ids. `Enter` lists the deployments
+  of a model; the start, inspect and log keys are the same. Cloud models,
+  routes with no deployment and catalog records are listed and cannot be
+  started there. The Devices detail pane names the routes that reach a model,
+  and Inspect names the same route as the list.
 - Add `llmctl models` and `llmctl models show NAME`: one inventory of every
   model on this host, the enrolled hosts and the cloud. Each model lists its
   deployments (workload, preset, llama-swap lane, router model, Ollama or

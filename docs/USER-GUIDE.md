@@ -173,6 +173,15 @@ pressing `Enter` on a running `llama.cpp` model opens the read-only detail view 
 live **Active slots**, **Average generation tok/s**, sample age, and scope (`Model
 backend` or `Entire service` for a verified shared router).
 
+**Run** (`3`) lists the models of `llmctl models`: one line for each model with
+its state, the hosts and services it runs on, and its gateway routes. `/` searches
+a model name, a host, a state or a route. `Enter` lists the deployments of the
+model. A deployment that a workload or preset can start keeps the keys it had:
+`Enter` previews the start or inspects a serving model, `l` opens the logs. A cloud
+model, a route with no deployment and a catalog record are lines to read; no key
+starts them. In **Devices**, the detail pane of a model has a `Routes` line when a
+gateway route reaches it. Devices reads only the open device.
+
 Mutations normally return an operation ID. `--wait` waits for its terminal result;
 `op ID --watch` observes an existing operation. If recovery needs attention,
 inspect the recorded failure and actual serving state before `ack ID`.
