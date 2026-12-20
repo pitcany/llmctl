@@ -535,13 +535,21 @@ fn a_profile_variant_previews_and_runs_with_its_profile_and_a_lane_never_does() 
         {"id": "flash-x", "variants": [
             {"name": "x", "workload": "vllm-engine", "engine_id": "flash-x-strata", "default": true, "profile_env": "/etc/strata.env.x"}]},
         {"id": "qwen4-35b", "variants": [
-            {"name": "r", "workload": "llama-router", "engine_id": "q4-router", "default": true, "profile_env": "/etc/never.env"}]}]))
+            {"name": "r", "workload": "llama-router", "engine_id": "q4-router", "default": true, "profile_env": "/etc/never.env"}]},
+        {"id": "same-as-unit", "variants": [
+            {"name": "u", "workload": "vllm-engine", "engine_id": "qwen3.8-27b", "default": true, "profile_env": "/etc/strata.env.u"}]}]))
     .unwrap();
     app.on_msg(
         Msg::ServiceModels { host: "workstation".into(), models: app.service_models["workstation"].clone(), identities: Some(ids), weights: None },
         Instant::now(),
     );
     assert!(app.variant_hosts("qwen4-35b").iter().all(|t| t.profile.is_none()), "a lane has no profile");
+    // The rule itself: the lane's variant has a profile env in the catalog, and gets none.
+    let lane = app.inventory.iter().flat_map(|m| &m.deployments).find(|d| d.id == "q4-router").expect("the lane").clone();
+    assert_eq!(app.profile_for(&lane), None);
+    // A variant that its unit serves now is inspected, not started again (`llmctl serve` does nothing there).
+    let same = app.variant_hosts("same-as-unit");
+    assert!(same.len() == 1 && same[0].inspect && same[0].profile.is_none(), "{same:?}");
 
     app.browse = Browse::Hosts("flash-x".into());
     app.model_sel = 0;
@@ -559,7 +567,12 @@ fn a_profile_variant_previews_and_runs_with_its_profile_and_a_lane_never_does() 
     let generation = match req.into_iter().next() { Some(Request::Plan { generation, .. }) => generation, _ => unreachable!() };
     app.on_msg(
         Msg::Planned { generation, host: "workstation".into(), kind: OpKind::Run, workload: "vllm-engine".into(),
-            result: Ok(common::plan_response(OpKind::Run, "vllm-engine", 7, &[])) },
+            result: Ok({
+                // The agent plans a profile run for the profile's model.
+                let mut p = common::plan_response(OpKind::Run, "vllm-engine", 7, &[]);
+                p.plan.expected_model = "flash-x-strata".into();
+                p
+            }) },
         Instant::now(),
     );
     let text = render(&app, 160, 40);

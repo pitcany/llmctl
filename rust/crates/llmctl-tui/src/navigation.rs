@@ -229,7 +229,9 @@ impl App {
             RunRow::Preset { preset, .. } => preset.served_name.clone(),
         };
         let targets = self.variant_hosts(&self.model_name(&host, &model));
-        let t = targets.iter().find(|t| t.workload.is_some() && t.host == host && t.preset == preset && t.name == name)?;
+        let own = |t: &&crate::search::Target| t.workload.is_some() && t.host == host && t.preset == preset && t.name == name;
+        // The unit's own row, not a profile variant of the unit.
+        let t = targets.iter().find(|t| own(t) && t.profile.is_none()).or_else(|| targets.iter().find(own))?;
         self.target_row(t).map(|row| self.row_actions(&row).enter())
     }
 
@@ -261,7 +263,7 @@ impl App {
         self.browse = Browse::Hosts(model.clone());
         self.model_sel = targets
             .iter()
-            .position(|t| t.workload.is_some() && t.host == host && t.preset == preset && t.name == name)
+            .position(|t| t.workload.is_some() && t.profile.is_none() && t.host == host && t.preset == preset && t.name == name)
             .unwrap_or(usize::MAX);
         self.screen = Screen::Run;
         self.on_enter(now)

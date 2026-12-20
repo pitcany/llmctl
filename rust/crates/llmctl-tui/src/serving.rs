@@ -305,7 +305,8 @@ impl App {
             super::Screen::Serving => self.serving_model_row().map(|r| self.row_actions(&r)),
             super::Screen::Run => match &self.browse {
                 crate::search::Browse::Hosts(m) => {
-                    self.variant_hosts(m).get(self.model_sel).and_then(|t| self.target_row(t)).map(|r| self.row_actions(&r))
+                    // A profile row has Enter and `l` only (see `navigation_key`), not the unit's keys.
+                    self.variant_hosts(m).get(self.model_sel).filter(|t| t.profile.is_none()).and_then(|t| self.target_row(t)).map(|r| self.row_actions(&r))
                 }
                 _ => None,
             },

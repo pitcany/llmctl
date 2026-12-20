@@ -1082,7 +1082,11 @@ impl App {
         let requests = self.key(key, now);
         // A key that changes the screen or closes a device changes what the model list is built from.
         if before != (self.screen, self.engine_inventory.is_some()) {
+            let selected = self.model_keys().into_iter().nth(self.model_sel);
             self.refresh_inventory();
+            if let Some(i) = selected.and_then(|k| self.model_keys().iter().position(|n| *n == k)) {
+                self.model_sel = i;
+            }
         }
         requests
     }
@@ -1406,6 +1410,10 @@ impl App {
             .into_iter()
             .find(|w| w.host == host && w.workload.name == workload)
             .map(|w| w.workload.model.clone());
+        // A profile run is planned for the profile's model, and `y` checks the plan against this.
+        if let Some(p) = &profile {
+            self.selected_model = Some(p.model.clone());
+        }
         self.preview_generation += 1;
         self.preview_details = false;
         self.preview_scroll = 0;

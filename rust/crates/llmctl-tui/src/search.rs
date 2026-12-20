@@ -395,12 +395,9 @@ impl App {
         }))
     }
 
-    /// One row for each deployment of `model`. A deployment that a workload or
-    /// preset here can start or inspect is that launch target; any other
-    /// (cloud, a route with no record, a catalog record) is a row to read.
     /// The profile that makes the unit of `d` serve it: the rule of `llmctl serve`
     /// (a model-id variant of a unit, never a lane or a preset).
-    fn profile_for(&self, d: &llmctl_client::inventory::Deployment) -> Option<llmctl_client::wire::ProfileRequest> {
+    pub fn profile_for(&self, d: &llmctl_client::inventory::Deployment) -> Option<llmctl_client::wire::ProfileRequest> {
         let w = self.workload_on(&d.host, &d.service)?;
         if model_server(engine_kind(w)) {
             return None;
@@ -417,6 +414,18 @@ impl App {
             .map(|env_source| llmctl_client::wire::ProfileRequest { env_source, model: d.id.clone() })
     }
 
+    /// The Run list's rows as names, to keep the cursor on its row across a build of the list.
+    pub(crate) fn model_keys(&self) -> Vec<String> {
+        match &self.browse {
+            Browse::Hosts(m) => self.variant_hosts(m).iter().map(|t| format!("{}\u{0}{}", t.name, t.model)).collect(),
+            _ => self.variants(),
+        }
+    }
+
+    /// One row for each deployment of `model`. A deployment that a workload or
+    /// preset here can start or inspect is that launch target; any other
+    /// (cloud, a route with no record, a catalog record) is a row to read.
+    /// A variant that its unit serves by profile carries the profile.
     pub fn variant_hosts(&self, model: &str) -> Vec<Target> {
         let Some(m) = self.inventory.iter().find(|m| m.name == model) else { return Vec::new() };
         let targets = self.all_targets();
@@ -428,6 +437,8 @@ impl App {
                 let launch = found(true).or_else(|| found(false));
                 let profile = self.profile_for(d);
                 match launch {
+                    // The unit is configured for this variant's model, but the profile env decides what it serves.
+                    Some(t) if profile.is_some() && !t.inspect && !t.preset => Target { profile, routes: d.routes.clone(), ..t.clone() },
                     Some(t) => Target { routes: d.routes.clone(), ..t.clone() },
                     None => Target {
                         model: d.id.clone(),
