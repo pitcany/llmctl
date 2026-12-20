@@ -523,3 +523,53 @@ fn the_run_list_keeps_the_cursor_the_configured_unit_and_what_a_failed_read_knew
     assert!(x.len() == 1 && x[0].workload.as_deref() == Some("vllm-engine"), "{x:?}");
     assert!(app.variants().contains(&"qwen3.8-27b".to_string()));
 }
+
+/// A model-id variant that its unit serves by profile is started from Run as
+/// `llmctl serve` starts it: the plan and the run carry the profile. A lane
+/// with a profile env gets none, and a key that leaves Run builds the list again.
+#[test]
+fn a_profile_variant_previews_and_runs_with_its_profile_and_a_lane_never_does() {
+    use llmctl_client::wire::ProfileRequest;
+    let mut app = fleet_inventory();
+    let ids: Vec<llmctl_core::catalog::ModelIdentity> = serde_json::from_value(serde_json::json!([
+        {"id": "flash-x", "variants": [
+            {"name": "x", "workload": "vllm-engine", "engine_id": "flash-x-strata", "default": true, "profile_env": "/etc/strata.env.x"}]},
+        {"id": "qwen4-35b", "variants": [
+            {"name": "r", "workload": "llama-router", "engine_id": "q4-router", "default": true, "profile_env": "/etc/never.env"}]}]))
+    .unwrap();
+    app.on_msg(
+        Msg::ServiceModels { host: "workstation".into(), models: app.service_models["workstation"].clone(), identities: Some(ids), weights: None },
+        Instant::now(),
+    );
+    assert!(app.variant_hosts("qwen4-35b").iter().all(|t| t.profile.is_none()), "a lane has no profile");
+
+    app.browse = Browse::Hosts("flash-x".into());
+    app.model_sel = 0;
+    let want = ProfileRequest { env_source: "/etc/strata.env.x".into(), model: "flash-x-strata".into() };
+    let rows = app.variant_hosts("flash-x");
+    assert!(rows.len() == 1 && rows[0].profile.as_ref() == Some(&want) && rows[0].workload.as_deref() == Some("vllm-engine"), "{rows:?}");
+    assert!(render(&app, 160, 20).contains("Start…"), "{}", render(&app, 160, 20));
+    // Stop and unload keys do not reach the unit, which serves another model now.
+    assert!(press(&mut app, KeyCode::Char('s')).is_empty() && app.modal.is_none());
+
+    let req = press(&mut app, KeyCode::Enter);
+    assert!(matches!(req.as_slice(), [Request::Plan { host, workload, kind: OpKind::Run, profile, .. }]
+        if host == "workstation" && workload == "vllm-engine" && profile.as_ref() == Some(&want)), "{req:?}");
+    let Some(llmctl_tui::app::Modal::Preview { .. }) = &app.modal else { panic!("no preview") };
+    let generation = match req.into_iter().next() { Some(Request::Plan { generation, .. }) => generation, _ => unreachable!() };
+    app.on_msg(
+        Msg::Planned { generation, host: "workstation".into(), kind: OpKind::Run, workload: "vllm-engine".into(),
+            result: Ok(common::plan_response(OpKind::Run, "vllm-engine", 7, &[])) },
+        Instant::now(),
+    );
+    let text = render(&app, 160, 40);
+    assert!(text.contains("profile: switch vllm-engine to strata.env.x (serves flash-x-strata)"), "{text}");
+    let run = press(&mut app, KeyCode::Char('y'));
+    assert!(matches!(run.as_slice(), [Request::Admit { workload, profile, .. }] if workload == "vllm-engine" && profile.as_ref() == Some(&want)), "{run:?}");
+
+    // Leaving Run by a key builds the list again with no message.
+    app.modal = None;
+    app.service_models.clear();
+    press(&mut app, KeyCode::Char('1'));
+    assert!(!app.variants().contains(&"llama3:latest".to_string()), "{:?}", app.variants());
+}

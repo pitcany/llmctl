@@ -141,6 +141,16 @@ impl App {
                 };
                 let rows = self.variant_hosts(model);
                 let Some(t) = rows.get(self.model_sel) else { return Some(Vec::new()) };
+                // A profile variant: Enter previews the switch of its unit, as `llmctl serve` does.
+                if let (Some(profile), Some(workload)) = (&t.profile, &t.workload) {
+                    if key == KeyCode::Enter {
+                        return Some(self.start_preview(OpKind::Run, t.host.clone(), workload.clone(), t.stale, Some(profile.clone())));
+                    }
+                    if key != KeyCode::Char('l') {
+                        self.message = Some(format!("{}: Enter previews the start", t.model));
+                        return Some(Vec::new());
+                    }
+                }
                 let action = match self.target_row(t) {
                     None if t.workload.is_none() => Err(format!("{} · {}: this screen does not start it", t.model, t.state)),
                     None => Err(format!("{} has no configured workload on {}", t.name, t.host)),

@@ -2202,6 +2202,9 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                             format!("preset {a}: switch {workload} to {name} (serves {})", pr.model),
                             DIM,
                         ));
+                    } else if let Some(pr) = profile {
+                        let name = pr.env_source.rsplit('/').next().unwrap_or(&pr.env_source);
+                        l.push(Line::styled(format!("profile: switch {workload} to {name} (serves {})", pr.model), DIM));
                     } else if alias.is_some() {
                         l.push(Line::styled(
                             format!(

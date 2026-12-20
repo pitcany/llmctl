@@ -8,6 +8,10 @@
   routes with no deployment and catalog records are listed and cannot be
   started there. The Devices detail pane names the routes that reach a model,
   and Inspect names the same route as the list.
+- TUI: on Run, `Enter` on a model that its service serves after a profile
+  switch previews that switch, as `llmctl serve NAME` does. The model lists of a
+  host show before its catalog answers. A key that changes the screen or closes
+  a device builds the list again.
 - Add `llmctl models` and `llmctl models show NAME`: one inventory of every
   model on this host, the enrolled hosts and the cloud. Each model lists its
   deployments (workload, preset, llama-swap lane, router model, Ollama or

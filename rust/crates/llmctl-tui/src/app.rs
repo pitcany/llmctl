@@ -1078,6 +1078,16 @@ impl App {
     // ---- keys ---------------------------------------------------------------
 
     pub fn on_key(&mut self, key: KeyEvent, now: Instant) -> Vec<Request> {
+        let before = (self.screen, self.engine_inventory.is_some());
+        let requests = self.key(key, now);
+        // A key that changes the screen or closes a device changes what the model list is built from.
+        if before != (self.screen, self.engine_inventory.is_some()) {
+            self.refresh_inventory();
+        }
+        requests
+    }
+
+    fn key(&mut self, key: KeyEvent, now: Instant) -> Vec<Request> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.quit = true;
             return Vec::new();
@@ -1170,7 +1180,7 @@ impl App {
                 };
                 match self.run_rows().get(self.run_sel) {
                     Some(RunRow::Workload(w)) => {
-                        self.start_preview(kind, w.host.to_owned(), w.workload.name.clone(), w.stale)
+                        self.start_preview(kind, w.host.to_owned(), w.workload.name.clone(), w.stale, None)
                     }
                     Some(RunRow::Preset { host, preset, stale }) => {
                         let (host, alias, stale) = (host.to_string(), preset.alias.clone(), *stale);
@@ -1179,7 +1189,7 @@ impl App {
                         }
                         if let Some(link) = &preset.link {
                             if kind == OpKind::Stop && link.active {
-                                return self.start_preview(kind, host, link.workload.clone(), stale);
+                                return self.start_preview(kind, host, link.workload.clone(), stale, None);
                             }
                         }
                         self.message = Some(match &preset.link {
@@ -1380,7 +1390,7 @@ impl App {
         vec![Request::Unload { attempt, host, workload, model, unload, dry_run: true }]
     }
 
-    fn start_preview(&mut self, kind: OpKind, host: String, workload: String, stale: bool) -> Vec<Request> {
+    pub(super) fn start_preview(&mut self, kind: OpKind, host: String, workload: String, stale: bool, profile: Option<ProfileRequest>) -> Vec<Request> {
         if self.read_only {
             self.message = Some("read-only (--read-only): writes are off".into());
             return Vec::new();
@@ -1404,11 +1414,11 @@ impl App {
             kind,
             workload: workload.clone(),
             alias: None,
-            profile: None,
+            profile: profile.clone(),
             plan: PreviewPlan::Loading,
             refused: None,
         });
-        vec![Request::Plan { generation: self.preview_generation, host, kind, workload, profile: None }]
+        vec![Request::Plan { generation: self.preview_generation, host, kind, workload, profile }]
     }
 
     /// Enter on a preset: resolve it on the agent (read-only), then the

@@ -28,6 +28,8 @@ pub struct Target {
     pub engine: String,
     /// Gateway routes that reach this deployment.
     pub routes: Vec<String>,
+    /// A model-id variant that its unit serves after a switch to this profile env (`llmctl serve` does the same).
+    pub profile: Option<llmctl_client::wire::ProfileRequest>,
 }
 
 /// Display and search label for the named Qwen Flash quality variant.
@@ -217,6 +219,7 @@ impl App {
                             .into(),
                             engine: String::new(),
                             routes: Vec::new(),
+                            profile: None,
                         },
                         preset.model_id.clone(),
                     ));
@@ -298,6 +301,7 @@ impl App {
                     state: state.into(),
                     engine: String::new(),
                     routes: Vec::new(),
+                    profile: None,
                 },
                 String::new(),
             )
@@ -394,6 +398,25 @@ impl App {
     /// One row for each deployment of `model`. A deployment that a workload or
     /// preset here can start or inspect is that launch target; any other
     /// (cloud, a route with no record, a catalog record) is a row to read.
+    /// The profile that makes the unit of `d` serve it: the rule of `llmctl serve`
+    /// (a model-id variant of a unit, never a lane or a preset).
+    fn profile_for(&self, d: &llmctl_client::inventory::Deployment) -> Option<llmctl_client::wire::ProfileRequest> {
+        let w = self.workload_on(&d.host, &d.service)?;
+        if model_server(engine_kind(w)) {
+            return None;
+        }
+        let open = self.engine_inventory.as_ref().and_then(|inv| inv.hosts.get(&d.host)).map(|h| &h.identities);
+        self.identities
+            .get(&d.host)
+            .into_iter()
+            .chain(open)
+            .flatten()
+            .flat_map(|i| &i.variants)
+            .find(|v| v.workload.as_str() == d.service && v.engine_id == d.id && v.preset.is_none())
+            .and_then(|v| v.profile_env.clone())
+            .map(|env_source| llmctl_client::wire::ProfileRequest { env_source, model: d.id.clone() })
+    }
+
     pub fn variant_hosts(&self, model: &str) -> Vec<Target> {
         let Some(m) = self.inventory.iter().find(|m| m.name == model) else { return Vec::new() };
         let targets = self.all_targets();
@@ -403,13 +426,15 @@ impl App {
                 // A preset's own target first; a preset on a model server has only the lane's.
                 let found = |preset: bool| targets.iter().map(|(t, _)| t).find(|t| t.preset == preset && launches(t, d));
                 let launch = found(true).or_else(|| found(false));
+                let profile = self.profile_for(d);
                 match launch {
                     Some(t) => Target { routes: d.routes.clone(), ..t.clone() },
                     None => Target {
                         model: d.id.clone(),
                         host: d.host.clone(),
                         name: d.service.clone(),
-                        workload: None,
+                        workload: profile.is_some().then(|| d.service.clone()),
+                        profile,
                         preset: false,
                         inspect: false,
                         stale: d.host != llmctl_client::inventory::CLOUD && self.host_stale(&d.host),

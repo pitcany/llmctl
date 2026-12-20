@@ -150,6 +150,8 @@ impl Worker {
                             while let Some(read) = reads.join_next().await {
                                 if let Ok(Some((service, list))) = read { models.insert(service, list); }
                             }
+                            // The lists show at once; the model ids and the catalog regroup them when they answer.
+                            me.send(Msg::ServiceModels { host: t.name.clone(), models: models.clone(), identities: None, weights: None });
                             // One at a time, after the model lists (see `host_engine_inventory`).
                             let ids = bounded(me.timeout, t.api.model_ids()).await;
                             let weights = bounded(me.timeout, t.api.catalog_models(false)).await;

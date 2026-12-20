@@ -1303,13 +1303,13 @@ impl App {
                 self.open_model_info(host, service, model, now, true)
             }
             RowAction::Stop(host, workload, stale) => {
-                self.start_preview(OpKind::Stop, host, workload, stale)
+                self.start_preview(OpKind::Stop, host, workload, stale, None)
             }
             RowAction::Restart(host, workload, stale) => {
-                self.start_preview(OpKind::Restart, host, workload, stale)
+                self.start_preview(OpKind::Restart, host, workload, stale, None)
             }
             RowAction::Run(host, workload, stale) => {
-                self.start_preview(OpKind::Run, host, workload, stale)
+                self.start_preview(OpKind::Run, host, workload, stale, None)
             }
             RowAction::PresetRun(host, alias, stale) => {
                 self.start_preset_preview(&host, &alias, stale)
