@@ -145,7 +145,7 @@ impl Worker {
                         let fresh = !snap.is_stale();
                         me.send(Msg::Hosts(vec![snap]));
                         if discover && fresh {
-                            // An agent before model ids has none; a catalog that does not answer has no records.
+                            // A read that fails is `None`: the app keeps what it knew (an agent before model ids never had any).
                             let (ids, weights) = tokio::join!(bounded(me.timeout, t.api.model_ids()), bounded(me.timeout, t.api.catalog_models(false)));
                             let mut models = std::collections::BTreeMap::new();
                             while let Some(read) = reads.join_next().await {
@@ -154,8 +154,8 @@ impl Worker {
                             me.send(Msg::ServiceModels {
                                 host: t.name,
                                 models,
-                                identities: ids.map(|r| r.identities).unwrap_or_default(),
-                                weights: weights.map(|r| r.models).unwrap_or_default(),
+                                identities: ids.ok().map(|r| r.identities),
+                                weights: weights.ok().map(|r| r.models),
                             });
                         }
                     }));

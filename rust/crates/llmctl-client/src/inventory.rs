@@ -353,6 +353,20 @@ pub fn build(
     models
 }
 
+/// Add a deployment that the caller can start and `build` did not list, under
+/// the model `name`. The TUI: a unit configured for a model it does not serve now.
+pub fn add(models: &mut Vec<Model>, name: &str, d: Deployment) {
+    match models.iter_mut().find(|m| m.name == name) {
+        Some(m) => {
+            m.deployments.push(d);
+            m.deployments.sort_by(|a, b| (rank(&a.state), &a.host, &a.service).cmp(&(rank(&b.state), &b.host, &b.service)));
+            m.state = m.deployments[0].state.clone();
+        }
+        None => models.push(Model { name: name.to_owned(), declared: false, state: d.state.clone(), deployments: vec![d] }),
+    }
+    models.sort_by(|a, b| (rank(&a.state), &a.name).cmp(&(rank(&b.state), &b.name)));
+}
+
 /// The deployments a route reaches, by declared links only: the engine id on
 /// the route's host (a served deployment before bare weights), else a model
 /// id or variant alias declared on that host, else an earlier route's entry.

@@ -157,7 +157,7 @@ async fn fresh_launch_starts_on_devices_and_drills_down_without_writes() {
     assert!(frame_132.contains("setup-only-gguf") && frame_132.contains("Needs setup"), "{frame_132}");
     assert!(!frame_132.contains("m5-local-model") && !frame_132.contains("mbp2-model"), "{frame_132}");
     for other in [&m5_fake, &mbp2_fake] {
-        assert!(other.calls().iter().all(|c| !c.starts_with("engine") && !c.starts_with("catalog")));
+        assert!(other.calls().iter().all(|c| !c.starts_with("engine") && !c.starts_with("catalog") && !c.starts_with("model ids")));
     }
 
     // 3. Select shared-exact-model -> shows cross-engine verified target on vLLM (workstation).

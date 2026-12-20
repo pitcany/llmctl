@@ -70,7 +70,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 Modal::Confirm { .. } => "y confirm · Esc cancel",
                 Modal::Progress { state: Progress::Observed { .. }, .. } => "v execution details / summary · PgUp/PgDn scroll · Esc close",
                 Modal::AuditDetail { .. } => "PgUp/PgDn scroll · Esc back",
-                Modal::ModelInfo { model, host, .. } if app.gateway_route(host, model).is_some() =>
+                Modal::ModelInfo { model, host, service } if app.gateway_route(host, service, model).is_some() =>
                     "c Copy curl line · t Test prompt · Esc back",
                 _ => "Esc back",
             };
@@ -681,7 +681,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                     .collect();
                 detail_lines.push(Line::styled(format!("Also on         {}", formatted.join(", ")), DIM));
             }
-            let routes = app.routes_to(m.host, &m.id);
+            let routes = app.routes_to(m.host, m.owner.as_ref().map_or("", |o| o.workload.name.as_str()), &m.id);
             if !routes.is_empty() {
                 detail_lines.push(Line::styled(format!("Routes          {} · 3 lists every model", crate::search::some_of(&routes, 4)), DIM));
             }
@@ -786,7 +786,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                     .collect();
                 detail_lines.push(Line::styled(format!("Also on  {}", formatted.join(", ")), DIM));
             }
-            let routes = app.routes_to(m.host, &m.id);
+            let routes = app.routes_to(m.host, m.owner.as_ref().map_or("", |o| o.workload.name.as_str()), &m.id);
             if !routes.is_empty() {
                 detail_lines.push(Line::styled(format!("Routes   {} · 3 lists every model", crate::search::some_of(&routes, 4)), DIM));
             }
@@ -855,11 +855,15 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
                         [name, if stale { "STALE".into() } else { m.state.clone() }, some_of(&places, 2), some_of(&m.routes().iter().map(|r| r.to_string()).collect::<Vec<_>>(), 2)]
                     })
                     .collect();
+                let room = usize::from(area.width).saturating_sub(2 + 12 + 6);
                 let wide = |i: usize, cap: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0).min(cap);
-                let (name, state, place) = (wide(0, 44), wide(1, 12), wide(2, 44));
+                // The name is never cut (the search matches it); the place gives way first.
+                let (name, state) = (wide(0, 44), wide(1, 12));
+                let place = wide(2, 44.min(room.saturating_sub(name + 12).max(12)));
+                let clip = |s: &str, n: usize| if s.chars().count() > n { format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>()) } else { s.to_owned() };
                 (
                     format!(" Run · Choose a model · / Search [{}] ", app.query),
-                    rows.iter().map(|r| format!("{:<name$}  {:<state$}  {:<place$}  {}", r[0], r[1], r[2], r[3]).trim_end().to_owned()).collect(),
+                    rows.iter().map(|r| format!("{:<name$}  {:<state$}  {:<place$}  {}", r[0], r[1], clip(&r[2], place), r[3]).trim_end().to_owned()).collect(),
                 )
             }
             Browse::Hosts(model) => (
@@ -1944,7 +1948,7 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                 Line::raw(format!("Host  {host}")),
                 Line::raw(format!("Service  {service}")),
                 Line::raw(format!("State  {state}")),
-                match app.gateway_route(host, model) {
+                match app.gateway_route(host, service, model) {
                     Some(r) => Line::raw(format!("Gateway  {} · model {}", crate::gateway::GATEWAY, r.name)),
                     None => Line::styled(format!("Gateway  no route serves this model · {} · ccl --list -v", crate::gateway::GATEWAY), DIM),
                 },

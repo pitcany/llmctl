@@ -319,8 +319,8 @@ fn a_late_manager_report_is_searchable_and_its_loss_cannot_arm_another_service()
             loaded: Some(loaded.iter().map(|id| id.to_string()).collect()),
             ..Default::default()
         })].into(),
-        identities: vec![],
-        weights: vec![],
+        identities: None,
+        weights: None,
     };
     app.on_msg(reply_models(&[model, "qwen35b-m5"]), Instant::now());
     press(&mut app, KeyCode::Enter);
@@ -411,8 +411,8 @@ fn fleet_inventory() -> App {
         Msg::ServiceModels {
             host: "workstation".into(),
             models: [("llama-router".to_string(), list(&["q4-router"], &[])), ("ollama-gpu1".to_string(), list(&["llama3:latest"], &["llama3:latest"]))].into(),
-            identities: vec![id("llama-router", "q4-router")],
-            weights: vec![common::catalog_record("only-a-record", "lm_studio", None)],
+            identities: Some(vec![id("llama-router", "q4-router")]),
+            weights: Some(vec![common::catalog_record("only-a-record", "lm_studio", None)]),
         },
         Instant::now(),
     );
@@ -420,8 +420,8 @@ fn fleet_inventory() -> App {
         Msg::ServiceModels {
             host: "m5".into(),
             models: [("llama-swap".to_string(), list(&["qwen35b-m5"], &["qwen35b-m5"]))].into(),
-            identities: vec![id("llama-swap", "qwen35b-m5")],
-            weights: vec![],
+            identities: Some(vec![id("llama-swap", "qwen35b-m5")]),
+            weights: Some(vec![]),
         },
         Instant::now(),
     );
@@ -474,11 +474,52 @@ fn the_run_list_draws_state_place_and_routes_and_enter_lists_the_deployments() {
     app.screen = Screen::Hosts;
     app.on_msg(Msg::Hosts(vec![snapshot("m5", common::mac_status("m5"), false)]), Instant::now());
     assert!(app.service_models.get("m5").is_none());
-    assert_eq!(app.routes_to("m5", "qwen35b-m5"), ["fast"]);
+    assert_eq!(app.routes_to("m5", "llama-swap", "qwen35b-m5"), ["fast"]);
     app.screen = Screen::Run;
     // A cloud row takes no start key.
     app.browse = Browse::Hosts("claude-x".into());
     app.model_sel = 0;
     assert!(press(&mut app, KeyCode::Enter).is_empty());
     assert!(app.modal.is_none());
+}
+
+/// Review findings: the cursor stays on its model when two of one service
+/// differ only by id; a unit configured for a model it does not serve now
+/// keeps a row that starts it; a read that fails keeps what was known.
+#[test]
+fn the_run_list_keeps_the_cursor_the_configured_unit_and_what_a_failed_read_knew() {
+    use llmctl_client::resolve::ModelList;
+    let mut app = fleet_inventory();
+    let two = |host: &str, identities| Msg::ServiceModels {
+        host: host.into(),
+        models: [
+            ("llama-router".to_string(), ModelList { available: vec!["q4-router".into()], loaded: Some(vec![]), supports_load: true, ..Default::default() }),
+            ("ollama-gpu1".to_string(), ModelList { available: vec!["m:q4".into(), "m:q8".into()], loaded: Some(vec![]), supports_load: true, ..Default::default() }),
+        ]
+        .into(),
+        identities,
+        weights: None,
+    };
+    let both: llmctl_core::catalog::ModelIdentity = serde_json::from_value(serde_json::json!({"id": "m", "variants": [
+        {"name": "q4", "workload": "ollama-gpu1", "engine_id": "m:q4", "default": true},
+        {"name": "q8", "workload": "ollama-gpu1", "engine_id": "m:q8"}]}))
+    .unwrap();
+    app.on_msg(two("workstation", Some(vec![both])), Instant::now());
+    app.browse = Browse::Hosts("m".into());
+    let rows = app.variant_hosts("m");
+    assert_eq!(rows.iter().map(|t| t.model.as_str()).collect::<Vec<_>>(), ["m:q4", "m:q8"]);
+    app.model_sel = 1;
+    // The same answer again, with the model ids read failing.
+    app.on_msg(two("workstation", None), Instant::now());
+    assert_eq!(app.variant_hosts("m")[app.model_sel].model, "m:q8");
+    assert!(app.variants().contains(&"m".to_string()), "the model id is still known");
+    assert!(app.variant_hosts("only-a-record").len() == 1, "the catalog record is still known");
+
+    // vllm-engine is configured for one model and serves another: both are listed, and the first can be started.
+    let mut ws = workstation_status();
+    ws.workloads[0].model = "configured-x".into();
+    app.on_msg(Msg::Hosts(vec![snapshot("workstation", ws, true)]), Instant::now());
+    let x = app.variant_hosts("configured-x");
+    assert!(x.len() == 1 && x[0].workload.as_deref() == Some("vllm-engine"), "{x:?}");
+    assert!(app.variants().contains(&"qwen3.8-27b".to_string()));
 }

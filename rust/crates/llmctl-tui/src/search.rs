@@ -31,6 +31,15 @@ pub struct Target {
 }
 
 /// Display and search label for the named Qwen Flash quality variant.
+/// `t` starts or inspects the deployment `d`: the same host, service and
+/// engine id, and for a preset target the same alias.
+fn launches(t: &Target, d: &llmctl_client::inventory::Deployment) -> bool {
+    t.host == d.host
+        && t.workload.as_deref() == Some(d.service.as_str())
+        && t.model == d.id
+        && (!t.preset || d.preset.as_deref() == Some(t.name.as_str()))
+}
+
 /// The first `keep` names, then how many more there are.
 pub(crate) fn some_of(names: &[String], keep: usize) -> String {
     match names.len() {
@@ -51,6 +60,8 @@ impl App {
     /// Build the model list again from what the hosts last answered. Called
     /// when an input arrives, never from drawing.
     pub fn refresh_inventory(&mut self) {
+        // On Run and Serving every host was just read; on Devices the open device is the fresh one.
+        let everywhere = matches!(self.screen, crate::app::Screen::Run | crate::app::Screen::Serving);
         let snapshots: Vec<_> = self
             .hosts
             .iter()
@@ -68,24 +79,57 @@ impl App {
                         .unwrap_or_default(),
                     // Run and Serving read every host; Devices reads the open device.
                     models: self.service_models.get(&h.name).or(open.map(|o| &o.services)).cloned().unwrap_or_default(),
-                    identities: self.identities.get(&h.name).or(open.map(|o| &o.identities)).cloned().unwrap_or_default(),
+                    identities: if everywhere { self.identities.get(&h.name).or(open.map(|o| &o.identities)) } else { open.map(|o| &o.identities).or(self.identities.get(&h.name)) }
+                        .cloned()
+                        .unwrap_or_default(),
                     notes: Vec::new(),
                 })
             })
             .collect();
         // No `serve` lines are shown here, so no host is the local one.
-        self.inventory = llmctl_client::inventory::build(&snapshots, &self.weights, &self.inventory_routes, "");
+        let mut models = llmctl_client::inventory::build(&snapshots, &self.weights, &self.inventory_routes, "");
+        // A launch target the inventory does not list keeps its row: a unit
+        // configured for a model that it does not serve now.
+        for (t, _) in self.all_targets() {
+            let Some(service) = &t.workload else { continue };
+            if models.iter().flat_map(|m| &m.deployments).any(|d| launches(&t, d)) {
+                continue;
+            }
+            let d = llmctl_client::inventory::Deployment {
+                host: t.host.clone(),
+                service: service.clone(),
+                engine: String::new(),
+                kind: if t.preset { "preset" } else { "unit" }.into(),
+                preset: t.preset.then(|| t.name.clone()),
+                id: t.model.clone(),
+                variant: None,
+                state: match t.state.split(" · ").next() {
+                    Some(s @ ("Serving" | "Loaded" | "Available")) => s.into(),
+                    _ => "Unknown".into(),
+                },
+                serve: None,
+                port: None,
+                remote: false,
+                size_bytes: None,
+                routes: Vec::new(),
+            };
+            llmctl_client::inventory::add(&mut models, &t.model, d);
+        }
+        self.inventory = models;
+        // A host whose lists were read gives its routes again; any other host keeps what was learned.
+        let read: Vec<&str> = snapshots.iter().filter(|s| !s.models.is_empty()).map(|s| s.host.as_str()).collect();
+        self.routes_by_id.retain(|(host, _, _), _| !read.contains(&host.as_str()));
         for d in self.inventory.iter().flat_map(|m| &m.deployments).filter(|d| !d.routes.is_empty()) {
-            self.routes_by_id.insert((d.host.clone(), d.id.clone()), d.routes.clone());
+            self.routes_by_id.insert((d.host.clone(), d.service.clone(), d.id.clone()), d.routes.clone());
         }
     }
 
     /// Gateway routes that reach `id` on `host`: what a build of the list found,
     /// and any route that names the id directly.
-    pub fn routes_to(&self, host: &str, id: &str) -> Vec<String> {
+    pub fn routes_to(&self, host: &str, service: &str, id: &str) -> Vec<String> {
         let mut routes: Vec<String> = self
             .routes_by_id
-            .get(&(host.to_owned(), id.to_owned()))
+            .get(&(host.to_owned(), service.to_owned(), id.to_owned()))
             .into_iter()
             .flatten()
             .cloned()
@@ -99,9 +143,9 @@ impl App {
     /// The route the Inspect panel names for `model` on `host`: one that names
     /// it directly, else the first in the config that reaches it through a
     /// model id or a preset alias (the config lists the main role names first).
-    pub(crate) fn gateway_route(&self, host: &str, model: &str) -> Option<&crate::gateway::GatewayRoute> {
+    pub(crate) fn gateway_route(&self, host: &str, service: &str, model: &str) -> Option<&crate::gateway::GatewayRoute> {
         crate::gateway::route_for(&self.gateway_routes, host, model).or_else(|| {
-            let reach = self.routes_to(host, model);
+            let reach = self.routes_to(host, service, model);
             self.gateway_routes.iter().find(|r| reach.contains(&r.name))
         })
     }
@@ -356,12 +400,9 @@ impl App {
         m.deployments
             .iter()
             .map(|d| {
-                let launch = targets.iter().map(|(t, _)| t).find(|t| {
-                    t.host == d.host
-                        && t.workload.as_deref() == Some(d.service.as_str())
-                        && t.model == d.id
-                        && (!t.preset || d.preset.as_deref() == Some(t.name.as_str()))
-                });
+                // A preset's own target first; a preset on a model server has only the lane's.
+                let found = |preset: bool| targets.iter().map(|(t, _)| t).find(|t| t.preset == preset && launches(t, d));
+                let launch = found(true).or_else(|| found(false));
                 match launch {
                     Some(t) => Target { routes: d.routes.clone(), ..t.clone() },
                     None => Target {

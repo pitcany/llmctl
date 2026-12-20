@@ -322,8 +322,9 @@ pub enum Msg {
     ServiceModels {
         host: String,
         models: BTreeMap<String, hosts::ModelList>,
-        identities: Vec<llmctl_core::catalog::ModelIdentity>,
-        weights: Vec<llmctl_core::catalog::CatalogModel>,
+        /// `None`: the read failed.
+        identities: Option<Vec<llmctl_core::catalog::ModelIdentity>>,
+        weights: Option<Vec<llmctl_core::catalog::CatalogModel>>,
     },
     /// Every host asked in this refresh has answered or timed out.
     HostsDone,
@@ -560,10 +561,10 @@ pub struct App {
     pub weights: BTreeMap<String, Vec<llmctl_core::catalog::CatalogModel>>,
     /// The fleet's models as `llmctl models` lists them; rebuilt when an input arrives.
     pub inventory: Vec<llmctl_client::inventory::Model>,
-    /// Routes by (host, engine id), kept from every build of the list. Devices
+    /// Routes by (host, service, engine id), kept from every build of the list. Devices
     /// holds the model lists of the open device only; a route learned on Run
     /// stays known there. The gateway config is read once for the session.
-    pub routes_by_id: BTreeMap<(String, String), Vec<String>>,
+    pub routes_by_id: BTreeMap<(String, String, String), Vec<String>>,
 
     /// Text for the terminal clipboard; the run loop sends it as OSC 52.
     pub clipboard: Option<String>,
@@ -1602,8 +1603,8 @@ impl App {
                 Vec::new()
             }
             Some(m @ Modal::ModelInfo { .. }) if key.code == KeyCode::Char('c') => {
-                let Modal::ModelInfo { model, host, .. } = &m else { unreachable!() };
-                self.message = Some(match self.gateway_route(host, model).map(|r| r.name.clone()) {
+                let Modal::ModelInfo { model, host, service } = &m else { unreachable!() };
+                self.message = Some(match self.gateway_route(host, service, model).map(|r| r.name.clone()) {
                     Some(name) => {
                         self.clipboard = Some(crate::gateway::curl_line(&name));
                         format!("copied a curl line for gateway model {name}")
@@ -1615,7 +1616,7 @@ impl App {
             }
             Some(m @ Modal::ModelInfo { .. }) if key.code == KeyCode::Char('t') => {
                 let Modal::ModelInfo { model, host, service } = &m else { unreachable!() };
-                let route = self.gateway_route(host, model).map(|r| r.name.clone());
+                let route = self.gateway_route(host, service, model).map(|r| r.name.clone());
                 let state = self.inspected_state(host, service, model).unwrap_or_else(|| "unknown".into());
                 match route {
                     None => {
@@ -1846,7 +1847,8 @@ impl App {
             Browse::Hosts(m) => app
                 .variant_hosts(m)
                 .into_iter()
-                .map(|t| (t.host, t.preset, t.name, t.inspect))
+                // Two models of one service differ only by id.
+                .map(|t| (t.host, t.preset, format!("{}\u{0}{}", t.name, t.model), t.inspect))
                 .collect::<Vec<_>>(),
             _ => app
                 .variants()
@@ -1986,8 +1988,12 @@ impl App {
             }
             Msg::ServiceModels { host, models, identities, weights } => {
                 if matches!(self.screen, Screen::Run | Screen::Serving) && !self.host_stale(&host) {
-                    self.identities.insert(host.clone(), identities);
-                    self.weights.insert(host.clone(), weights);
+                    if let Some(identities) = identities {
+                        self.identities.insert(host.clone(), identities);
+                    }
+                    if let Some(weights) = weights {
+                        self.weights.insert(host.clone(), weights);
+                    }
                     self.service_models.insert(host, models);
                 }
                 Vec::new()

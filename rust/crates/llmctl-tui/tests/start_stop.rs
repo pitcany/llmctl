@@ -221,7 +221,7 @@ fn serving_app(read_only: bool) -> App {
         supports_unload: true,
         lane_engines: Default::default(),
     };
-    app.on_msg(Msg::ServiceModels { host: "workstation".into(), models: [("ollama-gpu1".into(), list)].into(), identities: vec![], weights: vec![] }, Instant::now());
+    app.on_msg(Msg::ServiceModels { host: "workstation".into(), models: [("ollama-gpu1".into(), list)].into(), identities: None, weights: None }, Instant::now());
     app
 }
 
