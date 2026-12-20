@@ -146,11 +146,13 @@ impl Worker {
                         me.send(Msg::Hosts(vec![snap]));
                         if discover && fresh {
                             // A read that fails is `None`: the app keeps what it knew (an agent before model ids never had any).
-                            let (ids, weights) = tokio::join!(bounded(me.timeout, t.api.model_ids()), bounded(me.timeout, t.api.catalog_models(false)));
                             let mut models = std::collections::BTreeMap::new();
                             while let Some(read) = reads.join_next().await {
                                 if let Ok(Some((service, list))) = read { models.insert(service, list); }
                             }
+                            // One at a time, after the model lists (see `host_engine_inventory`).
+                            let ids = bounded(me.timeout, t.api.model_ids()).await;
+                            let weights = bounded(me.timeout, t.api.catalog_models(false)).await;
                             me.send(Msg::ServiceModels {
                                 host: t.name,
                                 models,
@@ -716,9 +718,11 @@ async fn host_engine_inventory(
             None
         }
     };
+    let (catalog_res, presets_res) = tokio::join!(catalog_fut, presets_fut);
     // The device's model ids join a gateway route to a lane or a variant (the Routes line).
-    let (catalog_res, presets_res, ids) = tokio::join!(catalog_fut, presets_fut, bounded(limit, api.model_ids()));
-    inventory.identities = ids.map(|r| r.identities).unwrap_or_default();
+    // After the other reads, not beside them: one more bridge connection at
+    // the same moment made ssh print over the screen.
+    inventory.identities = bounded(limit, api.model_ids()).await.map(|r| r.identities).unwrap_or_default();
     match catalog_res {
         Ok(catalog) => {
             // The whole device catalog: a record's engine may have no workload yet.
