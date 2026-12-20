@@ -25,6 +25,7 @@ mod lease_cmd;
 mod lanes_matrix;
 mod preset_cmds;
 mod records_cmds;
+mod models_cmd;
 mod serve_cmd;
 mod llamacpp_cmd;
 mod tui_cmd;
@@ -151,6 +152,17 @@ enum Command {
     /// lane or model that does not
     /// serve is left alone (exit 0). A workload name stops the workload.
     Unserve(serve_cmd::ServeArgs),
+    /// Every model, wherever it runs: this host, the enrolled hosts and the
+    /// cloud, in one list.
+    ///
+    /// A model is a name. Under it: its deployments (a host, a service and
+    /// the id the engine serves it under: a workload, a preset, a llama-swap
+    /// lane, a router model, an Ollama or LM Studio model, or a cloud
+    /// provider) and the gateway routes that reach each one. Read from the
+    /// agents and the gateway config on every call; nothing is stored.
+    /// Deployments share a model only through a declared model id
+    /// (`model id set`). `--host H` lists one host. Start one with `serve`.
+    Models(models_cmd::ModelsArgs),
     /// The model catalog: import a Python registry bundle, export one back.
     Catalog {
         #[command(subcommand)]
@@ -1036,6 +1048,7 @@ async fn dispatch(cli: &Cli, command: Command) -> Result<u8, CliError> {
             key,
         } => cmd_load(cli, &name, &model, keep_alive, force, wait, key).await,
         Command::Engine { name, json } => cmd_engine(cli, &name, json).await,
+        Command::Models(args) => models_cmd::cmd_models(cli, args).await,
         Command::Serve(args) => serve_cmd::cmd_serve(cli, args, false).await,
         Command::Unserve(args) => serve_cmd::cmd_serve(cli, args, true).await,
         Command::Restart {

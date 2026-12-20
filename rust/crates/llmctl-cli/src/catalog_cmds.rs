@@ -425,7 +425,7 @@ pub async fn cmd_model_catalog(cli: &Cli, cmd: ModelCatalogCmd) -> Result<u8, Cl
                         println!("{}", serde_json::to_string_pretty(&m).unwrap());
                     } else {
                         // The same read `serve` makes; a variant whose target is gone shows no state.
-                        let snap = crate::serve_cmd::snapshot(&client, cli.host.as_deref(), &id).await?;
+                        let snap = crate::serve_cmd::snapshot(&client, cli.host.as_deref(), Some(&id)).await?;
                         let states = llmctl_client::resolve::candidates(std::slice::from_ref(&snap), &id)
                             .into_iter()
                             .filter_map(|c| Some((c.variant?, c.state)))

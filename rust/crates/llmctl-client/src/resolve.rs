@@ -571,7 +571,7 @@ pub fn resolve(snapshots: &[HostSnapshot], name: &str, workload: Option<&str>) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::wire::LaneSummary;
 
@@ -802,7 +802,7 @@ mod tests {
     }
 
     /// The workstation: vLLM serving one preset, Ollama, LM Studio, a router, llama-swap.
-    fn workstation() -> HostSnapshot {
+    pub(crate) fn workstation() -> HostSnapshot {
         let mut vllm = running("vllm-engine", "vllm", Some("qwen3.8-27b-heretic"));
         vllm.model = "qwen3.8-27b-heretic".into();
         let mut swap = list(&["lane-a", "fwd"], &["lane-a"]);
@@ -834,7 +834,7 @@ mod tests {
 
     /// Model `qwen4` on the workstation fixture: a unit variant on basalt
     /// (default), a vendor variant on Ollama, and a lane variant.
-    fn with_qwen4(default: &str) -> HostSnapshot {
+    pub(crate) fn with_qwen4(default: &str) -> HostSnapshot {
         let mut ws = workstation();
         ws.identities = serde_json::from_value(serde_json::json!([{"id": "qwen4", "variants": [
             {"name": "basalt", "workload": "basalt", "engine_id": "qwen4-35b", "default": default == "basalt", "aliases": ["qwen4-gw"]},

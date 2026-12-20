@@ -13,12 +13,54 @@ pub struct GatewayRoute {
     pub host: String,
 }
 
-/// Routes from the gateway config; empty when the file is absent (as on the Macs).
-pub fn load_routes() -> Vec<GatewayRoute> {
+/// The gateway config and its path; `None` when the file is absent (as on the Macs).
+pub fn config_text() -> Option<(std::path::PathBuf, String)> {
     let path = std::env::var_os("CCL_LITELLM_CONFIG").map(std::path::PathBuf::from).or_else(|| {
         std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join("AI/llm-router/litellm/config.yaml"))
-    });
-    path.and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse_routes(&t)).unwrap_or_default()
+    })?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    Some((path, text))
+}
+
+/// Routes from the gateway config; empty when the file is absent.
+pub fn load_routes() -> Vec<GatewayRoute> {
+    config_text().map(|(_, t)| parse_routes(&t)).unwrap_or_default()
+}
+
+/// Every route for the model inventory (`llmctl models`). A route with a
+/// `node` runs on that host. Without one it runs on `gateway_host` when its
+/// `api_base` is this machine, else at a cloud provider.
+pub fn inventory_routes(text: &str, gateway_host: &str) -> Vec<llmctl_client::inventory::Route> {
+    let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(text) else { return Vec::new() };
+    let Some(list) = doc.get("model_list").and_then(|l| l.as_sequence()) else { return Vec::new() };
+    list.iter()
+        .filter_map(|row| {
+            let params = row.get("litellm_params")?;
+            let model = params.get("model")?.as_str()?;
+            let (prefix, upstream) = model.split_once('/').unwrap_or(("", model));
+            let info = |key: &str| row.get("model_info").and_then(|i| i.get(key)).and_then(|v| v.as_str());
+            // "http://api.z.ai/api/anthropic" -> "api.z.ai"
+            let api_host = params.get("api_base").and_then(|b| b.as_str()).map(|b| {
+                let rest = b.split_once("://").map_or(b, |(_, r)| r);
+                rest.split(['/', ':']).next().unwrap_or(rest).to_string()
+            });
+            let here = api_host.as_deref().is_some_and(|h| h == "127.0.0.1" || h == "localhost");
+            let host = match info("node") {
+                Some("desktop") => Some("workstation".to_string()),
+                Some(node) => Some(node.to_string()),
+                None if here => Some(gateway_host.to_string()),
+                None => None,
+            };
+            Some(llmctl_client::inventory::Route {
+                name: row.get("model_name")?.as_str()?.to_string(),
+                upstream: upstream.to_string(),
+                provider: api_host.filter(|_| !here).unwrap_or_else(|| prefix.to_string()),
+                host,
+                engine: info("engine").map(String::from),
+                note: info("role").or(info("desc")).map(String::from),
+            })
+        })
+        .collect()
 }
 
 /// Read only `model_name`, `litellm_params.model` and `model_info.node` of each route.
@@ -181,6 +223,26 @@ mod tests {
         assert_eq!(route_for(&routes, "workstation", "qwen4-35b").map(|r| r.name.as_str()), Some("local"));
         assert!(route_for(&routes, "m5", "qwen35b-m1").is_none());
         assert!(parse_routes("not: [yaml").is_empty());
+    }
+
+    #[test]
+    fn inventory_routes_place_each_route_on_a_host_or_in_the_cloud() {
+        let cfg = "model_list:\n- model_name: fast\n  litellm_params: {model: openai/qwen35b-m1, api_base: 'http://127.0.0.1:28099/v1'}\n  model_info: {node: mbp2, engine: omlx, role: fast tier}\n- model_name: local\n  litellm_params: {model: openai/qwen4-35b, api_base: 'http://127.0.0.1:4100/v1'}\n  model_info: {node: desktop, desc: default}\n- model_name: embed\n  litellm_params: {model: openai/nomic, api_base: 'http://127.0.0.1:11434/v1'}\n- model_name: glm\n  litellm_params: {model: anthropic/glm-5.4, api_base: 'https://api.z.ai/api/anthropic'}\n- model_name: judge\n  litellm_params: {model: openrouter/google/gemini}\n";
+        let got: Vec<_> = inventory_routes(cfg, "workstation")
+            .into_iter()
+            .map(|r| (r.name, r.upstream, r.host, r.provider, r.note))
+            .collect();
+        let s = |v: &str| v.to_string();
+        assert_eq!(
+            got,
+            vec![
+                (s("fast"), s("qwen35b-m1"), Some(s("mbp2")), s("openai"), Some(s("fast tier"))),
+                (s("local"), s("qwen4-35b"), Some(s("workstation")), s("openai"), Some(s("default"))),
+                (s("embed"), s("nomic"), Some(s("workstation")), s("openai"), None),
+                (s("glm"), s("glm-5.4"), None, s("api.z.ai"), None),
+                (s("judge"), s("google/gemini"), None, s("openrouter"), None),
+            ]
+        );
     }
 
     #[test]

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Add `llmctl models` and `llmctl models show NAME`: one inventory of every
+  model on this host, the enrolled hosts and the cloud. Each model lists its
+  deployments (workload, preset, llama-swap lane, router model, Ollama or
+  LM Studio model, cloud provider) with state and the `serve` command, and the
+  gateway routes that reach each one. The CLI computes it on each call from
+  reads the agents already answer and from the gateway config; no store and no
+  agent route is new. [User guide](docs/USER-GUIDE.md#models).
 - Borrowing a workload: `llmctl stop <w> --temporary` records an ordinary
   stop (`manual_stop: false`) instead of a manual one, and
   `llmctl intent <w> --accept-observed [--confirm]` records a fresh

@@ -12,6 +12,7 @@ The native `llmctl-next` compatibility executable uses the same implementation.
 | Hosts and workloads | `status`, `health`, `host`, `engine`, `intent` | Fresh observations and recorded intent remain distinct. |
 | Operator interface | `tui`, `logs`, `ops`, `op`, `audit` | Starts on **Engines** to browse models by engine across hosts; TUI mutations go through the same host-agent API as CLI mutations. |
 | Workload lifecycle | `run`, `stop`, `restart` | Agent admission, readiness, journal and recovery; no Python fallback. |
+| Every model | `models`, `models show` | One list across this host, the enrolled hosts and the cloud. Read on each call from the agents and the gateway config; nothing is stored. |
 | One model by name | `serve`, `unserve` | Find the model on one host, then send the request of the old verb for its origin: `run`/`stop`, `lanes swap`/`lanes stop`, `llamacpp load`/`unload`, `load`/`unload`. No check is added or removed. |
 | Vendor models | `load`, `unload` | Engine-specific API actions through the agent; unsupported operations refuse. |
 | Model records and weights | `model`, `catalog`, `stores` | Record deletion and weight removal are separate operations. `model get --pick-gguf` or `--gguf-file` selects exact pinned GGUF files. |
@@ -33,6 +34,45 @@ Before the canonical path exists, the default reuses existing `llmctl-next` or
 `llmctl-next-m4a` state. Selection performs no state copy or initialization.
 [Migrate the entire active state](OPERATIONS.md#agent-state-and-name-migration)
 and preserve the old path aliases; do not create an empty second agent directory.
+
+## models
+
+`llmctl models` lists every model in one place: the models of this host, of each
+enrolled host, and the cloud models of the gateway. The workstation has the
+enrolled hosts and the gateway config, so run it there for the whole fleet.
+
+Three things are separate:
+
+- A **model** is a name. It is a declared model id (`model id set`), else the
+  name that the engine uses.
+- A **deployment** is one place that can serve the model: a host, a service and
+  the id that the engine serves it under. The kinds are `unit`, `preset`, `lane`,
+  `router_model`, `vendor_model` (Ollama, LM Studio) and `cloud`. `weights` is a
+  catalog record that no engine lists as servable now. `gateway` is a model that
+  only the gateway names.
+- A **route** is a gateway name that a client sends as `model`.
+
+| Command | Result |
+| --- | --- |
+| `llmctl models` | One line for each model: state, where it is, its routes. |
+| `llmctl models TEXT` | The models with TEXT in a name, a host, a service, an engine, a state or a route. |
+| `llmctl models --serving` | The models that serve or are loaded now. |
+| `llmctl models show NAME` | One model. NAME is the model, an engine id, a lane or a route. Each deployment shows its state, the `serve` command that starts it, and its routes. |
+| `llmctl --host H models` | One host only. |
+| `llmctl models --json` | The same data for a program: `models`, `routes`, `hosts`, `not_asked`, `gateway_config`. |
+
+States: `Serving` and `Loaded` (in memory now), `Available` (the service can load
+it), `Cloud`, `Gateway only` (a route names it; llmctl has no record on that
+host), `Not asked` (its host did not answer), `On disk` (its service is stopped),
+`Catalog only` (its service runs and does not list it).
+
+Two deployments are one model only through a declared link: a model id, or a
+route whose host and upstream id name the deployment. Similar names do not link.
+To put two builds under one name, declare a model id: `llmctl model id set`.
+
+The list is read on each call. It makes no request to a model. A host that does
+not answer shows as `not asked`. On a host without the gateway config the list
+has no routes and says so.
 
 ## serve and unserve
 
@@ -96,7 +136,7 @@ gateway alias file; that file alone does not create a live route.
 
 ## Observations and results
 
-`model list` shows catalog records. `engine WORKLOAD` asks an engine what it can
+`models` shows every model with its deployments and routes. `model list` shows catalog records. `engine WORKLOAD` asks an engine what it can
 serve and what is loaded. `status` includes observed readiness and intent. A model
 name in a listing is not proof of successful generation.
 

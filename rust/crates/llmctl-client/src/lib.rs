@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod client;
 pub mod lease;
 pub mod llamacpp;
+pub mod inventory;
 pub mod oplock;
 pub mod resolve;
 pub mod wire;

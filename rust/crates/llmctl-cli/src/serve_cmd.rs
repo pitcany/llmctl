@@ -96,8 +96,8 @@ async fn bounded<T>(f: impl std::future::Future<Output = Result<T, ClientError>>
 
 /// What one host knows about `name`: its workloads, its presets (when it
 /// runs vLLM) and, when no workload or preset alias matches, the models of
-/// its model servers. Reads only.
-pub(crate) async fn snapshot(client: &ControlClient, host: Option<&str>, name: &str) -> Result<HostSnapshot, ClientError> {
+/// its model servers. Without a name (`llmctl models`): all of it. Reads only.
+pub(crate) async fn snapshot(client: &ControlClient, host: Option<&str>, name: Option<&str>) -> Result<HostSnapshot, ClientError> {
     let status = bounded(client.status()).await?;
     let mut snap = HostSnapshot {
         host: host.map(String::from).unwrap_or(status.host),
@@ -110,7 +110,7 @@ pub(crate) async fn snapshot(client: &ControlClient, host: Option<&str>, name: &
     }
     // An agent before model ids (ADR-145 M2) has none.
     snap.identities = bounded(client.model_ids()).await.map(|r| r.identities).unwrap_or_default();
-    if snap.workloads.iter().any(|w| w.name == name) || snap.presets.iter().any(|p| p.alias == name) {
+    if name.is_some_and(|name| snap.workloads.iter().any(|w| w.name == name) || snap.presets.iter().any(|p| p.alias == name)) {
         return Ok(snap);
     }
     for w in &snap.workloads {
@@ -157,7 +157,7 @@ async fn serve(cli: &Cli, args: &ServeArgs, unserve: bool) -> Result<u8, CliErro
     }
     let name = args.model.as_str();
     let client = connect(cli)?;
-    let snap = snapshot(&client, cli.host.as_deref(), name).await?;
+    let snap = snapshot(&client, cli.host.as_deref(), Some(name)).await?;
     let c = match resolve(std::slice::from_ref(&snap), name, args.workload.as_deref()) {
         Ok(c) => c,
         Err(Unresolved::Ambiguous(found)) => {
@@ -427,7 +427,7 @@ async fn ask_elsewhere(searched: Option<&str>, name: &str) -> Vec<(String, Resul
             let (host, alias, name) = (h.name.clone(), h.ssh_alias.clone(), name.to_string());
             let task = tokio::spawn(async move {
                 let client = ControlClient::connect_bridge(&alias);
-                match tokio::time::timeout(limit(), snapshot(&client, Some(&host), &name)).await {
+                match tokio::time::timeout(limit(), snapshot(&client, Some(&host), Some(&name))).await {
                     Ok(r) => r.map_err(|e| e.to_string()),
                     Err(_) => Err(format!("no answer within {} s", limit().as_secs())),
                 }

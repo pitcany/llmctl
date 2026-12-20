@@ -5155,3 +5155,53 @@ async fn serve_verb_loads_and_unloads_an_ollama_tag_and_dry_run_sends_nothing() 
     // The fake engine answers the unload itself (it does not reach the stand-in).
     assert!(text(&out).contains("unload tiny:latest from svc") && text(&out).contains("Succeeded"), "{}", text(&out));
 }
+
+// ---- models -------------------------------------------------------------------
+
+/// `models` lists a workload's model beside the gateway's cloud models, names
+/// the route that reaches each, and prints the `serve` line that starts it.
+#[test]
+fn models_lists_a_unit_with_its_route_beside_a_cloud_model() {
+    let d = spawn_daemon();
+    let cfg = d.socket.parent().unwrap().join("gateway.yaml");
+    std::fs::write(
+        &cfg,
+        "model_list:\n- model_name: code\n  litellm_params: {model: openai/fake/coder, api_base: 'http://127.0.0.1:1/v1'}\n  model_info: {role: coding}\n- model_name: frontier\n  litellm_params: {model: anthropic/claude-x}\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
+            .arg("--socket")
+            .arg(&d.socket)
+            .args(args)
+            .env("CCL_LITELLM_CONFIG", &cfg)
+            .output()
+            .expect("run llmctl-next")
+    };
+    let out = run(&["models", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let model = |name: &str| {
+        v["models"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap_or_else(|| panic!("no {name} in {v}")).clone()
+    };
+    let coder = &model("fake/coder")["deployments"][0];
+    assert_eq!(
+        (&coder["service"], &coder["kind"], &coder["serve"], &coder["routes"][0]),
+        (&"coder".into(), &"unit".into(), &"llmctl serve coder".into(), &"code".into()),
+        "{coder}"
+    );
+    let cloud = model("claude-x");
+    assert_eq!((&cloud["state"], &cloud["deployments"][0]["host"]), (&"Cloud".into(), &"cloud".into()));
+    assert_eq!(v["not_asked"].as_array().unwrap().len(), 0);
+
+    // The list and a search by route; one model by its route name.
+    let t = text(&run(&["models", "frontier"]));
+    assert!(t.contains("claude-x") && !t.contains("fake/coder"), "{t}");
+    let out = run(&["models", "show", "code"]);
+    let t = text(&out);
+    assert!(out.status.success() && t.contains("start      llmctl serve coder") && t.contains("route      code  (coding)"), "{t}");
+    assert_eq!(run(&["models", "show", "no-such-model"]).status.code(), Some(5));
+    // The printed line is one `serve` takes.
+    let out = cli(&d.socket, &["serve", "coder", "--dry-run"]);
+    assert!(out.status.success(), "{}", text(&out));
+}
