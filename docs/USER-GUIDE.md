@@ -59,16 +59,23 @@ Three things are separate:
 | `llmctl models --serving` | The models that serve or are loaded now. |
 | `llmctl models show NAME` | One model. NAME is the model, an engine id, a lane or a route. Each deployment shows its state, the `serve` command that starts it, and its routes. |
 | `llmctl --host H models` | One host only. |
-| `llmctl models --json` | The same data for a program: `models`, `routes`, `hosts`, `not_asked`, `gateway_config`. |
+| `llmctl models --json` | The same data for a program: `models`, `routes`, `hosts`, `not_asked`, `notes`, `gateway_config`. |
 
 States: `Serving` and `Loaded` (in memory now), `Available` (the service can load
 it), `Cloud`, `Gateway only` (a route names it; llmctl has no record on that
-host), `Not asked` (its host did not answer), `On disk` (its service is stopped),
-`Catalog only` (its service runs and does not list it).
+host), `Not asked` (its host did not answer), `Catalog only` (a catalog record
+that no engine lists as servable now; the list does not check that the weights
+exist, `llmctl model scan` does).
 
-Two deployments are one model only through a declared link: a model id, or a
-route whose host and upstream id name the deployment. Similar names do not link.
-To put two builds under one name, declare a model id: `llmctl model id set`.
+Two deployments with different names are one model only through a declared
+link: a model id, or a route whose host names the deployment by its engine id or
+preset alias. Similar names do not link. Without a model id the name is the exact
+id of the engine, so two hosts that list the same exact id show as one model. A
+cloud model does not join a fleet model. To put two builds under one name,
+declare a model id: `llmctl model id set`.
+
+A `note:` line names a model server that did not answer, and lane records that
+are older than their config file (a lane start is refused until `lanes import`).
 
 The list is read on each call. It makes no request to a model. A host that does
 not answer shows as `not asked`. On a host without the gateway config the list

@@ -113,13 +113,25 @@ pub(crate) async fn snapshot(client: &ControlClient, host: Option<&str>, name: O
     if name.is_some_and(|name| snap.workloads.iter().any(|w| w.name == name) || snap.presets.iter().any(|p| p.alias == name)) {
         return Ok(snap);
     }
-    for w in &snap.workloads {
+    for w in &snap.workloads.clone() {
         let kind = engine_kind(w);
         if !model_server(kind) {
             continue;
         }
         let list = if kind == "llama_swap" {
-            let Ok(status) = bounded(client.lanes_status(&w.name)).await else { continue };
+            let status = match bounded(client.lanes_status(&w.name)).await {
+                Ok(status) => status,
+                Err(e) => {
+                    snap.notes.push(format!("not read: {} ({e}); its lanes are not listed", w.name));
+                    continue;
+                }
+            };
+            if status.drift {
+                snap.notes.push(format!(
+                    "{}: {} changed since the lane records were imported; a lane start is refused until `llmctl lanes import {}`",
+                    w.name, status.config_path, w.name
+                ));
+            }
             // The running lanes, from a dry-run stop of the first lane (as the TUI reads them).
             let running = match status.lanes.first() {
                 Some(first) => bounded(client.lanes_swap(&llmctl_client::wire::LaneSwapRequest {
@@ -138,7 +150,11 @@ pub(crate) async fn snapshot(client: &ControlClient, host: Option<&str>, name: O
             };
             Some(ModelList::from_lanes(status, running))
         } else if w.process.eq_ignore_ascii_case("running") {
-            bounded(client.engine_report(&w.name)).await.ok().and_then(ModelList::from_engine_report)
+            let list = bounded(client.engine_report(&w.name)).await.ok().and_then(ModelList::from_engine_report);
+            if list.is_none() {
+                snap.notes.push(format!("not read: {} (its engine gave no model list); its models are not listed", w.name));
+            }
+            list
         } else {
             None
         };

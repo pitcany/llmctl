@@ -57,6 +57,9 @@ pub fn inventory_routes(text: &str, gateway_host: &str) -> Vec<llmctl_client::in
                 provider: api_host.filter(|_| !here).unwrap_or_else(|| prefix.to_string()),
                 host,
                 engine: info("engine").map(String::from),
+                port: params.get("api_base").and_then(|b| b.as_str()).filter(|_| here).and_then(|b| {
+                    b.split_once("://").map_or(b, |(_, r)| r).split('/').next()?.rsplit_once(':')?.1.parse().ok()
+                }),
                 note: info("role").or(info("desc")).map(String::from),
             })
         })

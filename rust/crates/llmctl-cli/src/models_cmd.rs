@@ -83,17 +83,23 @@ pub(crate) async fn cmd_models(cli: &Cli, args: ModelsArgs) -> Result<u8, CliErr
     let mut snapshots = Vec::new();
     let mut weights = BTreeMap::new();
     let mut not_asked = Vec::new();
-    for (host, answer) in answers {
+    let mut local_name = None;
+    for (i, (host, answer)) in answers.into_iter().enumerate() {
         match answer {
             Ok((snap, rows)) => {
+                // The first ask is the local agent, unless --host sent it elsewhere.
+                if i == 0 && cli.host.is_none() {
+                    local_name = Some(snap.host.clone());
+                }
                 weights.insert(snap.host.clone(), rows);
                 snapshots.push(snap);
             }
             Err(why) => not_asked.push((host, why)),
         }
     }
-    // The first answer is this host; with --host every command needs the flag.
-    let local = if cli.host.is_some() { "" } else { snapshots.first().map(|s| s.host.as_str()).unwrap_or("") };
+    // Only this host's own answer names it; with --host every command needs the flag.
+    let local = local_name.as_deref().unwrap_or("");
+    let notes: Vec<String> = snapshots.iter().flat_map(|s| s.notes.iter().map(move |n| format!("{}: {n}", s.host))).collect();
     let config = gateway::config_text();
     let gateway_host = if local.is_empty() { "workstation" } else { local };
     let routes: Vec<Route> = config.as_ref().map(|(_, t)| gateway::inventory_routes(t, gateway_host)).unwrap_or_default();
@@ -106,16 +112,31 @@ pub(crate) async fn cmd_models(cli: &Cli, args: ModelsArgs) -> Result<u8, CliErr
         return Ok(3);
     }
     let hosts: Vec<&str> = snapshots.iter().map(|s| s.host.as_str()).collect();
-    let source = Source { hosts, not_asked: &not_asked, config: config.as_ref().map(|(p, _)| p.display().to_string()), routes: &routes };
+    let source = Source {
+        hosts,
+        not_asked: &not_asked,
+        notes: &notes,
+        config: config.as_ref().map(|(p, _)| p.display().to_string()),
+        routes: &routes,
+        // Nothing but this host was asked: say where the fleet list is.
+        alone: cli.host.is_none() && enroll::load_hosts().hosts.is_empty() && config.is_none(),
+    };
     match args.command {
         Some(ModelsCommand::Show { name, json }) => Ok(show(&models, &name, json, &source)),
         None => {
             let query = args.query.map(|q| q.to_lowercase());
-            let kept: Vec<&Model> = models
+            let serving = |state: &str| matches!(state, "Serving" | "Loaded");
+            // --serving keeps the deployments in memory now, and the models that have one.
+            let narrowed: Vec<Model> = models
                 .iter()
                 .filter(|m| query.as_deref().is_none_or(|q| m.matches(q)))
-                .filter(|m| !args.serving || matches!(m.state.as_str(), "Serving" | "Loaded"))
+                .filter(|m| !args.serving || serving(&m.state))
+                .map(|m| Model {
+                    deployments: m.deployments.iter().filter(|d| !args.serving || serving(&d.state)).cloned().collect(),
+                    ..m.clone()
+                })
                 .collect();
+            let kept: Vec<&Model> = narrowed.iter().collect();
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&source.json(&kept)).unwrap());
             } else {
@@ -130,8 +151,11 @@ pub(crate) async fn cmd_models(cli: &Cli, args: ModelsArgs) -> Result<u8, CliErr
 struct Source<'a> {
     hosts: Vec<&'a str>,
     not_asked: &'a [(String, String)],
+    /// Reads that one host answered only in part, or with records older than their file.
+    notes: &'a [String],
     config: Option<String>,
     routes: &'a [Route],
+    alone: bool,
 }
 
 impl Source<'_> {
@@ -143,6 +167,7 @@ impl Source<'_> {
             "routes": named,
             "hosts": self.hosts,
             "not_asked": self.not_asked.iter().map(|(h, why)| serde_json::json!({"host": h, "why": why})).collect::<Vec<_>>(),
+            "notes": self.notes,
             "gateway_config": self.config,
         })
     }
@@ -150,6 +175,12 @@ impl Source<'_> {
     fn footer(&self) {
         for (host, why) in self.not_asked {
             println!("not asked: {host} ({why})");
+        }
+        for note in self.notes {
+            println!("note: {note}");
+        }
+        if self.alone {
+            println!("this host only: it has no enrolled hosts. The whole fleet: run `llmctl models` on the workstation");
         }
         match &self.config {
             Some(path) => println!("routes: {} from {path}", self.routes.len()),
@@ -212,7 +243,7 @@ fn show(models: &[Model], name: &str, json: bool, source: &Source<'_>) -> u8 {
             println!("      engine id  {}", d.id);
             match (&d.serve, d.kind.as_str()) {
                 (Some(line), _) => println!("      start      {line}"),
-                (None, "weights") => println!("      start      not servable now: its service is stopped or does not list it"),
+                (None, "weights") => println!("      start      not servable now: a catalog record; its service is stopped or does not list it (`llmctl model scan` checks the weights)"),
                 (None, CLOUD) => {}
                 (None, _) => println!("      start      not through llmctl: only the gateway names it here"),
             }

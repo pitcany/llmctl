@@ -4,8 +4,11 @@
 //!
 //! Three things stay apart: a model (a name), a deployment (one host, service
 //! and engine id that can serve it) and a route (a gateway name a client sends).
-//! Deployments group under one model only through a declared link: a model id
-//! (ADR-145) or a route's own host and upstream. Never through similar names.
+//! Deployments with different names are one model only through a declared
+//! link: a model id (ADR-145), or a route whose host names the deployment by
+//! its engine id or preset alias. Never through similar names. Without a
+//! model id the name is the engine's exact id, so two hosts that list the
+//! same exact id show as one model; a cloud model never joins a local one.
 
 use crate::resolve::{
     candidates, canonical_kind, engine_family, engine_kind, model_server, ollama_tag_eq, resolve, verified_model,
@@ -32,6 +35,9 @@ pub struct Route {
     pub host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    /// The port of the route's `api_base`, when it is on the gateway's machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -49,6 +55,9 @@ pub struct Deployment {
     /// (a catalog record nothing lists as servable now), `gateway` (only the
     /// gateway names it) or `cloud`.
     pub kind: String,
+    /// The preset alias, for a preset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
     /// What the engine calls the model.
     pub id: String,
     /// The model-id variant this deployment is (ADR-145).
@@ -113,7 +122,7 @@ fn rank(state: &str) -> u8 {
         "Available" => 1,
         "Cloud" => 2,
         "Gateway only" | "Not asked" => 3,
-        "On disk" | "Catalog only" => 5,
+        "Catalog only" => 5,
         _ => 4,
     }
 }
@@ -226,6 +235,7 @@ pub fn build(
                     service: c.workload.clone(),
                     engine: lane_engine.cloned().unwrap_or_else(|| c.kind.clone()),
                     kind: c.origin.label().to_string(),
+                    preset: c.preset.clone(),
                     id: c.id.clone(),
                     variant: c.variant.clone(),
                     state: c.state.clone(),
@@ -264,8 +274,6 @@ pub fn build(
                 [one] => Some(*one),
                 _ => None,
             };
-            // The service runs and its list was read, yet the model is not in it.
-            let listed = service.is_some_and(|w| snap.is_some_and(|s| s.models.contains_key(&w.name)));
             deps.push((
                 row.name.clone(),
                 Deployment {
@@ -273,9 +281,11 @@ pub fn build(
                     service: service.map(|w| w.name.clone()).unwrap_or_else(|| "-".into()),
                     engine: row.engine.clone(),
                     kind: "weights".into(),
+                    preset: None,
                     id: row.source.clone().unwrap_or_else(|| row.name.clone()),
                     variant: None,
-                    state: if listed { "Catalog only" } else { "On disk" }.into(),
+                    // A record, not proof: nothing here checked that the weights exist.
+                    state: "Catalog only".into(),
                     serve: None,
                     port: None,
                     remote: false,
@@ -301,6 +311,7 @@ pub fn build(
                 service: if r.host.is_some() { "-".into() } else { r.provider.clone() },
                 engine: r.engine.clone().unwrap_or_else(|| r.provider.clone()),
                 kind: if r.host.is_some() { "gateway" } else { CLOUD }.into(),
+                preset: None,
                 id: r.upstream.clone(),
                 variant: None,
                 state: match (&r.host, asked) {
@@ -317,9 +328,13 @@ pub fn build(
             },
         ));
     }
+    let local_names: std::collections::BTreeSet<String> =
+        deps.iter().filter(|(_, d)| d.host != CLOUD).map(|(m, _)| m.clone()).collect();
     let mut by_name: BTreeMap<String, Vec<Deployment>> = BTreeMap::new();
     for (model, d) in deps {
-        by_name.entry(model).or_default().push(d);
+        // The same string at a provider is not a declared link to a fleet model.
+        let name = if d.host == CLOUD && local_names.contains(&model) { format!("{model} ({})", d.service) } else { model };
+        by_name.entry(name).or_default().push(d);
     }
     let mut models: Vec<Model> = by_name
         .into_iter()
@@ -349,9 +364,24 @@ fn route_targets(snapshots: &[HostSnapshot], deps: &[(String, Deployment)], r: &
         return on_host(&|m, d| *m == r.upstream && d.service == r.provider);
     }
     let by_id = |weights: bool| {
-        on_host(&|_, d| (d.kind == "weights") == weights && ollama_tag_eq(&d.id, &r.upstream))
+        on_host(&|_, d| {
+            (d.kind == "weights") == weights
+                && (ollama_tag_eq(&d.id, &r.upstream) || d.preset.as_deref() == Some(r.upstream.as_str()))
+        })
     };
     let served = by_id(false);
+    if served.len() > 1 {
+        // Two services list the id: the route reaches the one on its port, else of its engine.
+        for same in [
+            &(|d: &Deployment| r.port.is_some() && d.port == r.port) as &dyn Fn(&Deployment) -> bool,
+            &|d: &Deployment| r.engine.as_deref() == Some(d.engine.as_str()),
+        ] {
+            let narrowed: Vec<usize> = served.iter().copied().filter(|i| same(&deps[*i].1)).collect();
+            if !narrowed.is_empty() {
+                return narrowed;
+            }
+        }
+    }
     if !served.is_empty() {
         return served;
     }
@@ -484,6 +514,27 @@ mod tests {
     }
 
     #[test]
+    fn a_route_reaches_one_service_and_a_cloud_name_stays_apart() {
+        let mut ws = workstation();
+        ws.models.get_mut("lm-studio").unwrap().available.push("lane-a".into());
+        ws.workloads.iter_mut().find(|w| w.name == "lm-studio").unwrap().port = 1234;
+        let routes = [
+            Route { port: Some(1234), ..route("lm", "lane-a", Some("workstation")) },
+            // A preset alias is a name `serve` takes on that host.
+            route("q27", "qwen27b", Some("workstation")),
+            route("zai", "lane-a", None),
+        ];
+        let models = build(&[ws], &BTreeMap::new(), &routes, "workstation");
+        let lane = find(&models, "lane-a");
+        let with_route: Vec<&str> = lane.deployments.iter().filter(|d| !d.routes.is_empty()).map(|d| d.service.as_str()).collect();
+        assert_eq!(with_route, ["lm-studio"]);
+        assert!(lane.deployments.iter().all(|d| d.host != CLOUD));
+        assert_eq!(find(&models, "lane-a (anthropic)").state, "Cloud");
+        assert_eq!(find(&models, "qwen3.8-27b").routes(), ["q27"]);
+        assert!(!models.iter().any(|m| m.name == "qwen27b"));
+    }
+
+    #[test]
     fn a_catalog_record_is_the_weights_of_the_deployment_its_engine_lists() {
         let weights = BTreeMap::from([(
             "workstation".to_string(),
@@ -495,7 +546,6 @@ mod tests {
         // An Ollama record without a tag is `:latest`.
         let nomic = find(&models, "nomic-embed-text:latest");
         assert_eq!((nomic.deployments[0].size_bytes, nomic.routes()), (Some(7), vec!["embed"]));
-        // Ollama runs and does not list it; the router does not either.
         assert_eq!(find(&models, "lost").state, "Catalog only");
         assert_eq!(find(&models, "big-gguf").deployments[0].kind, "weights");
         assert!(find(&models, "lost").deployments[0].serve.is_none());
@@ -509,7 +559,7 @@ mod tests {
         let weights = BTreeMap::from([("workstation".to_string(), vec![row("gemma-3", "lmstudio")])]);
         let models = build(&[ws], &weights, &[], "workstation");
         let d = &find(&models, "gemma-3").deployments[0];
-        assert_eq!((d.state.as_str(), d.service.as_str()), ("On disk", "lm-studio"));
+        assert_eq!((d.state.as_str(), d.service.as_str()), ("Catalog only", "lm-studio"));
     }
 
     #[test]

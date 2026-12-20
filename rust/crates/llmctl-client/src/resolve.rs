@@ -240,6 +240,9 @@ pub struct HostSnapshot {
     pub models: BTreeMap<String, ModelList>,
     /// The host's model ids (ADR-145); none from an agent before M2.
     pub identities: Vec<llmctl_core::catalog::ModelIdentity>,
+    /// What a full read (`llmctl models`) could not trust: a model server
+    /// that did not answer, lane records older than their file.
+    pub notes: Vec<String>,
 }
 
 /// How a name reaches a model: the old verb family it maps to.
@@ -829,6 +832,7 @@ pub(crate) mod tests {
             ]
             .into(),
             identities: vec![],
+            notes: vec![],
         }
     }
 

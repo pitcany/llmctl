@@ -5205,3 +5205,39 @@ fn models_lists_a_unit_with_its_route_beside_a_cloud_model() {
     let out = cli(&d.socket, &["serve", "coder", "--dry-run"]);
     assert!(out.status.success(), "{}", text(&out));
 }
+
+/// An enrolled host that does not answer is named, and this host's `serve`
+/// lines stay without `--host`.
+#[test]
+fn models_names_a_host_that_does_not_answer() {
+    let d = spawn_daemon();
+    std::fs::write(
+        d.data_dir().join("hosts.json"),
+        serde_json::to_vec(&serde_json::json!({"hosts": [{
+            "name": "ghost", "io_platform_uuid": "u", "ssh_alias": "llmctl-e2e-ghost.invalid",
+            "remote_bin": "/nope", "remote_data_dir": "/nope", "arch": "arm64",
+            "enrolled_at": "2026-12-14T00:00:00Z"
+        }]}))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg = d.socket.parent().unwrap().join("gateway.yaml");
+    std::fs::write(&cfg, "model_list:\n- model_name: far\n  litellm_params: {model: openai/x}\n  model_info: {node: ghost}\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_llmctl-next"))
+        .arg("--socket")
+        .arg(&d.socket)
+        .args(["models", "--json"])
+        .env("LLMCTL_NEXT_STATUS_TIMEOUT_S", "2")
+        .env("CCL_LITELLM_CONFIG", &cfg)
+        .output()
+        .expect("run llmctl-next");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["not_asked"][0]["host"], "ghost", "{v}");
+    assert!(v["not_asked"][0]["why"].as_str().is_some_and(|w| !w.is_empty()));
+    let models = v["models"].as_array().unwrap();
+    let state = |name: &str| models.iter().find(|m| m["name"] == name).map(|m| m["state"].clone());
+    assert_eq!(state("x"), Some("Not asked".into()), "{v}");
+    let coder = models.iter().find(|m| m["name"] == "fake/coder").unwrap();
+    assert_eq!(coder["deployments"][0]["serve"], "llmctl serve coder");
+}
