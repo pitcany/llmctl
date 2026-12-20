@@ -167,7 +167,9 @@ fn enumerate(snap: &HostSnapshot) -> Vec<(String, Candidate)> {
         let variants = candidates(std::slice::from_ref(snap), m.id.as_str());
         for c in variants.into_iter().filter(|c| c.name_kind == NameKind::ModelId) {
             out.retain(|(_, p)| {
-                !(p.workload == c.workload
+                // Only the plain candidate: one unit can hold several variants (profiles).
+                !(p.variant.is_none()
+                    && p.workload == c.workload
                     && p.origin == c.origin
                     && p.preset == c.preset
                     && (c.origin == Origin::Unit || p.id == c.id))
@@ -439,6 +441,21 @@ mod tests {
         let mut idle = with_qwen4("basalt");
         idle.models.clear();
         assert_eq!(serve(&build(&[idle], &BTreeMap::new(), &[], "workstation")).as_deref(), Some("llmctl serve qwen4"));
+    }
+
+    #[test]
+    fn two_models_on_one_unit_by_profile_are_both_listed() {
+        let mut ws = workstation();
+        ws.identities = serde_json::from_value(serde_json::json!([
+            {"id": "flash", "variants": [{"name": "strata", "workload": "basalt", "engine_id": "flash-strata", "default": true, "profile_env": "/e/flash"}]},
+            {"id": "flash-unc", "variants": [{"name": "strata", "workload": "basalt", "engine_id": "flash-unc-strata", "default": true, "profile_env": "/e/unc"}]}]))
+        .unwrap();
+        let models = build(&[ws], &BTreeMap::new(), &[route("flash-unc", "flash-unc", Some("workstation"))], "workstation");
+        assert_eq!(find(&models, "flash").deployments[0].serve.as_deref(), Some("llmctl serve flash"));
+        let unc = find(&models, "flash-unc");
+        assert_eq!((unc.deployments.len(), unc.deployments[0].id.as_str(), unc.routes()), (1, "flash-unc-strata", vec!["flash-unc"]));
+        // The unit's own served name is neither of them.
+        assert!(!models.iter().any(|m| m.name == "qwen4-35b"));
     }
 
     #[test]
