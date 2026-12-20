@@ -49,7 +49,7 @@ pub async fn sample(state: &AppState) {
     };
     let ts = Utc::now();
     let mut rows = Vec::new();
-    for def in inv.workloads.iter().filter(|d| matches!(d.engine_kind, EngineKind::Vllm | EngineKind::Strata)) {
+    for def in inv.workloads.iter().filter(|d| d.engine_kind == EngineKind::Vllm || d.engine_kind.has_strata_metrics()) {
         let verified = observations.iter().find_map(|o| match &o.served_model {
             ServedModel::Verified { model } if o.workload == def.name && o.process == ProcessState::Running => {
                 Some(model.clone())
@@ -65,7 +65,7 @@ pub async fn sample(state: &AppState) {
         else {
             continue;
         };
-        let mut s = if def.engine_kind == EngineKind::Strata {
+        let mut s = if def.engine_kind.has_strata_metrics() {
             // Strata answers JSON; a sample only when it names the verified model.
             match crate::metrics::strata_engine_sample(&body) {
                 Some((served, s)) if served == verified => s,

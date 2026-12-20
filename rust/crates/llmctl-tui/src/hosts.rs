@@ -221,6 +221,7 @@ pub fn engine_label(kind: &str) -> &str {
         "unspecified" => "Unspecified engine",
         "llama_swap" => "llama-swap",
         "strata" => "Strata",
+        "basalt" => "Basalt",
         "ollama" => "Ollama",
         "vllm" => "vLLM",
         "llama_cpp" => "llama.cpp",

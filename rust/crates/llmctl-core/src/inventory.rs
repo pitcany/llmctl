@@ -433,6 +433,15 @@ impl HostInventory {
                 changed = true;
                 continue;
             }
+            // Basalt units were adopted as `strata` before Basalt had a kind.
+            if w.engine_kind == EngineKind::Strata
+                && matches!(&w.ownership, crate::launch::Ownership::Managed { definition, .. }
+                    if definition.program_kind() == Some(EngineKind::Basalt))
+            {
+                w.engine_kind = EngineKind::Basalt;
+                changed = true;
+                continue;
+            }
             if !w.engine_kind.is_legacy() {
                 continue;
             }
@@ -837,6 +846,16 @@ mod tests {
         assert!(fixed.migrated().is_none());
         inv.workloads[0].engine_kind = EngineKind::Vllm;
         assert!(inv.migrated().is_none());
+        // The Strata server keeps its kind; a unit whose program is `basalt` gets its own.
+        inv.workloads[0].engine_kind = EngineKind::Strata;
+        assert!(inv.migrated().is_none());
+        let crate::launch::Ownership::Managed { definition, .. } = &mut inv.workloads[0].ownership else {
+            panic!("fixture has no pinned launch");
+        };
+        definition.exec_start[0].path = "/opt/basalt-0.7.3/bin/basalt".into();
+        let fixed = inv.migrated().unwrap();
+        assert_eq!(fixed.workloads[0].engine_kind, EngineKind::Basalt);
+        assert!(fixed.migrated().is_none());
     }
 
     /// The M4a schema bump: a pre-M4 file loads (flat recipe →

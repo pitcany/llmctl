@@ -131,3 +131,50 @@ fn pack_references_do_not_turn_the_same_weights_into_a_setup_candidate() {
     assert_eq!(rows.len(), 1);
     assert!(rows[0].configs.is_empty());
 }
+
+#[test]
+fn a_config_named_by_a_variable_is_found_beside_the_environment_file_and_basalt_adds_no_folder() {
+    let tmp = tempdir().unwrap();
+    let (install, services, other) = (tmp.path().join("strata"), tmp.path().join("services"), tmp.path().join("other"));
+    let models = install.join("models");
+    for d in [&models, &services, &other] {
+        fs::create_dir_all(d).unwrap();
+    }
+    model(&models.join("flash.gguf"), "qwen4exp", 23);
+    for dir in [&services, &other] {
+        fs::write(dir.join("lane.json"), json!({
+            "model_name": "flash", "exe": "strata", "cwd": models, "args": ["--native", "flash.gguf"]
+        }).to_string()).unwrap();
+    }
+    let managed = |cwd: &Path, argv: &[&str], env: Option<&Path>| Ownership::Managed {
+        definition: Box::new(LaunchDefinition {
+            working_directory: Some(display(cwd)),
+            exec_start: vec![ExecCommand { path: argv[0].into(), argv: argv.iter().map(|s| s.to_string()).collect(), ignore_errors: false }],
+            environment_files: env.into_iter().map(|p| llmctl_core::EnvFileRef {
+                path: display(p), optional: false, content_digest: String::new(),
+            }).collect(),
+            ..Default::default()
+        }),
+        digest: String::new(),
+        adopted_at: chrono::Utc::now(),
+        provenance: vec![],
+        service_file: None,
+        version: None,
+        definition_schema: 2,
+        pending_apply: None,
+    };
+    let mut inv = crate::app::sample_inventory(&HostId::new("workstation").unwrap());
+    let mut basalt = inv.workloads[0].clone();
+    inv.workloads[0].engine_kind = EngineKind::Strata;
+    inv.workloads[0].ownership =
+        managed(&install, &["python", "serve/server.py", "--config", "${STRATA_CONFIG}"], Some(&services.join("strata.env")));
+    basalt.engine_kind = EngineKind::Basalt;
+    let other_cfg = display(&other.join("basalt.json"));
+    basalt.ownership = managed(&install, &["basalt", "serve", "--config", &other_cfg], None);
+    inv.workloads.push(basalt);
+    let mut sources = Sources::default();
+    sources.inventory(&inv);
+    let rows = variants(sources);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].configs, [display(&canonical(&services.join("lane.json")))]);
+}

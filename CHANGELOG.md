@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Basalt has its own engine kind, `basalt`. A unit whose program is `basalt`
+  and that was adopted as `strata` gets the new kind when the agent loads its
+  inventory. Metrics and advise samples read Basalt's `/metrics` as before.
+  The Strata catalog now finds the configs beside a Strata unit's
+  environment file; it no longer depends on a Basalt unit for that folder.
 - TUI: the Run screen lists the models of `llmctl models` (state, where it runs,
   gateway routes) in place of exact engine ids. `Enter` lists the deployments
   of a model; the start, inspect and log keys are the same. Cloud models,

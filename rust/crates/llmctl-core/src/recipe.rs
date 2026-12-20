@@ -31,6 +31,8 @@ pub enum EngineKind {
     MlxVlm,
     MlxServe,
     Strata,
+    /// Basalt, a fork of Strata: its own name, the same `/metrics` JSON.
+    Basalt,
     Ds4,
     FakeEngine,
     #[serde(untagged)]
@@ -50,6 +52,11 @@ impl EngineKind {
     /// this verb; LM Studio loads by request.
     pub fn has_engine_load(&self) -> bool {
         matches!(self, EngineKind::Ollama)
+    }
+
+    /// Engines that answer Strata's JSON on `GET /metrics`.
+    pub fn has_strata_metrics(&self) -> bool {
+        matches!(self, EngineKind::Strata | EngineKind::Basalt)
     }
 
     /// The placeholder stored when an inventory predates `engine_kind`.
@@ -76,6 +83,7 @@ impl EngineKind {
             "mlxvlm" => EngineKind::MlxVlm,
             "mlxserve" => EngineKind::MlxServe,
             "strata" => EngineKind::Strata,
+            "basalt" => EngineKind::Basalt,
             "ds4" | "ds4server" => EngineKind::Ds4,
             "fake" | "fakeengine" => EngineKind::FakeEngine,
             _ => EngineKind::Other(name.trim().to_string()),
@@ -95,6 +103,7 @@ impl std::fmt::Display for EngineKind {
             EngineKind::MlxVlm => write!(f, "mlx_vlm"),
             EngineKind::MlxServe => write!(f, "mlx_serve"),
             EngineKind::Strata => write!(f, "strata"),
+            EngineKind::Basalt => write!(f, "basalt"),
             EngineKind::Ds4 => write!(f, "ds4"),
             EngineKind::FakeEngine => write!(f, "fake_engine"),
             EngineKind::Other(s) => write!(f, "{s}"),
@@ -608,6 +617,11 @@ mod tests {
         assert_eq!(EngineKind::infer("llama.cpp"), EngineKind::LlamaCpp);
         assert_eq!(EngineKind::infer("mlx-serve"), EngineKind::MlxServe);
         assert_eq!(EngineKind::infer("fakeengine"), EngineKind::FakeEngine);
+        // Basalt is a kind of its own on the wire, not `Other("basalt")`.
+        assert_eq!(EngineKind::infer("basalt"), EngineKind::Basalt);
+        assert_eq!(serde_json::to_string(&EngineKind::Basalt).unwrap(), "\"basalt\"");
+        assert_eq!(serde_json::from_str::<EngineKind>("\"basalt\"").unwrap(), EngineKind::Basalt);
+        assert!(EngineKind::Basalt.has_strata_metrics() && !EngineKind::Vllm.has_strata_metrics());
         assert_eq!(
             EngineKind::infer("warpdrive"),
             EngineKind::Other("warpdrive".into())

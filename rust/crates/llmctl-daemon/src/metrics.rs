@@ -774,7 +774,7 @@ pub(crate) async fn query_with_timeout(
             }
             Ok(resp)
         }
-        EngineKind::Strata => {
+        EngineKind::Strata | EngineKind::Basalt => {
             let verified = matches!(&obs.served_model, ServedModel::Verified { model: id } if id == model);
             if !verified {
                 return Ok(unavailable(workload, model, "model identity not verified on this backend"));
@@ -783,9 +783,9 @@ pub(crate) async fn query_with_timeout(
                 Ok((200, body)) => match parse_strata_metrics(&body) {
                     Some((served, m)) if served == model => sample(workload, model, m, None),
                     Some((served, _)) => unavailable(workload, model, format!("the engine serves {served}, not {model}")),
-                    None => unavailable(workload, model, "Strata /metrics is not its JSON shape"),
+                    None => unavailable(workload, model, "/metrics is not the Strata JSON shape"),
                 },
-                _ => unavailable(workload, model, "Strata /metrics did not answer"),
+                _ => unavailable(workload, model, "/metrics did not answer"),
             })
         }
         EngineKind::Ollama | EngineKind::LmStudio => Ok(unavailable(

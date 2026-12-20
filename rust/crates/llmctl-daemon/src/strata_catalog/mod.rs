@@ -97,6 +97,12 @@ impl Sources {
             if let Some(cwd) = cwd.filter(|p| p.is_absolute()) {
                 self.installs.insert(cwd.to_owned());
             }
+            // A unit that takes `--config` from a variable keeps its configs beside its environment file.
+            for dir in definition.environment_files.iter().filter_map(|f| Path::new(&f.path).parent()) {
+                if dir.is_absolute() {
+                    self.installs.insert(dir.to_owned());
+                }
+            }
             for cmd in &definition.exec_start {
                 if let Some(path) = arg(&cmd.argv, "--config") {
                     let path = cwd.unwrap_or(Path::new("/")).join(path);
