@@ -49,3 +49,15 @@ def test_failed_write_keeps_old_bytes(tmp_path: Path, monkeypatch: pytest.Monkey
         atomic_write_text(target, "new\n")
     assert target.read_text() == "old\n"
     assert [p.name for p in tmp_path.iterdir()] == ["f.env"]
+
+
+def test_new_file_mode_follows_umask(tmp_path: Path) -> None:
+    # mkstemp creates the temp file 0o600; a new target must instead get 0o666 & ~umask.
+    target = tmp_path / "new.env"
+    old = os.umask(0o027)
+    try:
+        atomic_write_text(target, "A=1\n")
+        assert os.umask(0o027) == 0o027  # the umask probe put the umask back
+    finally:
+        os.umask(old)
+    assert target.stat().st_mode & 0o777 == 0o640
