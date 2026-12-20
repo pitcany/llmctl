@@ -1887,6 +1887,11 @@ impl App {
         self.run_sel = restore(&old.1, sels.1, &runs(self));
         self.catalog_sel = restore(&old.2, sels.2, &cats(self));
         self.model_sel = restore(&old.3, sels.3, &models(self));
+        // A cursor left on the first model stays first: the list is ordered by
+        // state, and rows arrive above it while the hosts answer.
+        if self.browse == Browse::Models && sels.3 == 0 && !self.variants().is_empty() {
+            self.model_sel = 0;
+        }
         let lost = match self.screen {
             Screen::Serving => self.serving_sel == usize::MAX,
             Screen::Hosts => self.hosts_sel == usize::MAX,

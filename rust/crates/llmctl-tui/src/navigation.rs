@@ -142,7 +142,7 @@ impl App {
                 let rows = self.variant_hosts(model);
                 let Some(t) = rows.get(self.model_sel) else { return Some(Vec::new()) };
                 let action = match self.target_row(t) {
-                    None if t.workload.is_none() => Err(format!("{} · {}: no service here starts it", t.model, t.state)),
+                    None if t.workload.is_none() => Err(format!("{} · {}: this screen does not start it", t.model, t.state)),
                     None => Err(format!("{} has no configured workload on {}", t.name, t.host)),
                     Some(row) => {
                         let acts = self.row_actions(&row);
