@@ -55,6 +55,7 @@ impl App {
             .hosts
             .iter()
             .filter_map(|h| {
+                let open = self.engine_inventory.as_ref().and_then(|inv| inv.hosts.get(&h.name));
                 Some(llmctl_client::resolve::HostSnapshot {
                     host: h.name.clone(),
                     workloads: h.shown()?.workloads.clone(),
@@ -65,25 +66,29 @@ impl App {
                         .and_then(|p| p.result.as_ref().ok())
                         .map(|p| p.presets.clone())
                         .unwrap_or_default(),
-                    models: self.service_models.get(&h.name).cloned().unwrap_or_default(),
-                    identities: self.identities.get(&h.name).cloned().unwrap_or_default(),
+                    // Run and Serving read every host; Devices reads the open device.
+                    models: self.service_models.get(&h.name).or(open.map(|o| &o.services)).cloned().unwrap_or_default(),
+                    identities: self.identities.get(&h.name).or(open.map(|o| &o.identities)).cloned().unwrap_or_default(),
                     notes: Vec::new(),
                 })
             })
             .collect();
         // No `serve` lines are shown here, so no host is the local one.
         self.inventory = llmctl_client::inventory::build(&snapshots, &self.weights, &self.inventory_routes, "");
+        for d in self.inventory.iter().flat_map(|m| &m.deployments).filter(|d| !d.routes.is_empty()) {
+            self.routes_by_id.insert((d.host.clone(), d.id.clone()), d.routes.clone());
+        }
     }
 
-    /// Gateway routes that reach `id` on `host`. Devices does not read the
-    /// model lists the inventory needs, so a route that names the id directly counts too.
-    pub(crate) fn routes_to(&self, host: &str, id: &str) -> Vec<String> {
+    /// Gateway routes that reach `id` on `host`: what a build of the list found,
+    /// and any route that names the id directly.
+    pub fn routes_to(&self, host: &str, id: &str) -> Vec<String> {
         let mut routes: Vec<String> = self
-            .inventory
-            .iter()
-            .flat_map(|m| &m.deployments)
-            .filter(|d| d.host == host && d.id == id)
-            .flat_map(|d| d.routes.iter().cloned())
+            .routes_by_id
+            .get(&(host.to_owned(), id.to_owned()))
+            .into_iter()
+            .flatten()
+            .cloned()
             .chain(self.inventory_routes.iter().filter(|r| r.host.as_deref() == Some(host) && r.upstream == id).map(|r| r.name.clone()))
             .collect();
         routes.sort();

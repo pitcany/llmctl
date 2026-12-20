@@ -10,6 +10,8 @@ pub struct HostEngineInventory {
     pub catalog: Vec<llmctl_client::catalog::CatalogModel>,
     pub strata: Vec<llmctl_client::catalog::StrataVariant>,
     pub presets: Vec<llmctl_client::catalog::PresetSummary>,
+    /// The device's model ids (ADR-145), for the routes of its models.
+    pub identities: Vec<llmctl_core::catalog::ModelIdentity>,
     pub catalog_unavailable: bool,
 }
 

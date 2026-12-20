@@ -560,6 +560,11 @@ pub struct App {
     pub weights: BTreeMap<String, Vec<llmctl_core::catalog::CatalogModel>>,
     /// The fleet's models as `llmctl models` lists them; rebuilt when an input arrives.
     pub inventory: Vec<llmctl_client::inventory::Model>,
+    /// Routes by (host, engine id), kept from every build of the list. Devices
+    /// holds the model lists of the open device only; a route learned on Run
+    /// stays known there. The gateway config is read once for the session.
+    pub routes_by_id: BTreeMap<(String, String), Vec<String>>,
+
     /// Text for the terminal clipboard; the run loop sends it as OSC 52.
     pub clipboard: Option<String>,
     /// `(host, model)` pairs marked with `*`; the run loop saves them when changed.
@@ -648,6 +653,7 @@ impl App {
             identities: BTreeMap::new(),
             weights: BTreeMap::new(),
             inventory: Vec::new(),
+            routes_by_id: BTreeMap::new(),
             clipboard: None,
             favorites: Default::default(),
             favorites_changed: false,
@@ -1910,6 +1916,7 @@ impl App {
                         let into = merged.hosts.entry(host.clone()).or_default();
                         into.services.retain(|name, _| !self.workload_on(&host, name).is_some_and(|w| family(hosts::engine_kind(w))));
                         into.services.extend(inv.services);
+                        into.identities = inv.identities;
                         // Every reply carries the device's whole catalog.
                         if !inv.catalog_unavailable {
                             into.catalog = inv.catalog;

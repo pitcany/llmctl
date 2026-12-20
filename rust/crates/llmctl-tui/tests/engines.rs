@@ -249,6 +249,7 @@ fn strata_preserves_two_weight_variants_sharing_an_id_and_stable_selection_on_re
         hosts: [(
             "workstation".into(),
             HostEngineInventory {
+                identities: vec![],
                 services: Default::default(),
                 catalog: vec![],
                 strata: vec![
@@ -1087,6 +1088,7 @@ fn strata_model_rows_name_the_service_in_a_narrow_panel() {
         hosts: [(
             "workstation".into(),
             HostEngineInventory {
+                identities: vec![],
                 services: Default::default(),
                 catalog: vec![],
                 strata: vec![StrataVariant {

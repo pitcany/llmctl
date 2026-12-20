@@ -263,6 +263,7 @@ fn engine_inventory_is_scoped_and_catalog_only_models_cannot_stop_a_service() {
         hosts: [(
             "workstation".into(),
             HostEngineInventory {
+                identities: vec![],
                 services: [(
                     "ollama".into(),
                     ModelList { available: vec!["a".into(), "b".into()], loaded: None, ..Default::default() },
@@ -469,6 +470,12 @@ fn the_run_list_draws_state_place_and_routes_and_enter_lists_the_deployments() {
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.browse, Browse::Hosts("qwen4-35b".into()));
     common::assert_snapshot("run_deployments", &render(&app, 132, 30));
+    // Devices drops the model lists; the routes of a deployment stay known there.
+    app.screen = Screen::Hosts;
+    app.on_msg(Msg::Hosts(vec![snapshot("m5", common::mac_status("m5"), false)]), Instant::now());
+    assert!(app.service_models.get("m5").is_none());
+    assert_eq!(app.routes_to("m5", "qwen35b-m5"), ["fast"]);
+    app.screen = Screen::Run;
     // A cloud row takes no start key.
     app.browse = Browse::Hosts("claude-x".into());
     app.model_sel = 0;

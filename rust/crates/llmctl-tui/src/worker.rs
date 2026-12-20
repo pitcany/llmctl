@@ -716,7 +716,9 @@ async fn host_engine_inventory(
             None
         }
     };
-    let (catalog_res, presets_res) = tokio::join!(catalog_fut, presets_fut);
+    // The device's model ids join a gateway route to a lane or a variant (the Routes line).
+    let (catalog_res, presets_res, ids) = tokio::join!(catalog_fut, presets_fut, bounded(limit, api.model_ids()));
+    inventory.identities = ids.map(|r| r.identities).unwrap_or_default();
     match catalog_res {
         Ok(catalog) => {
             // The whole device catalog: a record's engine may have no workload yet.
