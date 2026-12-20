@@ -190,11 +190,8 @@ fn list(models: &[&Model], source: &Source<'_>) {
 }
 
 fn show(models: &[Model], name: &str, json: bool, source: &Source<'_>) -> u8 {
-    // The model's own name first; else what a deployment or a route calls it.
-    let found: Vec<&Model> = match models.iter().find(|m| m.name == name) {
-        Some(m) => vec![m],
-        None => models.iter().filter(|m| m.is_named(name)).collect(),
-    };
+    // Every model the name means: a route can carry the name of another model.
+    let found: Vec<&Model> = models.iter().filter(|m| m.is_named(name)).collect();
     if found.is_empty() {
         eprintln!("error: no model, engine id or route {name:?}; `llmctl models {name}` searches by part of a name");
         for (host, why) in source.not_asked {
@@ -227,7 +224,8 @@ fn show(models: &[Model], name: &str, json: bool, source: &Source<'_>) -> u8 {
                 println!("      route      {r}{}", note.map(|n| format!("  ({n})")).unwrap_or_default());
             }
         }
-        if let Some(route) = m.routes().first() {
+        // The route of the deployment in the best state: it answers without a load.
+        if let Some(route) = m.deployments.iter().find_map(|d| d.routes.first()) {
             println!("  use through the gateway ({}): send \"model\": \"{route}\"", gateway::GATEWAY);
         }
     }
