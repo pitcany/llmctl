@@ -27,4 +27,4 @@
 │                                                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-Enter Inspect · s Unload… · S Stop service… · T Restart… · l Logs · ↑↓ host · Esc variants · / search
+Enter Inspect · s Unload… · S Stop service… · T Restart… · l Logs · ↑↓ deployment · Esc models · / search

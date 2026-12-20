@@ -91,6 +91,16 @@ impl App {
         routes
     }
 
+    /// The route the Inspect panel names for `model` on `host`: one that names
+    /// it directly, else the first in the config that reaches it through a
+    /// model id or a preset alias (the config lists the main role names first).
+    pub(crate) fn gateway_route(&self, host: &str, model: &str) -> Option<&crate::gateway::GatewayRoute> {
+        crate::gateway::route_for(&self.gateway_routes, host, model).or_else(|| {
+            let reach = self.routes_to(host, model);
+            self.gateway_routes.iter().find(|r| reach.contains(&r.name))
+        })
+    }
+
     /// The inventory's name for an engine id on a host (a model id groups several).
     pub(crate) fn model_name(&self, host: &str, id: &str) -> String {
         self.inventory

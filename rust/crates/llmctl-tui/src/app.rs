@@ -1597,10 +1597,10 @@ impl App {
             }
             Some(m @ Modal::ModelInfo { .. }) if key.code == KeyCode::Char('c') => {
                 let Modal::ModelInfo { model, host, .. } = &m else { unreachable!() };
-                self.message = Some(match crate::gateway::route_for(&self.gateway_routes, host, model) {
-                    Some(r) => {
-                        self.clipboard = Some(crate::gateway::curl_line(&r.name));
-                        format!("copied a curl line for gateway model {}", r.name)
+                self.message = Some(match self.gateway_route(host, model).map(|r| r.name.clone()) {
+                    Some(name) => {
+                        self.clipboard = Some(crate::gateway::curl_line(&name));
+                        format!("copied a curl line for gateway model {name}")
                     }
                     None => format!("no gateway route serves {model} on {host}; nothing copied"),
                 });
@@ -1609,7 +1609,7 @@ impl App {
             }
             Some(m @ Modal::ModelInfo { .. }) if key.code == KeyCode::Char('t') => {
                 let Modal::ModelInfo { model, host, service } = &m else { unreachable!() };
-                let route = crate::gateway::route_for(&self.gateway_routes, host, model).map(|r| r.name.clone());
+                let route = self.gateway_route(host, model).map(|r| r.name.clone());
                 let state = self.inspected_state(host, service, model).unwrap_or_else(|| "unknown".into());
                 match route {
                     None => {

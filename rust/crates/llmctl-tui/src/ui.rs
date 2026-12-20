@@ -70,7 +70,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 Modal::Confirm { .. } => "y confirm · Esc cancel",
                 Modal::Progress { state: Progress::Observed { .. }, .. } => "v execution details / summary · PgUp/PgDn scroll · Esc close",
                 Modal::AuditDetail { .. } => "PgUp/PgDn scroll · Esc back",
-                Modal::ModelInfo { model, host, .. } if crate::gateway::route_for(&app.gateway_routes, host, model).is_some() =>
+                Modal::ModelInfo { model, host, .. } if app.gateway_route(host, model).is_some() =>
                     "c Copy curl line · t Test prompt · Esc back",
                 _ => "Esc back",
             };
@@ -145,7 +145,7 @@ fn action_hints(app: &App) -> String {
             let tail: &[&str] = if screen == Screen::Serving {
                 &["/ Find a model", "d services", "r refresh"]
             } else {
-                &["↑↓ host", "Esc variants", "/ search"]
+                &["↑↓ deployment", "Esc models", "/ search"]
             };
             parts.extend(tail.iter().map(|s| s.to_string()));
             parts.join(" · ")
@@ -166,15 +166,15 @@ fn screen_hints(app: &App) -> &'static str {
             "/ search · ↑↓ model · Enter deployments · b service controls"
         }
         Screen::Run if matches!(&app.browse, Browse::Hosts(m) if app.variant_hosts(m).get(app.model_sel).is_some_and(|t| t.inspect)) =>
-            "Enter inspect model · l service logs · Esc variants · / search",
-        Screen::Run if matches!(app.browse, Browse::Hosts(_)) && app.read_only => {
-            "↑↓ host · l workload logs · Esc variants · / search"
-        }
+            "Enter inspect model · l service logs · Esc models · / search",
         Screen::Run if matches!(&app.browse,Browse::Hosts(m) if app.variant_hosts(m).get(app.model_sel).is_none_or(|t|t.stale || t.workload.is_none())) => {
-            "↑↓ host · Esc variants · / search"
+            "↑↓ deployment · Esc models · / search"
+        }
+        Screen::Run if matches!(app.browse, Browse::Hosts(_)) && app.read_only => {
+            "↑↓ deployment · l workload logs · Esc models · / search"
         }
         Screen::Run if matches!(app.browse, Browse::Hosts(_)) => {
-            "Enter preview switch · ↑↓ host · l service logs · Esc variants · / search"
+            "Enter preview switch · ↑↓ deployment · l service logs · Esc models · / search"
         }
         Screen::Catalog if app.catalog_rows().is_empty() && !app.catalog_query.is_empty() =>
             "/ new search or clear filter · F scan · r refresh",
@@ -871,7 +871,9 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
                         let routes = if t.routes.is_empty() { String::new() } else { format!(" · routes {}", some_of(&t.routes, 3)) };
                         let Some(service) = t.workload.clone() else {
                             // Nothing here starts it: cloud, a route with no record, a catalog record.
-                            let tail = format!(" · {} · {state}{routes}", t.name);
+                            // A cloud row's service is its provider, already the engine in the path.
+                            let service = if t.name == t.engine { String::new() } else { format!(" · {}", t.name) };
+                            let tail = format!("{service} · {state}{routes}");
                             let width = usize::from(area.width).saturating_sub(2 + tail.chars().count());
                             return Some(format!("{}{tail}", path_text(&t.host, &t.engine, &t.model, width)));
                         };
@@ -1942,7 +1944,7 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                 Line::raw(format!("Host  {host}")),
                 Line::raw(format!("Service  {service}")),
                 Line::raw(format!("State  {state}")),
-                match crate::gateway::route_for(&app.gateway_routes, host, model) {
+                match app.gateway_route(host, model) {
                     Some(r) => Line::raw(format!("Gateway  {} · model {}", crate::gateway::GATEWAY, r.name)),
                     None => Line::styled(format!("Gateway  no route serves this model · {} · ccl --list -v", crate::gateway::GATEWAY), DIM),
                 },
