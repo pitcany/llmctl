@@ -542,6 +542,7 @@ fn catalog_advertises_only_the_service_enter_will_open() {
     records[0].name = "only-in-storage".into();
     let configured = app.hosts[0].shown().unwrap().workloads[0].model.clone();
     records[1].name = configured.clone();
+    app.refresh_inventory();
     for (width, height) in [(80, 25), (132, 42)] {
         app.screen = Screen::Catalog;
         app.catalog_sel = 0;
@@ -643,6 +644,7 @@ fn catalog_enter_previews_the_start_and_esc_stays_on_catalog() {
     app.screen = Screen::Catalog;
     app.catalog[0].result.as_mut().unwrap().models[1].name = configured;
     app.catalog_sel = 1;
+    app.refresh_inventory();
     assert!(render(&app, 132, 42).contains("Enter Start… · service vllm-engine"), "{}", render(&app, 132, 42));
     let now = Instant::now();
     let reqs = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);

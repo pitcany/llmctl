@@ -120,9 +120,12 @@ impl<B: Backend> Runner<B> {
     /// Build a runner on the current tokio runtime.
     pub fn new(targets: Vec<HostTarget>, opts: &Options, terminal: Terminal<B>) -> Self {
         let (tx, rx) = unbounded_channel();
+        // As in `llmctl models`: a route without `node` is a service of the gateway's own host.
+        let gateway_host = targets.iter().find(|t| t.local).map_or_else(|| "workstation".to_owned(), |t| t.name.clone());
         let worker = Worker::new(targets, opts.timeout, tx, tokio::runtime::Handle::current());
         let mut app = App::new(worker.host_names(), opts.read_only);
         app.gateway_routes = gateway::load_routes();
+        app.inventory_routes = gateway::config_text().map(|(_, text)| gateway::inventory_routes(&text, &gateway_host)).unwrap_or_default();
         Self { app, worker, rx, terminal, sent: HashMap::new(), answer_times: Vec::new() }
     }
 

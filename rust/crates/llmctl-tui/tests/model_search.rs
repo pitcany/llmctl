@@ -163,7 +163,8 @@ fn adding_a_launch_configuration_preserves_selection_and_unlinked_variants_have_
         matches!(press(&mut app,KeyCode::Enter).as_slice(),[Request::Plan{workload,..}] if workload=="flash")
     );
     assert!(app.variants().contains(&model));
-    assert!(app.variant_hosts(&model).is_empty());
+    // The preset is a row to read: nothing here can start it.
+    assert!(app.variant_hosts(&model).iter().all(|t| t.workload.is_none()));
 }
 
 #[test]
@@ -317,6 +318,8 @@ fn a_late_manager_report_is_searchable_and_its_loss_cannot_arm_another_service()
             loaded: Some(loaded.iter().map(|id| id.to_string()).collect()),
             ..Default::default()
         })].into(),
+        identities: vec![],
+        weights: vec![],
     };
     app.on_msg(reply_models(&[model, "qwen35b-m5"]), Instant::now());
     press(&mut app, KeyCode::Enter);
@@ -361,6 +364,114 @@ fn serving_inspection_tracks_the_exact_service_across_refreshes() {
     app.on_msg(update(&["first"]), Instant::now());
     assert!(render(&app, 80, 25).contains("Current model state unavailable"));
     press(&mut app, KeyCode::Esc);
+    assert!(press(&mut app, KeyCode::Enter).is_empty());
+    assert!(app.modal.is_none());
+}
+
+/// The Run list is the inventory of `llmctl models`. Each kind of deployment
+/// that a workload or preset here can start keeps its launch target; the
+/// others are rows to read.
+fn fleet_inventory() -> App {
+    use llmctl_client::catalog::PresetListResponse;
+    use llmctl_client::inventory::Route;
+    use llmctl_client::resolve::ModelList;
+    use llmctl_tui::app::HostResult;
+    let mut app = App::new(vec!["workstation".into(), "m5".into()], false);
+    app.inventory_routes = vec![
+        Route { name: "fast".into(), upstream: "qwen35b-m5".into(), provider: "openai".into(), host: Some("m5".into()), ..Default::default() },
+        Route { name: "sonnet".into(), upstream: "claude-x".into(), provider: "anthropic".into(), ..Default::default() },
+        Route { name: "fleet-auto".into(), upstream: "auto".into(), provider: "openai".into(), host: Some("m5".into()), ..Default::default() },
+    ];
+    app.screen = Screen::Run;
+    let mut ws = workstation_status();
+    ws.workloads[2] = workload("ollama-gpu1", "Running", "Ready", "running", None);
+    ws.workloads[2].engine_kind = Some("ollama".into());
+    ws.workloads[1].engine_kind = Some("llama_cpp_router".into());
+    app.on_msg(Msg::Hosts(vec![snapshot("workstation", ws, true), snapshot("m5", common::mac_status("m5"), false)]), Instant::now());
+    app.on_msg(
+        Msg::Presets(vec![HostResult {
+            host: "workstation".into(),
+            result: Ok(PresetListResponse { dirs: vec![], presets: vec![common::preset("qwen27b-awq", "ready")], invalid: vec![] }),
+        }]),
+        Instant::now(),
+    );
+    let list = |ids: &[&str], loaded: &[&str]| ModelList {
+        available: ids.iter().map(|s| s.to_string()).collect(),
+        loaded: Some(loaded.iter().map(|s| s.to_string()).collect()),
+        supports_load: true,
+        ..Default::default()
+    };
+    let id = |workload: &str, engine_id: &str| -> llmctl_core::catalog::ModelIdentity {
+        serde_json::from_value(serde_json::json!({"id": "qwen4-35b", "variants": [
+            {"name": workload, "workload": workload, "engine_id": engine_id, "default": true}]}))
+        .unwrap()
+    };
+    app.on_msg(
+        Msg::ServiceModels {
+            host: "workstation".into(),
+            models: [("llama-router".to_string(), list(&["q4-router"], &[])), ("ollama-gpu1".to_string(), list(&["llama3:latest"], &["llama3:latest"]))].into(),
+            identities: vec![id("llama-router", "q4-router")],
+            weights: vec![common::catalog_record("only-a-record", "lm_studio", None)],
+        },
+        Instant::now(),
+    );
+    app.on_msg(
+        Msg::ServiceModels {
+            host: "m5".into(),
+            models: [("llama-swap".to_string(), list(&["qwen35b-m5"], &["qwen35b-m5"]))].into(),
+            identities: vec![id("llama-swap", "qwen35b-m5")],
+            weights: vec![],
+        },
+        Instant::now(),
+    );
+    app
+}
+
+#[test]
+fn the_run_list_is_the_model_inventory_and_keeps_each_launch_target() {
+    let app = fleet_inventory();
+    let names = app.variants();
+    // A model id groups the lane and the router model; neither engine id is a model of its own.
+    assert!(names.contains(&"qwen4-35b".to_string()), "{names:?}");
+    assert!(!names.iter().any(|n| n == "qwen35b-m5" || n == "q4-router"), "{names:?}");
+    assert_eq!(names[..3], ["llama3:latest", "qwen3.8-27b", "qwen4-35b"], "what is in memory is first: {names:?}");
+
+    let rows = app.variant_hosts("qwen4-35b");
+    let row = |host: &str| rows.iter().find(|t| t.host == host).unwrap_or_else(|| panic!("{host}: {rows:?}"));
+    assert_eq!((row("m5").workload.as_deref(), row("m5").model.as_str(), row("m5").state.as_str()), (Some("llama-swap"), "qwen35b-m5", "Loaded"));
+    assert_eq!(row("m5").routes, ["fast"]);
+    assert_eq!((row("workstation").workload.as_deref(), row("workstation").model.as_str()), (Some("llama-router"), "q4-router"));
+
+    // A unit, a preset and an Ollama model each keep the target that starts or inspects them.
+    let one = |model: &str| app.variant_hosts(model);
+    assert!(one("qwen3.8-27b").iter().any(|t| t.workload.as_deref() == Some("vllm-engine") && !t.preset), "{:?}", one("qwen3.8-27b"));
+    let preset = common::preset("qwen27b-awq", "ready").served_name;
+    assert!(one(&preset).iter().any(|t| t.preset && t.name == "qwen27b-awq" && t.workload.is_some()), "{:?}", one(&preset));
+    assert!(one("llama3:latest").iter().any(|t| t.workload.as_deref() == Some("ollama-gpu1") && t.inspect), "{:?}", one("llama3:latest"));
+
+    // Cloud, a route with no deployment and a catalog record are listed, and nothing starts them.
+    for (model, state) in [("claude-x", "Cloud"), ("auto", "Gateway only"), ("only-a-record", "Catalog only")] {
+        let rows = one(model);
+        assert!(rows.len() == 1 && rows[0].workload.is_none() && rows[0].state == state, "{model}: {rows:?}");
+    }
+}
+
+#[test]
+fn the_run_list_draws_state_place_and_routes_and_enter_lists_the_deployments() {
+    let mut app = fleet_inventory();
+    common::assert_snapshot("run_models", &render(&app, 132, 30));
+    // The search finds a model by a route name.
+    for c in "/fast".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.variants(), ["qwen4-35b"]);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.browse, Browse::Hosts("qwen4-35b".into()));
+    common::assert_snapshot("run_deployments", &render(&app, 132, 30));
+    // A cloud row takes no start key.
+    app.browse = Browse::Hosts("claude-x".into());
+    app.model_sel = 0;
     assert!(press(&mut app, KeyCode::Enter).is_empty());
     assert!(app.modal.is_none());
 }

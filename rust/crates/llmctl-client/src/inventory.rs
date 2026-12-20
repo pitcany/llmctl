@@ -105,6 +105,7 @@ impl Model {
             || self.deployments.iter().any(|d| {
                 [&d.host, &d.service, &d.engine, &d.id, &d.state].iter().any(|s| has(s))
                     || d.variant.as_deref().is_some_and(has)
+                    || d.preset.as_deref().is_some_and(has)
                     || d.routes.iter().any(|r| has(r))
             })
     }

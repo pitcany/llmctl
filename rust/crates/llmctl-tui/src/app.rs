@@ -319,7 +319,12 @@ pub enum Msg {
     /// Snapshots as they land: one host's answer (or timeout) at a time, so
     /// a sleeping host never holds back the others.
     Hosts(Vec<HostSnapshot>),
-    ServiceModels { host: String, models: BTreeMap<String, hosts::ModelList> },
+    ServiceModels {
+        host: String,
+        models: BTreeMap<String, hosts::ModelList>,
+        identities: Vec<llmctl_core::catalog::ModelIdentity>,
+        weights: Vec<llmctl_core::catalog::CatalogModel>,
+    },
     /// Every host asked in this refresh has answered or timed out.
     HostsDone,
     Ops(Vec<HostResult<Vec<OperationView>>>),
@@ -548,6 +553,13 @@ pub struct App {
     pub open_engine: Option<String>,
     /// LiteLLM gateway routes, read once at start.
     pub gateway_routes: Vec<crate::gateway::GatewayRoute>,
+    /// The gateway's routes as the model inventory reads them, loaded once.
+    pub inventory_routes: Vec<llmctl_client::inventory::Route>,
+    /// Each host's model ids and enabled catalog records, read with its model lists.
+    pub identities: BTreeMap<String, Vec<llmctl_core::catalog::ModelIdentity>>,
+    pub weights: BTreeMap<String, Vec<llmctl_core::catalog::CatalogModel>>,
+    /// The fleet's models as `llmctl models` lists them; rebuilt when an input arrives.
+    pub inventory: Vec<llmctl_client::inventory::Model>,
     /// Text for the terminal clipboard; the run loop sends it as OSC 52.
     pub clipboard: Option<String>,
     /// `(host, model)` pairs marked with `*`; the run loop saves them when changed.
@@ -632,6 +644,10 @@ impl App {
             service_models: BTreeMap::new(),
             open_engine: None,
             gateway_routes: Vec::new(),
+            inventory_routes: Vec::new(),
+            identities: BTreeMap::new(),
+            weights: BTreeMap::new(),
+            inventory: Vec::new(),
             clipboard: None,
             favorites: Default::default(),
             favorites_changed: false,
@@ -1841,6 +1857,8 @@ impl App {
         let initial_models = self.engine_initial_selection
             && matches!(&msg, Msg::EngineModels { generation, kind, .. } if *generation == self.engine_generation && (self.open_host.is_some() || self.open_engine.as_deref() == Some(kind.as_str())));
         let mut requests = self.apply_msg(msg, now);
+        // Every message that reaches here can change an input of the model list.
+        self.refresh_inventory();
         let new_serving = serving(self);
         let selected_was_notice = old_serving.get(self.serving_sel).is_some_and(|k| k.2.is_none());
         let first_model = new_serving.iter().position(|k| k.2.is_some());
@@ -1959,8 +1977,10 @@ impl App {
                 }
                 Vec::new()
             }
-            Msg::ServiceModels { host, models } => {
+            Msg::ServiceModels { host, models, identities, weights } => {
                 if matches!(self.screen, Screen::Run | Screen::Serving) && !self.host_stale(&host) {
+                    self.identities.insert(host.clone(), identities);
+                    self.weights.insert(host.clone(), weights);
                     self.service_models.insert(host, models);
                 }
                 Vec::new()

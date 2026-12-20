@@ -163,6 +163,8 @@ pub trait AgentApi: Send + Sync {
     fn preset_run(&self, req: PresetRunRequest) -> BoxFut<'_, PresetRunResponse>;
     /// This host's catalog records (every one with `all`).
     fn catalog_models(&self, all: bool) -> BoxFut<'_, CatalogListResponse>;
+    /// The host's model ids (ADR-145).
+    fn model_ids(&self) -> BoxFut<'_, llmctl_client::catalog::ModelIdListResponse>;
     fn browse_catalog(&self) -> BoxFut<'_, CatalogListResponse> {
         self.catalog_models(true)
     }
@@ -320,6 +322,9 @@ impl AgentApi for ClientApi {
     fn catalog_models(&self, all: bool) -> BoxFut<'_, CatalogListResponse> {
         call!(self.0.catalog_models(all))
     }
+    fn model_ids(&self) -> BoxFut<'_, llmctl_client::catalog::ModelIdListResponse> {
+        call!(self.0.model_ids())
+    }
     fn browse_catalog(&self) -> BoxFut<'_, CatalogListResponse> {
         call!(self.0.browse_catalog())
     }
@@ -385,6 +390,7 @@ impl AgentApi for Unreachable {
         presets() -> PresetListResponse;
         preset_run(req: PresetRunRequest) -> PresetRunResponse;
         catalog_models(all: bool) -> CatalogListResponse;
+        model_ids() -> llmctl_client::catalog::ModelIdListResponse;
         model_enable(req: ModelEnableRequest) -> ModelWriteResponse;
         model_add(req: ModelAddRequest) -> ModelWriteResponse;
         model_scan(req: ScanRequest) -> ScanResponse;

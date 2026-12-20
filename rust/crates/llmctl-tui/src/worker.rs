@@ -145,11 +145,18 @@ impl Worker {
                         let fresh = !snap.is_stale();
                         me.send(Msg::Hosts(vec![snap]));
                         if discover && fresh {
+                            // An agent before model ids has none; a catalog that does not answer has no records.
+                            let (ids, weights) = tokio::join!(bounded(me.timeout, t.api.model_ids()), bounded(me.timeout, t.api.catalog_models(false)));
                             let mut models = std::collections::BTreeMap::new();
                             while let Some(read) = reads.join_next().await {
                                 if let Ok(Some((service, list))) = read { models.insert(service, list); }
                             }
-                            me.send(Msg::ServiceModels { host: t.name, models });
+                            me.send(Msg::ServiceModels {
+                                host: t.name,
+                                models,
+                                identities: ids.map(|r| r.identities).unwrap_or_default(),
+                                weights: weights.map(|r| r.models).unwrap_or_default(),
+                            });
                         }
                     }));
                 }

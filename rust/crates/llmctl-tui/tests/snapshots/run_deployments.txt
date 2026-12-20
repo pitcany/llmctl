@@ -1,0 +1,30 @@
+ llmctl  1 Devices  2 Serving  3 Run  4 Operations  5 Logs  6 GPUs/memory  7 Catalog  8 Audit  WRITABLE
+┌ Run · Deployments of qwen4-35b ──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│m5 › llama-swap (unknown engine) › qwen35b-m5 · service llama-swap · Loaded · Inspect · routes fast                               │
+│workstation › llama.cpp › q4-router · service llama-router · Available · not loaded · Start…                                      │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+│                                                                                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+Enter Inspect · s Unload… · S Stop service… · T Restart… · l Logs · ↑↓ host · Esc variants · / search

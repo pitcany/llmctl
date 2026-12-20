@@ -217,8 +217,8 @@ impl App {
             RunRow::Workload(w) => w.workload.model.clone(),
             RunRow::Preset { preset, .. } => preset.served_name.clone(),
         };
-        let targets = self.variant_hosts(&model);
-        let t = targets.iter().find(|t| t.host == host && t.preset == preset && t.name == name)?;
+        let targets = self.variant_hosts(&self.model_name(&host, &model));
+        let t = targets.iter().find(|t| t.workload.is_some() && t.host == host && t.preset == preset && t.name == name)?;
         self.target_row(t).map(|row| self.row_actions(&row).enter())
     }
 
@@ -244,12 +244,13 @@ impl App {
             Some(Err(reason)) => self.message = Some(reason),
             None => self.message = None,
         }
+        let model = self.model_name(&host, &model);
         let targets = self.variant_hosts(&model);
         self.query.clear();
         self.browse = Browse::Hosts(model.clone());
         self.model_sel = targets
             .iter()
-            .position(|t| t.host == host && t.preset == preset && t.name == name)
+            .position(|t| t.workload.is_some() && t.host == host && t.preset == preset && t.name == name)
             .unwrap_or(usize::MAX);
         self.screen = Screen::Run;
         self.on_enter(now)

@@ -1025,6 +1025,7 @@ fn m5_loaded_lanes() -> App {
         ..Default::default()
     };
     app.service_models.insert("m5".into(), [("llama-swap".into(), list)].into());
+    app.refresh_inventory();
     app
 }
 

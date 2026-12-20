@@ -163,7 +163,7 @@ fn screen_hints(app: &App) -> &'static str {
             "↑↓ select · Enter inspect model · / Find a model · d services · r refresh",
         Screen::Serving => "↑↓ browse · / Find a model · d services · r refresh",
         Screen::Run if app.browse == Browse::Models => {
-            "/ search · ↑↓ variant · Enter choose host · b service controls"
+            "/ search · ↑↓ model · Enter deployments · b service controls"
         }
         Screen::Run if matches!(&app.browse, Browse::Hosts(m) if app.variant_hosts(m).get(app.model_sel).is_some_and(|t| t.inspect)) =>
             "Enter inspect model · l service logs · Esc variants · / search",
@@ -681,6 +681,10 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                     .collect();
                 detail_lines.push(Line::styled(format!("Also on         {}", formatted.join(", ")), DIM));
             }
+            let routes = app.routes_to(m.host, &m.id);
+            if !routes.is_empty() {
+                detail_lines.push(Line::styled(format!("Routes          {} · 3 lists every model", crate::search::some_of(&routes, 4)), DIM));
+            }
             if let Some(fit) = app.vram_fit(m) {
                 detail_lines.push(Line::raw(fit));
             }
@@ -782,6 +786,10 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                     .collect();
                 detail_lines.push(Line::styled(format!("Also on  {}", formatted.join(", ")), DIM));
             }
+            let routes = app.routes_to(m.host, &m.id);
+            if !routes.is_empty() {
+                detail_lines.push(Line::styled(format!("Routes   {} · 3 lists every model", crate::search::some_of(&routes, 4)), DIM));
+            }
             if let Some(fit) = app.vram_fit(m).filter(|_| !matches!(m.evidence, ModelEvidence::OnDisk { .. })) {
                 detail_lines.push(Line::raw(fit));
             }
@@ -827,27 +835,47 @@ fn preset_state(p: &llmctl_client::catalog::PresetSummary) -> (&'static str, Sty
 }
 
 fn draw_run(f: &mut Frame, app: &App, area: Rect) {
-    use crate::search::{variant_label, Browse};
+    use crate::search::{some_of, variant_label, Browse};
     if app.browse != Browse::Workloads {
         let (title, items): (String, Vec<String>) = match &app.browse {
-            Browse::Models => (
-                format!(" Run · Choose a model variant · / Search [{}] ", app.query),
-                app.variants()
+            Browse::Models => {
+                // One line for each model, as `llmctl models` prints it: state, where, gateway routes.
+                let rows: Vec<[String; 4]> = app
+                    .models()
                     .into_iter()
-                    .map(|id| match variant_label(&id) {
-                        Some(label) => format!("{id} · {label}"),
-                        None => id,
+                    .map(|m| {
+                        let name = match variant_label(&m.name) {
+                            Some(label) => format!("{} · {label}", m.name),
+                            None => m.name.clone(),
+                        };
+                        let stale = m.deployments.iter().find(|d| d.state == m.state).is_some_and(|d| {
+                            d.host != llmctl_client::inventory::CLOUD && app.hosts.iter().any(|h| h.name == d.host && h.is_stale())
+                        });
+                        let places: Vec<String> = m.deployments.iter().map(|d| format!("{}/{}", d.host, d.service)).collect();
+                        [name, if stale { "STALE".into() } else { m.state.clone() }, some_of(&places, 2), some_of(&m.routes().iter().map(|r| r.to_string()).collect::<Vec<_>>(), 2)]
                     })
-                    .collect(),
-            ),
+                    .collect();
+                let wide = |i: usize, cap: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0).min(cap);
+                let (name, state, place) = (wide(0, 44), wide(1, 12), wide(2, 44));
+                (
+                    format!(" Run · Choose a model · / Search [{}] ", app.query),
+                    rows.iter().map(|r| format!("{:<name$}  {:<state$}  {:<place$}  {}", r[0], r[1], r[2], r[3]).trim_end().to_owned()).collect(),
+                )
+            }
             Browse::Hosts(model) => (
-                format!(" Run · Choose a host for {model} "),
+                format!(" Run · Deployments of {model} "),
                 app.variant_hosts(model)
                     .into_iter()
                     .filter_map(|t| {
-                        let service = t.workload.clone()?;
-                        let engine = app.workload_on(&t.host, &service).and_then(|w| app.served_engine(&t.host, w, &t.model))?;
                         let state = if t.stale { "STALE" } else { &t.state };
+                        let routes = if t.routes.is_empty() { String::new() } else { format!(" · routes {}", some_of(&t.routes, 3)) };
+                        let Some(service) = t.workload.clone() else {
+                            // Nothing here starts it: cloud, a route with no record, a catalog record.
+                            let tail = format!(" · {} · {state}{routes}", t.name);
+                            let width = usize::from(area.width).saturating_sub(2 + tail.chars().count());
+                            return Some(format!("{}{tail}", path_text(&t.host, &t.engine, &t.model, width)));
+                        };
+                        let engine = app.workload_on(&t.host, &service).and_then(|w| app.served_engine(&t.host, w, &t.model))?;
                         let mut tail = format!(" · service {service} · {state}");
                         match app.target_row(&t).map(|r| app.row_actions(&r).enter()) {
                             Some(Ok(crate::app::hosts::RowAction::Inspect(..))) => tail.push_str(" · Inspect"),
@@ -857,6 +885,7 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
                         if t.preset {
                             tail.push_str(&format!(" · preset {}", t.name));
                         }
+                        tail.push_str(&routes);
                         let width = usize::from(area.width).saturating_sub(2 + tail.chars().count());
                         Some(format!("{}{tail}", path_text(&t.host, &engine, &t.model, width)))
                     })
@@ -885,7 +914,7 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
         };
         let items = if items.is_empty() {
             let mut lines = vec![match app.browse {
-                Browse::Hosts(_) => "No hosts reporting this variant",
+                Browse::Hosts(_) => "No deployment of this model is known now",
                 _ => "No matches in the models reported so far",
             }.to_owned()];
             for name in &app.host_order {

@@ -1,5 +1,7 @@
-//! Fleet model discovery. A variant is keyed by its exact model ID.
-//! A launch target additionally identifies the host and workload or preset.
+//! Fleet model discovery. The model list is the inventory of `llmctl models`
+//! (`llmctl_client::inventory`): a model, its deployments, its gateway routes.
+//! A launch target identifies the host and workload or preset of a deployment
+//! that this screen can start or inspect.
 use crate::app::{
     hosts::{engine_kind, model_server},
     App, CatalogRow, RunRow, WorkloadRow,
@@ -22,9 +24,22 @@ pub struct Target {
     pub inspect: bool,
     pub stale: bool,
     pub state: String,
+    /// The engine the inventory names, for a row with no workload here (cloud, a route, a catalog record).
+    pub engine: String,
+    /// Gateway routes that reach this deployment.
+    pub routes: Vec<String>,
 }
 
 /// Display and search label for the named Qwen Flash quality variant.
+/// The first `keep` names, then how many more there are.
+pub(crate) fn some_of(names: &[String], keep: usize) -> String {
+    match names.len() {
+        0 => "-".into(),
+        n if n <= keep => names.join(", "),
+        n => format!("{} +{}", names[..keep].join(", "), n - keep),
+    }
+}
+
 pub(crate) fn variant_label(model: &str) -> Option<&'static str> {
     match model {
         "qwen3.8-flash-next-strata" => Some("Quality"),
@@ -33,8 +48,79 @@ pub(crate) fn variant_label(model: &str) -> Option<&'static str> {
 }
 
 impl App {
+    /// Build the model list again from what the hosts last answered. Called
+    /// when an input arrives, never from drawing.
+    pub fn refresh_inventory(&mut self) {
+        let snapshots: Vec<_> = self
+            .hosts
+            .iter()
+            .filter_map(|h| {
+                Some(llmctl_client::resolve::HostSnapshot {
+                    host: h.name.clone(),
+                    workloads: h.shown()?.workloads.clone(),
+                    presets: self
+                        .presets
+                        .iter()
+                        .find(|p| p.host == h.name)
+                        .and_then(|p| p.result.as_ref().ok())
+                        .map(|p| p.presets.clone())
+                        .unwrap_or_default(),
+                    models: self.service_models.get(&h.name).cloned().unwrap_or_default(),
+                    identities: self.identities.get(&h.name).cloned().unwrap_or_default(),
+                    notes: Vec::new(),
+                })
+            })
+            .collect();
+        // No `serve` lines are shown here, so no host is the local one.
+        self.inventory = llmctl_client::inventory::build(&snapshots, &self.weights, &self.inventory_routes, "");
+    }
+
+    /// Gateway routes that reach `id` on `host`. Devices does not read the
+    /// model lists the inventory needs, so a route that names the id directly counts too.
+    pub(crate) fn routes_to(&self, host: &str, id: &str) -> Vec<String> {
+        let mut routes: Vec<String> = self
+            .inventory
+            .iter()
+            .flat_map(|m| &m.deployments)
+            .filter(|d| d.host == host && d.id == id)
+            .flat_map(|d| d.routes.iter().cloned())
+            .chain(self.inventory_routes.iter().filter(|r| r.host.as_deref() == Some(host) && r.upstream == id).map(|r| r.name.clone()))
+            .collect();
+        routes.sort();
+        routes.dedup();
+        routes
+    }
+
+    /// The inventory's name for an engine id on a host (a model id groups several).
+    pub(crate) fn model_name(&self, host: &str, id: &str) -> String {
+        self.inventory
+            .iter()
+            .find(|m| m.deployments.iter().any(|d| d.host == host && d.id == id))
+            .map_or_else(|| id.to_owned(), |m| m.name.clone())
+    }
+
     pub fn targets(&self) -> Vec<Target> {
         let query = self.query.to_lowercase();
+        self.all_targets()
+            .into_iter()
+            .filter_map(|(t, alias)| {
+                (matches!(self.browse, Browse::Hosts(_))
+                    || [
+                        &t.model,
+                        &t.name,
+                        &alias,
+                        variant_label(&t.model).unwrap_or(""),
+                        t.workload.as_deref().unwrap_or(""),
+                    ]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&query)))
+                .then_some(t)
+            })
+            .collect()
+    }
+
+    /// Every launch target, with the preset's model id as a second search name.
+    fn all_targets(&self) -> Vec<(Target, String)> {
         let mut targets = Vec::new();
         for row in self.all_run_rows() {
             match row {
@@ -70,6 +156,8 @@ impl App {
                                 "Needs setup · no linked service"
                             }
                             .into(),
+                            engine: String::new(),
+                            routes: Vec::new(),
                         },
                         preset.model_id.clone(),
                     ));
@@ -77,21 +165,6 @@ impl App {
             }
         }
         targets
-            .into_iter()
-            .filter_map(|(t, alias)| {
-                (matches!(self.browse, Browse::Hosts(_))
-                    || [
-                        &t.model,
-                        &t.name,
-                        &alias,
-                        variant_label(&t.model).unwrap_or(""),
-                        t.workload.as_deref().unwrap_or(""),
-                    ]
-                    .iter()
-                    .any(|s| s.to_lowercase().contains(&query)))
-                .then_some(t)
-            })
-            .collect()
     }
 
     pub(crate) fn workload_on(
@@ -164,6 +237,8 @@ impl App {
                     inspect,
                     stale: row.stale,
                     state: state.into(),
+                    engine: String::new(),
+                    routes: Vec::new(),
                 },
                 String::new(),
             )
@@ -215,11 +290,17 @@ impl App {
         targets
     }
 
+    /// The models the search keeps, in the inventory's order (serving first).
+    pub fn models(&self) -> Vec<&llmctl_client::inventory::Model> {
+        let query = self.query.to_lowercase();
+        let label = |m: &llmctl_client::inventory::Model| {
+            std::iter::once(m.name.as_str()).chain(m.deployments.iter().map(|d| d.id.as_str())).filter_map(variant_label).any(|l| l.to_lowercase().contains(&query))
+        };
+        self.inventory.iter().filter(|m| m.matches(&query) || label(m)).collect()
+    }
+
     pub fn variants(&self) -> Vec<String> {
-        let mut names: Vec<_> = self.targets().into_iter().map(|t| t.model).collect();
-        names.sort();
-        names.dedup();
-        names
+        self.models().into_iter().map(|m| m.name.clone()).collect()
     }
 
     /// A Run host-picker target as a Devices model row, so Run shares `row_actions`.
@@ -251,10 +332,37 @@ impl App {
         }))
     }
 
+    /// One row for each deployment of `model`. A deployment that a workload or
+    /// preset here can start or inspect is that launch target; any other
+    /// (cloud, a route with no record, a catalog record) is a row to read.
     pub fn variant_hosts(&self, model: &str) -> Vec<Target> {
-        self.targets()
-            .into_iter()
-            .filter(|t| t.model == model && t.workload.is_some())
+        let Some(m) = self.inventory.iter().find(|m| m.name == model) else { return Vec::new() };
+        let targets = self.all_targets();
+        m.deployments
+            .iter()
+            .map(|d| {
+                let launch = targets.iter().map(|(t, _)| t).find(|t| {
+                    t.host == d.host
+                        && t.workload.as_deref() == Some(d.service.as_str())
+                        && t.model == d.id
+                        && (!t.preset || d.preset.as_deref() == Some(t.name.as_str()))
+                });
+                match launch {
+                    Some(t) => Target { routes: d.routes.clone(), ..t.clone() },
+                    None => Target {
+                        model: d.id.clone(),
+                        host: d.host.clone(),
+                        name: d.service.clone(),
+                        workload: None,
+                        preset: false,
+                        inspect: false,
+                        stale: d.host != llmctl_client::inventory::CLOUD && self.host_stale(&d.host),
+                        state: d.state.clone(),
+                        engine: d.engine.clone(),
+                        routes: d.routes.clone(),
+                    },
+                }
+            })
             .collect()
     }
 }

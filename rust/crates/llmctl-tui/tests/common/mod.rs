@@ -204,6 +204,7 @@ pub struct Fake {
     pub calls: Mutex<Vec<String>>,
     /// Presets the Run screen lists (None: the host has none).
     pub presets: Mutex<Vec<PresetSummary>>,
+    pub model_ids: Mutex<Vec<llmctl_core::catalog::ModelIdentity>>,
     /// The resolve answer's profile env; None = already active (ordinary
     /// run). Empty string forces `preset_drift` on resolve.
     pub preset_profile: Mutex<Option<String>>,
@@ -258,6 +259,7 @@ impl Fake {
             stale_next_admit: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
             presets: Mutex::new(Vec::new()),
+            model_ids: Mutex::new(Vec::new()),
             preset_profile: Mutex::new(Some(String::new())),
             catalog: Mutex::new(Vec::new()),
             scan_found: Mutex::new(Vec::new()),
@@ -783,6 +785,9 @@ impl AgentApi for Fake {
                 }),
             }
         })
+    }
+    fn model_ids(&self) -> BoxFut<'_, llmctl_client::catalog::ModelIdListResponse> {
+        fake!(self, "model ids".into(), Ok(llmctl_client::catalog::ModelIdListResponse { identities: self.model_ids.lock().unwrap().clone(), revision: 1 }))
     }
     fn catalog_models(&self, all: bool) -> BoxFut<'_, CatalogListResponse> {
         fake!(self, format!("catalog all={all}"), Ok(CatalogListResponse {
