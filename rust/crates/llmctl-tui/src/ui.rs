@@ -2,21 +2,15 @@
 
 use llmctl_client::wire::{OperationView, PhaseStatus, PlanResponse, WorkloadView};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::app::serving::ServingRow;
+use crate::theme::{self, ACCENT, BAD, BOLD, DIM, GOOD, HEAD, KEY, MARK, SEL, UNMARKED, WARN as STALE};
 use crate::app::hosts::{HostRow, LanePreviewState, ModelEvidence, engine_kind, engine_label, family_label, model_server, path_text, OTHER};
 use crate::app::{op_active, short, App, CatalogRow, Modal, PreviewPlan, Progress, RunRow, Screen, WatchStatus};
-
-const DIM: Style = Style::new().fg(Color::DarkGray);
-const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
-const STALE: Style = Style::new().fg(Color::Yellow);
-const BAD: Style = Style::new().fg(Color::Red);
-const GOOD: Style = Style::new().fg(Color::Green);
-const SEL: Style = Style::new().add_modifier(Modifier::REVERSED);
 
 pub fn draw(f: &mut Frame, app: &App) {
     if let Some(Modal::Download(dialog)) = &app.modal {
@@ -29,7 +23,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     let msg_rows = app.message.as_deref().map_or(1, |m| m.chars().count().div_ceil(area.width.max(1) as usize).clamp(1, 4)) as u16;
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(msg_rows + 1)])
+        .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(msg_rows + hint_rows(app, area.width))])
         .split(area);
     draw_tabs(f, app, rows[0]);
     match app.screen {
@@ -58,11 +52,11 @@ pub fn draw(f: &mut Frame, app: &App) {
                 llmctl_core::OpKind::Run | llmctl_core::OpKind::Stop => "d execution details · PgUp/PgDn scroll",
                 _ => "PgUp/PgDn scroll",
             };
-            f.render_widget(Paragraph::new(vec![Line::styled(action, BOLD), Line::styled(view, DIM)]), rows[2]);
+            f.render_widget(Paragraph::new(vec![theme::hints(action), theme::hints(view)]), rows[2]);
         } else {
             draw_modal(f, app, m, Rect { height: area.height.saturating_sub(1), ..area });
             let hint = match m {
-                Modal::Help => "Any key closes help",
+                Modal::Help => "Esc close help · any other key closes it too",
                 Modal::Unload { host, unload: true, plan: Some(Ok(p)), .. } if !app.host_stale(host) && !app.read_only && p.decision == "unload" =>
                     "y Unload model · PgUp/PgDn scroll · Esc cancel",
                 Modal::Unload { host, unload: false, plan: Some(Ok(p)), .. } if !app.host_stale(host) && !app.read_only && p.decision == "load" =>
@@ -74,7 +68,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                     "c Copy curl line · t Test prompt · Esc back",
                 _ => "Esc back",
             };
-            f.render_widget(Paragraph::new(Line::styled(hint, DIM)), Rect { y: area.bottom().saturating_sub(1), height: 1, ..area });
+            f.render_widget(Paragraph::new(theme::hints(hint)), Rect { y: area.bottom().saturating_sub(1), height: 1, ..area });
         }
     } else {
         draw_footer(f, app, rows[2]);
@@ -107,30 +101,30 @@ pub fn clean(s: &str) -> String {
 }
 
 fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
-    if area.width < 112 {
-        let mode = if app.read_only { "READ-ONLY" } else { "WRITABLE" };
-        f.render_widget(
-            Paragraph::new(format!(
-                " {}  ·  {mode}     1-8 screens   ? help",
-                app.screen.title()
-            )),
-            area,
-        );
-        return;
-    }
-    let mut spans = vec![Span::styled(" llmctl ", BOLD)];
+    let mode = if app.read_only { Span::styled(" READ-ONLY ", STALE.patch(SEL)) } else { Span::styled(" WRITABLE ", DIM) };
+    // Operations that wait for the owner show on the tab bar from every screen.
+    let waiting = app.ops.iter().filter(|(_, o)| !o.acknowledged && matches!(o.status.as_str(), "needs_attention" | "interrupted")).count();
+    let wide = area.width >= 112;
+    let mut spans = vec![Span::styled(" llmctl ", BOLD.patch(ACCENT)), Span::styled("│", DIM)];
     for s in Screen::ALL {
-        let label = format!(" {} {} ", s.key(), s.title());
-        spans.push(if s == app.screen {
-            Span::styled(label, SEL)
+        let alert = s == Screen::Ops && waiting > 0;
+        if s == app.screen {
+            spans.push(Span::styled(format!(" {} {} ", s.key(), s.title()), SEL.patch(BOLD)));
+        } else if wide {
+            spans.push(Span::styled(format!(" {}", s.key()), KEY));
+            spans.push(Span::raw(format!(" {} ", s.title())));
         } else {
-            Span::raw(label)
-        });
+            // Narrow: the other screens keep their digit; `?` names them.
+            spans.push(Span::styled(format!(" {} ", s.key()), KEY));
+        }
+        if alert {
+            spans.push(Span::styled(format!("!{waiting} "), BAD.patch(BOLD)));
+        }
     }
-    if app.read_only {
-        spans.push(Span::styled(" READ-ONLY ", STALE));
-    } else {
-        spans.push(Span::styled(" WRITABLE ", DIM));
+    spans.push(Span::styled("│", DIM));
+    spans.push(mode);
+    if !wide {
+        spans.push(Span::styled(" ? help", DIM));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -163,7 +157,7 @@ fn screen_hints(app: &App) -> &'static str {
             "↑↓ select · Enter inspect model · / Find a model · d services · r refresh",
         Screen::Serving => "↑↓ browse · / Find a model · d services · r refresh",
         Screen::Run if app.browse == Browse::Models => {
-            "/ search · ↑↓ model · Enter deployments · b service controls"
+            "Enter where it can run · / filter · ↑↓ select · b services"
         }
         Screen::Run if matches!(&app.browse, Browse::Hosts(m) if app.variant_hosts(m).get(app.model_sel).is_some_and(|t| t.inspect)) =>
             "Enter inspect model · l service logs · Esc models · / search",
@@ -171,7 +165,7 @@ fn screen_hints(app: &App) -> &'static str {
             "↑↓ deployment · Esc models · / search"
         }
         Screen::Run if matches!(app.browse, Browse::Hosts(_)) && app.read_only => {
-            "↑↓ deployment · l workload logs · Esc models · / search"
+            "↑↓ deployment · l service logs · Esc models · / search"
         }
         Screen::Run if matches!(app.browse, Browse::Hosts(_)) => {
             "Enter preview switch · ↑↓ deployment · l service logs · Esc models · / search"
@@ -190,17 +184,17 @@ fn screen_hints(app: &App) -> &'static str {
             None if !app.engine_query.is_empty() => "/ new filter · Esc clear filter · r refresh",
             None => "↑↓ select · Esc engines · r refresh · ? help",
         },
-        Screen::Run if app.read_only => "↑↓ select · l logs · b models · p launch configurations",
+        Screen::Run if app.read_only => "↑↓ select · l logs · b models · p presets",
         Screen::Run => match app.run_rows().get(app.run_sel) {
-            Some(RunRow::Workload(w)) if w.stale => "↑↓ select · b models · r refresh",
-            Some(RunRow::Preset { stale: true, .. }) | None => "↑↓ select · b models · r refresh",
+            Some(RunRow::Workload(w)) if w.stale => "↑↓ select · b models · p presets · r refresh",
+            Some(RunRow::Preset { stale: true, .. }) | None => "↑↓ select · b models · p presets · r refresh",
             Some(RunRow::Preset { preset, .. }) if preset.link.as_ref().is_some_and(|l| l.active) => {
-                "s stop service · enter run preset · ↑↓ select · q quit"
+                "Enter run preset · s stop service · l logs · b models · p presets"
             }
             Some(RunRow::Preset { .. }) => {
-                "enter run preset · select its workload to stop the service · ↑↓ select · q quit"
+                "Enter run preset · l logs · b models · p presets · select its service to stop it"
             }
-            _ => "s stop service · enter run · T restart · ↑↓ select · q quit",
+            _ => "Enter start · s stop · T restart · l logs · b models · p presets",
         },
         Screen::Ops => match app.ops.get(app.ops_sel) {
             Some((h, o)) if !app.host_stale(h) && !o.status.is_terminal() => {
@@ -223,96 +217,221 @@ fn screen_hints(app: &App) -> &'static str {
     }
 }
 
+/// A refusal or a failure reads as one; anything else is plain news.
+fn message_style(msg: &str) -> Style {
+    let m = msg.to_ascii_lowercase();
+    if ["refused", "failed", "error", "cannot", "not saved", "does not", "unreachable"].iter().any(|w| m.contains(w)) {
+        BAD.patch(BOLD)
+    } else {
+        BOLD
+    }
+}
+
+/// The key hints take a second row when one cannot hold them (80 columns).
+fn hint_rows(app: &App, width: u16) -> u16 {
+    if app.modal.is_none() && action_hints(app).chars().count() > usize::from(width) { 2 } else { 1 }
+}
+
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let hints = action_hints(app);
     let msg = app.message.clone().unwrap_or_default();
-    let hint_row = Rect { y: area.bottom().saturating_sub(1), height: area.height.min(1), ..area };
-    let msg_area = Rect { height: area.height.saturating_sub(1), ..area };
-    f.render_widget(Paragraph::new(Line::from(Span::styled(msg, BOLD))).wrap(Wrap { trim: false }), msg_area);
-    f.render_widget(Paragraph::new(Line::from(Span::styled(hints, DIM))), hint_row);
+    let rows = hint_rows(app, area.width).min(area.height);
+    let hint_row = Rect { y: area.bottom().saturating_sub(rows), height: rows, ..area };
+    let msg_area = Rect { height: area.height.saturating_sub(rows), ..area };
+    let style = message_style(&msg);
+    f.render_widget(Paragraph::new(Line::from(Span::styled(msg, style))).wrap(Wrap { trim: false }), msg_area);
+    f.render_widget(Paragraph::new(theme::hints(&hints)).wrap(Wrap { trim: true }), hint_row);
 }
 
 fn boxed(title: String) -> Block<'static> {
-    Block::default().borders(Borders::ALL).title(title)
+    Block::default().borders(Borders::ALL).border_style(DIM).title(Span::styled(title, BOLD))
+}
+
+/// A list whose selected row carries the mark and the selection style, on every screen.
+fn sel_list<'a>(items: Vec<ListItem<'a>>) -> List<'a> {
+    List::new(items).highlight_style(SEL).highlight_symbol(MARK).highlight_spacing(ratatui::widgets::HighlightSpacing::Always)
 }
 
 // ---- Hosts --------------------------------------------------------------
 
-/// The observed workload and, when different, its configured model.
-fn workload_item(app: &App, w: &WorkloadView, stale: bool, indent: &str) -> ListItem<'static> {
-    let serves = match (&w.served_model, w.served_model_verified) {
-        (Some(m), true) => format!("{m} ✓"),
-        (Some(m), false) => format!("{m} ~"),
-        (None, _) => "-".into(),
-    };
-    let seen = match w.observed_at {
-        Some(t) => app.ago(t),
-        None => "never".into(),
-    };
-    let fresh_mark = if stale {
-        " [stale]"
-    } else if w.observation_unknown {
-        " [unknown]"
-    } else {
-        ""
-    };
-    let ready_style = match (stale, w.readiness.to_ascii_lowercase().replace('_', "").as_str()) {
-        (true, _) => STALE,
-        (_, "ready") => GOOD,
-        (_, "unknown") => DIM,
-        (_, "notready" | "failed") if w.process.eq_ignore_ascii_case("running") => BAD,
-        _ => Style::new(),
-    };
-    let observed = Line::from(vec![
-        Span::raw(format!("{indent}{:<20} ", truncate(&w.name, 20))),
-        Span::styled(format!("{:<9}", w.process), if stale { STALE } else { Style::new() }),
-        Span::styled(format!("{:<10}", w.readiness), ready_style),
-        Span::raw(format!("intent {:<16} ", truncate(&fmt_intent(&w.intent), 16))),
-        Span::raw(format!("{:<30} ", truncate(&serves, 30))),
-        Span::styled(format!("{:<8} ", w.ownership), DIM),
-        Span::styled(format!("{seen}{fresh_mark}"), if stale { STALE } else { DIM }),
-    ]);
-    let mut lines = vec![observed];
-    if !w.model.is_empty() && w.model != "-" && w.served_model.as_ref() != Some(&w.model) {
-        lines.push(Line::styled(format!("{indent}  Starts model  {}", w.model), DIM));
-    }
-    ListItem::new(lines)
+/// Column widths of the service table: name, state, serving now, wanted, managed by.
+/// A narrow screen drops "managed by" and "checked".
+fn service_cols(width: u16) -> ([usize; 5], bool) {
+    if width >= 124 { ([20, 24, 32, 18, 16], true) } else { ([18, 22, 22, 0, 0], false) }
 }
 
+fn service_head(width: u16, indent: &str) -> Line<'static> {
+    let (c, wide) = service_cols(width);
+    let mut text = format!("{indent}{:<a$} {:<b$} {:<d$} ", "SERVICE", "STATE", "SERVING NOW", a = c[0], b = c[1], d = c[2]);
+    if wide {
+        text.push_str(&format!("{:<e$} {:<g$} CHECKED", "WANTED", "MANAGED BY", e = c[3], g = c[4]));
+    }
+    Line::styled(text, HEAD)
+}
+
+/// One service: what it does now, what it serves, and what llmctl was told it should do.
+fn workload_item(app: &App, host: &str, w: &WorkloadView, stale: bool, indent: &str, width: u16) -> ListItem<'static> {
+    let (c, wide) = service_cols(width);
+    let running = w.process.eq_ignore_ascii_case("running");
+    let ready = w.readiness.to_ascii_lowercase().replace('_', "");
+    let (tone, state) = match (stale, running, ready.as_str()) {
+        (true, ..) => (theme::Tone::Unsure, format!("{} · stale", theme::words(&w.process))),
+        _ if w.observation_unknown => (theme::Tone::Unsure, "State unknown".to_owned()),
+        (_, true, "ready") => (theme::Tone::Up, "Running · ready".to_owned()),
+        (_, true, "notready" | "failed") => (theme::Tone::Down, "Running · not ready".to_owned()),
+        (_, true, _) => (theme::Tone::Unsure, "Running · readiness unknown".to_owned()),
+        _ => (theme::Tone::Idle, theme::words(&w.process)),
+    };
+    // A model server (Ollama, llama-swap, a router) serves what is loaded in it, not one fixed model.
+    let loaded = app.service_models.get(host).and_then(|m| m.get(&w.name)).and_then(|m| m.loaded.as_ref());
+    let (serves, serves_style) = match (&w.served_model, w.served_model_verified) {
+        _ if running && model_server(engine_kind(w)) => match loaded {
+            Some(ids) if ids.is_empty() => ("no model loaded".to_owned(), DIM),
+            Some(ids) if ids.len() == 1 => (ids[0].clone(), Style::new()),
+            Some(ids) => (format!("{} models loaded", ids.len()), Style::new()),
+            None => ("loaded models not read".to_owned(), DIM),
+        },
+        (Some(m), true) => (format!("{m} ✓"), Style::new()),
+        (Some(m), false) => (format!("{m} (unverified)"), STALE),
+        (None, _) if !w.model.is_empty() && w.model != "-" => (format!("starts {}", w.model), DIM),
+        (None, _) => ("—".into(), DIM),
+    };
+    let mut spans = vec![
+        Span::styled(format!("{indent}{:<n$} ", truncate(&w.name, c[0]), n = c[0]), BOLD),
+        Span::styled(format!("{} {:<n$} ", tone.glyph(), truncate(&state, c[1] - 2), n = c[1] - 2), tone.style()),
+        // The last column of a narrow screen is never cut: a stopped service names the model it starts.
+        Span::styled(if wide { format!("{:<n$} ", truncate(&serves, c[2]), n = c[2]) } else { serves.clone() }, serves_style),
+    ];
+    if wide {
+        // Configured against actual: the wanted state is marked when the service is not in it.
+        let intent = fmt_intent(&w.intent);
+        let wants_run = intent.starts_with("running");
+        let differs = !stale && !w.observation_unknown && (intent.starts_with("running") || intent.starts_with("stopped")) && wants_run != running;
+        let wanted = format!("{}{}", if differs { "≠ " } else { "" }, theme::words(&intent));
+        let managed = match w.ownership.to_string().as_str() {
+            "managed" => "llmctl".to_owned(),
+            "external" => "outside llmctl".to_owned(),
+            other => other.to_owned(),
+        };
+        let seen = w.observed_at.map_or_else(|| "never".into(), |t| app.ago(t));
+        spans.push(Span::styled(format!("{:<n$} ", truncate(&wanted, c[3]), n = c[3]), if differs { STALE } else { Style::new() }));
+        spans.push(Span::styled(format!("{:<n$} ", truncate(&managed, c[4]), n = c[4]), DIM));
+        spans.push(Span::styled(seen, if stale { STALE } else { DIM }));
+    }
+    ListItem::new(Line::from(spans))
+}
+
+/// What waits for the owner, fleet-wide: operations to acknowledge and services up but not ready.
+fn attention_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let mut found: Vec<String> = app
+        .ops
+        .iter()
+        .filter(|(_, o)| !o.acknowledged && matches!(o.status.as_str(), "needs_attention" | "interrupted"))
+        .map(|(h, o)| format!("{h} · {} {} {} · {} · open 4 Operations", theme::words(&o.kind.to_string()), o.workload, theme::words(o.status.as_str()).to_lowercase(), app.ago(o.updated_at)))
+        .collect();
+    for host in app.hosts.iter().filter(|h| !h.is_stale()) {
+        for w in host.shown().into_iter().flat_map(|s| &s.workloads) {
+            let ready = w.readiness.to_ascii_lowercase().replace('_', "");
+            if !w.observation_unknown && w.process.eq_ignore_ascii_case("running") && matches!(ready.as_str(), "notready" | "failed") {
+                found.push(format!("{} · service {} runs but is not ready · l opens its logs on 3 Run", host.name, w.name));
+            }
+        }
+    }
+    let stale: Vec<&str> = app.hosts.iter().filter(|h| h.is_stale()).map(|h| h.name.as_str()).collect();
+    if found.is_empty() && stale.is_empty() {
+        return vec![Line::from(vec![Span::styled(" ✓ ", GOOD), Span::styled("Nothing needs attention", DIM)])];
+    }
+    let mut lines = vec![Line::styled(" Needs attention", BAD.patch(BOLD))];
+    let more = found.len().saturating_sub(4);
+    lines.extend(found.into_iter().take(4).map(|t| Line::from(vec![Span::styled("   ✗ ", BAD), Span::raw(theme::clip(&t, width.saturating_sub(5)))])));
+    if more > 0 {
+        lines.push(Line::styled(format!("     and {more} more on 4 Operations"), DIM));
+    }
+    lines.extend(stale.iter().map(|h| Line::from(vec![Span::styled("   ◐ ", STALE), Span::raw(format!("{h} does not answer · its live state is unknown"))])));
+    lines
+}
+
+/// Overview: what serves now, on which device and service, and under which gateway routes.
 fn draw_serving(f: &mut Frame, app: &App, area: Rect) {
-    let width = area.width.saturating_sub(2);
-    let height = area.height.saturating_sub(2);
-    let mut lines = Vec::new();
+    let block = boxed(" Overview · models serving now ".into());
+    let inner = block.inner(area);
+    // A narrow screen keeps the room for the engine and the service.
+    let heads: [&str; 5] = ["MODEL", "STATE", "ENGINE", "SERVICE", if inner.width < 100 { "ROUTES" } else { "GATEWAY ROUTES" }];
+    f.render_widget(block, area);
+    let width = usize::from(inner.width);
+    let rows = app.serving_rows();
+    let cells = |row: &ServingRow| match row {
+        ServingRow::Model { host, id, state, service, engine } => {
+            let routes = app.routes_to(host, service, id);
+            Some(vec![
+                id.to_string(),
+                format!("● {}", theme::words(state)),
+                engine_label(engine).to_owned(),
+                service.to_string(),
+                if routes.is_empty() { "—".into() } else { routes.join(", ") },
+            ])
+        }
+        _ => None,
+    };
+    let table: Vec<Vec<String>> = rows.iter().filter_map(cells).collect();
+    // The model ID is the last to be cut: it is what a client sends.
+    let w = theme::widths(&table, &heads, &[48, 16, 22, 22, 60], &[(4, 6), (2, 10), (3, 8), (2, 6), (0, 16)], width.saturating_sub(4));
+    let mut lines = attention_lines(app, width);
     let mut entry_index = 0;
-    let mut line_offset = 0u16;
     let mut selected_line = None;
-    for row in app.serving_rows() {
+    for row in &rows {
         let selected = row.key().is_some() && entry_index == app.serving_sel;
         if row.key().is_some() { entry_index += 1; }
-        if selected { selected_line = Some(line_offset); }
-        let marker = if selected { "→ " } else { "  " };
-        let line = match row {
-            ServingRow::Host(host) => Line::styled(host, BOLD),
-            ServingRow::Notice { text, .. } => Line::styled(format!("{marker}{text}"), if selected { SEL } else { DIM }),
-            ServingRow::Model { host, id, state, service, engine } => {
-                let tail = format!(" · {state} · {service}");
-                let path = path_text(host, &engine, id, usize::from(width).saturating_sub(2 + tail.chars().count()));
-                Line::styled(format!("{marker}{path}{tail}"), if selected { SEL } else { Style::default() })
+        if selected { selected_line = Some(lines.len() as u16); }
+        let marker = if selected { MARK } else { UNMARKED };
+        match row {
+            ServingRow::Host(host) => {
+                let snapshot = app.hosts.iter().find(|h| h.name == *host);
+                let services: Vec<_> = snapshot.and_then(|h| h.shown()).into_iter().flat_map(|s| &s.workloads).collect();
+                let running = services.iter().filter(|w| w.process.eq_ignore_ascii_case("running")).count();
+                let (tone, note) = if snapshot.is_some_and(|h| h.is_stale()) {
+                    (theme::Tone::Unsure, "does not answer".to_owned())
+                } else {
+                    (if running > 0 { theme::Tone::Up } else { theme::Tone::Idle }, format!("{running} of {} services running", services.len()))
+                };
+                lines.push(Line::default());
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {} ", tone.glyph()), tone.style()),
+                    Span::styled(host.to_string(), BOLD),
+                    Span::styled(format!("  {note}"), DIM),
+                ]));
             }
-        };
-        let wrapped = Paragraph::new(line.clone()).wrap(Wrap { trim: false }).line_count(width);
-        line_offset = line_offset.saturating_add(wrapped.min(u16::MAX as usize) as u16);
-        lines.push(line);
+            ServingRow::Notice { text, .. } => {
+                let line = Line::styled(format!("{marker}  {}", theme::clip(text, width.saturating_sub(4))), DIM);
+                lines.push(if selected { line.style(SEL) } else { line });
+            }
+            ServingRow::Model { .. } => {
+                let c = cells(row).expect("a model row");
+                let pad = |i: usize| format!("{:<n$}  ", theme::clip(&c[i], w[i]), n = w[i]);
+                let line = Line::from(vec![
+                    Span::raw(format!("{marker}  ")),
+                    Span::styled(pad(0), BOLD),
+                    Span::styled(pad(1), GOOD),
+                    Span::raw(pad(2)),
+                    Span::raw(pad(3)),
+                    Span::styled(theme::clip(&c[4], w[4]), if c[4] == "—" { DIM } else { ACCENT }),
+                ]);
+                lines.push(if selected { line.style(SEL) } else { line });
+            }
+        }
     }
-    if lines.is_empty() { lines.push(Line::styled("Contacting fleet agents…", DIM)); }
-    let max_scroll = line_offset.saturating_sub(height);
-    let mut scroll = app.serving_scroll.get().min(max_scroll);
+    if rows.is_empty() { lines.push(Line::styled(" Contacting fleet agents…", DIM)); }
+    let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
+    let heads: Vec<String> = heads.iter().map(|h| h.to_string()).collect();
+    f.render_widget(Paragraph::new(Line::styled(format!("    {}", theme::row(&heads, &w)), HEAD)), parts[0]);
+    let height = parts[1].height;
+    let mut scroll = app.serving_scroll.get().min((lines.len() as u16).saturating_sub(height));
     if let Some(y) = selected_line {
-        scroll = scroll.clamp(y.saturating_sub(height.saturating_sub(1)), y);
+        // Keep the device heading of the first row on screen.
+        scroll = scroll.clamp(y.saturating_sub(height.saturating_sub(1)), y.saturating_sub(2));
     }
     app.serving_scroll.set(scroll);
-    let body = Paragraph::new(lines).wrap(Wrap { trim: false });
-    f.render_widget(body.block(boxed(" Serving models by host ".into())).scroll((scroll, 0)), area);
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), parts[1]);
 }
 
 fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
@@ -342,29 +461,42 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                 if n == app.hosts_sel {
                     highlight = Some(items.len());
                 }
-                let marker = if n == app.hosts_sel { "→ ▸" } else { "  ▸" };
+                let pad = rows.iter().filter_map(|r| if let HostRow::Host { name, .. } = r { Some(name.chars().count()) } else { None }).max().unwrap_or(0);
+                let tone = if *stale { theme::Tone::Unsure } else if *running > 0 { theme::Tone::Up } else { theme::Tone::Idle };
                 let text = if *stale {
-                    format!("{marker} {name}   does not answer · live models unknown")
+                    "does not answer · live models unknown".to_owned()
                 } else {
                     let s = |n: &usize| if *n == 1 { "" } else { "s" };
-                    format!("{marker} {name}   {engines} engine{} · {services} service{} · {running} running", s(engines), s(services))
+                    format!("{engines} engine{} · {services} service{} · {running} running", s(engines), s(services))
                 };
-                items.push(ListItem::new(Line::styled(text, if *stale { STALE } else { Style::default() })));
+                items.push(ListItem::new(Line::from(vec![
+                    Span::styled(format!("{} ", tone.glyph()), tone.style()),
+                    Span::styled(format!("{name:<pad$}"), BOLD),
+                    Span::styled(format!("   {text}"), if *stale { STALE } else { Style::default() }),
+                ])));
                 continue;
             }
             if n == app.hosts_sel {
                 highlight = Some(items.len());
             }
             if let HostRow::Engine { kind, models, running, on_disk } = row {
-                let marker = if n == app.hosts_sel { "→ ▸" } else { "  ▸" };
+                let pad = rows.iter().filter_map(|r| if let HostRow::Engine { kind, .. } = r { Some(family_label(kind).chars().count()) } else { None }).max().unwrap_or(0);
+                let name = Span::styled(format!("{:<pad$}", family_label(kind)), BOLD);
                 if *kind == OTHER {
                     let noun = if *on_disk == 1 { "weight" } else { "weights" };
-                    items.push(ListItem::new(format!("{marker} {}   {on_disk} {noun} · read-only", family_label(kind))));
+                    items.push(ListItem::new(Line::from(vec![Span::styled("◇ ", DIM), name, Span::styled(format!("   {on_disk} {noun} · read-only"), DIM)])));
                     continue;
                 }
                 let noun = if *models == 1 { "model" } else { "models" };
                 let disk = if *on_disk > 0 { format!(" · {on_disk} on disk") } else { String::new() };
-                items.push(ListItem::new(format!("{marker} {}   {models} {noun} · {running} running{disk}", family_label(kind))));
+                let tone = if *running > 0 { theme::Tone::Up } else { theme::Tone::Idle };
+                items.push(ListItem::new(Line::from(vec![
+                    Span::styled(format!("{} ", tone.glyph()), tone.style()),
+                    name,
+                    Span::raw(format!("   {models} {noun} · ")),
+                    Span::styled(format!("{running} running"), if *running > 0 { GOOD } else { DIM }),
+                    Span::styled(disk, DIM),
+                ])));
             }
         }
         match app.open_host.as_deref() {
@@ -493,11 +625,16 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                             title_line, place, state_text
                         )));
                     } else {
+                        let tone = theme::tone(m.state);
                         items.push(ListItem::new(vec![
-                            Line::raw(format!("  {title_line}")),
+                            Line::from(vec![Span::styled(format!("{} ", tone.glyph()), tone.style()), Span::styled(title_line, BOLD)]),
                             Line::styled(
                                 format!("    {svc_prefix}{place} · {state_text}"),
-                                if m.state == "Unknown" { STALE } else { DIM },
+                                match tone {
+                                    theme::Tone::Up => GOOD,
+                                    theme::Tone::Unsure | theme::Tone::Down => STALE,
+                                    _ => DIM,
+                                },
                             ),
                         ]));
                     }
@@ -512,7 +649,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                         format!("Multi-model · {}", w.workload.name)
                     } else if model_server(kind) {
                         let reason = if w.stale {
-                            "Host offline"
+                            "Device offline"
                         } else if w.workload.process.eq_ignore_ascii_case("stopped") {
                             "Service stopped"
                         } else if app.engine_inventory.is_none() {
@@ -763,7 +900,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                         ev.push_str(&format!(" · store {st}"));
                     }
                     detail_lines.push(Line::styled(ev, DIM));
-                    detail_lines.push(Line::styled("Missing  no launch service or workload configured", STALE));
+                    detail_lines.push(Line::styled("Missing  no launch service configured", STALE));
                 }
                 ModelEvidence::OnDisk { found } => {
                     detail_lines.push(Line::raw(format!("Path     {}", found.path)));
@@ -813,11 +950,7 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
         f.render_widget(detail, parts[1]);
     }
     let mut state = ListState::default().with_selected(highlight);
-    f.render_stateful_widget(
-        List::new(items).block(boxed(title)).highlight_style(SEL),
-        list_area,
-        &mut state,
-    );
+    f.render_stateful_widget(sel_list(items).block(boxed(title)), list_area, &mut state);
 }
 
 // ---- Run ----------------------------------------------------------------
@@ -837,10 +970,14 @@ fn preset_state(p: &llmctl_client::catalog::PresetSummary) -> (&'static str, Sty
 fn draw_run(f: &mut Frame, app: &App, area: Rect) {
     use crate::search::{some_of, variant_label, Browse};
     if app.browse != Browse::Workloads {
-        let (title, items): (String, Vec<String>) = match &app.browse {
+        // One table for both views; the gateway routes are the names a client sends.
+        let routes_head = if area.width < 102 { "ROUTES" } else { "GATEWAY ROUTES" };
+        // title, column heads, width caps, the columns that give way (with floors), rows
+        type Table<'a> = (String, Vec<&'a str>, Vec<usize>, Vec<(usize, usize)>, Vec<Vec<String>>);
+        let (title, heads, caps, give, table): Table = match &app.browse {
             Browse::Models => {
                 // One line for each model, as `llmctl models` prints it: state, where, gateway routes.
-                let rows: Vec<[String; 4]> = app
+                let rows = app
                     .models()
                     .into_iter()
                     .map(|m| {
@@ -852,75 +989,61 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
                             d.host != llmctl_client::inventory::CLOUD && app.hosts.iter().any(|h| h.name == d.host && h.is_stale())
                         });
                         let places: Vec<String> = m.deployments.iter().map(|d| format!("{}/{}", d.host, d.service)).collect();
-                        [name, if stale { "STALE".into() } else { m.state.clone() }, some_of(&places, 2), some_of(&m.routes().iter().map(|r| r.to_string()).collect::<Vec<_>>(), 2)]
+                        vec![name, if stale { "STALE".into() } else { m.state.clone() }, some_of(&places, 2), some_of(&m.routes().iter().map(|r| r.to_string()).collect::<Vec<_>>(), 2)]
                     })
                     .collect();
-                let room = usize::from(area.width).saturating_sub(2 + 12 + 6);
-                let wide = |i: usize, cap: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0).min(cap);
+                let filter = if app.query.is_empty() && !app.editing { String::new() } else { format!(" · filter: {}{}", app.query, if app.editing { "█" } else { "" }) };
                 // The name is never cut (the search matches it); the place gives way first.
-                let (name, state) = (wide(0, 44), wide(1, 12));
-                let place = wide(2, 44.min(room.saturating_sub(name + 12).max(12)));
-                let clip = |s: &str, n: usize| if s.chars().count() > n { format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>()) } else { s.to_owned() };
-                (
-                    format!(" Run · Choose a model · / Search [{}] ", app.query),
-                    rows.iter().map(|r| format!("{:<name$}  {:<state$}  {:<place$}  {}", r[0], r[1], clip(&r[2], place), r[3]).trim_end().to_owned()).collect(),
-                )
+                (format!(" Run · every model{filter} "), vec!["MODEL", "STATE", "DEVICE/SERVICE", routes_head], vec![60, 14, 44, 60], vec![(3, 6), (2, 12), (0, 24)], rows)
             }
             Browse::Hosts(model) => (
-                format!(" Run · Deployments of {model} "),
+                format!(" Run · where {model} can run "),
+                vec!["DEVICE", "ENGINE", "MODEL ID", "SERVICE", "STATE", routes_head],
+                vec![16, 24, 48, 34, 34, 60],
+                // The model ID is the last to be cut: it is what a client sends.
+                vec![(5, 6), (1, 8), (4, 12), (3, 8), (1, 6), (4, 10), (2, 12)],
                 app.variant_hosts(model)
                     .into_iter()
                     .filter_map(|t| {
-                        let state = if t.stale { "STALE" } else { &t.state };
-                        let routes = if t.routes.is_empty() { String::new() } else { format!(" · routes {}", some_of(&t.routes, 3)) };
+                        let state = if t.stale { "STALE".to_owned() } else { t.state.clone() };
+                        let routes = if t.routes.is_empty() { "—".to_owned() } else { some_of(&t.routes, 3) };
                         let Some(service) = t.workload.clone() else {
                             // Nothing here starts it: cloud, a route with no record, a catalog record.
-                            // A cloud row's service is its provider, already the engine in the path.
-                            let service = if t.name == t.engine { String::new() } else { format!(" · {}", t.name) };
-                            let tail = format!("{service} · {state}{routes}");
-                            let width = usize::from(area.width).saturating_sub(2 + tail.chars().count());
-                            return Some(format!("{}{tail}", path_text(&t.host, &t.engine, &t.model, width)));
+                            // A cloud row's service is its provider, already the engine.
+                            let service = if t.name == t.engine { "—".to_owned() } else { t.name.clone() };
+                            return Some(vec![t.host.clone(), engine_label(&t.engine).to_owned(), t.model.clone(), service, state, routes]);
                         };
                         let engine = app.workload_on(&t.host, &service).and_then(|w| app.served_engine(&t.host, w, &t.model))?;
-                        let mut tail = format!(" · service {service} · {state}");
-                        match app.target_row(&t).map(|r| app.row_actions(&r).enter()) {
-                            Some(Ok(crate::app::hosts::RowAction::Inspect(..))) => tail.push_str(" · Inspect"),
-                            Some(Ok(_)) => tail.push_str(" · Start…"),
-                            _ => {}
-                        }
-                        if t.preset {
-                            tail.push_str(&format!(" · preset {}", t.name));
-                        }
-                        tail.push_str(&routes);
-                        let width = usize::from(area.width).saturating_sub(2 + tail.chars().count());
-                        Some(format!("{}{tail}", path_text(&t.host, &engine, &t.model, width)))
+                        let service = if t.preset { format!("{service} · preset {}", t.name) } else { service };
+                        Some(vec![t.host.clone(), engine_label(&engine).to_owned(), t.model.clone(), service, state, routes])
                     })
                     .collect(),
             ),
             Browse::Workloads => unreachable!(),
         };
+        let mut table = table;
+        let state_at = heads.iter().position(|h| *h == "STATE").expect("a state column");
+        for r in &mut table {
+            // The glyph is part of the cell, so the column still lines up.
+            r[state_at] = format!("{} {}", theme::tone(r[state_at].split(" · ").next().unwrap_or("")).glyph(), r[state_at]);
+        }
+        let block = boxed(title);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let (state_col, route_col) = (heads.iter().position(|h| *h == "STATE").expect("a state column"), heads.len() - 1);
+        let w = theme::widths(&table, &heads, &caps, &give, usize::from(inner.width).saturating_sub(2));
         let selected = app.model_sel;
-        let detail = match &app.browse {
-            Browse::Hosts(model) if Line::raw(&title[..]).width() > area.width.saturating_sub(2) as usize => {
-                Some(model.as_str())
-            }
-            _ => items
-                .get(selected)
-                .filter(|m| Line::raw(m.as_str()).width() > area.width.saturating_sub(2) as usize)
-                .map(String::as_str),
-        };
-        let area = if let Some(id) = detail {
-            let detail = Paragraph::new(id).wrap(Wrap { trim: false });
-            let height = detail.line_count(area.width).min(usize::from(area.height / 2)) as u16;
-            let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).split(area);
-            f.render_widget(detail, parts[1]);
-            parts[0]
-        } else {
-            area
-        };
-        let items = if items.is_empty() {
+        // A row that had to be cut shows whole under the list.
+        let cut = table.get(selected).filter(|r| r.iter().zip(&w).any(|(c, w)| c.chars().count() > *w)).map(|r| r.join(" · "));
+        let cut_rows = cut.as_ref().map_or(0, |c| Paragraph::new(c.as_str()).wrap(Wrap { trim: false }).line_count(inner.width).min(usize::from(inner.height / 2)) as u16);
+        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(cut_rows)]).split(inner);
+        if let Some(c) = cut {
+            f.render_widget(Paragraph::new(c).style(DIM).wrap(Wrap { trim: false }), parts[2]);
+        }
+        if table.is_empty() {
             let mut lines = vec![match app.browse {
                 Browse::Hosts(_) => "No deployment of this model is known now",
+                _ if !app.query.is_empty() => "No model matches this filter · Esc or / starts a new one",
                 _ => "No matches in the models reported so far",
             }.to_owned()];
             for name in &app.host_order {
@@ -928,7 +1051,7 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
                     lines.push(format!("  {name} · contacting agent…"));
                     continue;
                 };
-                if host.is_stale() { lines.push(format!("  {name} · host offline")); continue; }
+                if host.is_stale() { lines.push(format!("  {name} · device offline")); continue; }
                 for w in host.shown().into_iter().flat_map(|s| &s.workloads) {
                     if !w.process.eq_ignore_ascii_case("running") || !model_server(crate::app::hosts::engine_kind(w)) { continue; }
                     match app.service_models.get(name) {
@@ -938,16 +1061,37 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
                     }
                 }
             }
-            lines
-        } else {
-            items
-        };
+            f.render_widget(Paragraph::new(lines.join("\n")).style(DIM), parts[0].union(parts[1]));
+            return;
+        }
+        let head_cells: Vec<String> = heads.iter().map(|h| h.to_string()).collect();
+        f.render_widget(Paragraph::new(Line::styled(format!("{UNMARKED}{}", theme::row(&head_cells, &w)), HEAD)), parts[0]);
+        let items: Vec<ListItem> = table
+            .iter()
+            .map(|r| {
+                let last = r.len() - 1;
+                ListItem::new(Line::from(
+                    r.iter()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            let text = if i == last { theme::clip(c, w[i]) } else { format!("{:<n$}  ", theme::clip(c, w[i]), n = w[i]) };
+                            match i {
+                                0 => Span::styled(text, BOLD),
+                                i if i == state_col => {
+                                    let word = c.split_once(' ').map_or("", |(_, word)| word);
+                                    Span::styled(text, theme::tone(word.split(" · ").next().unwrap_or(word)).style())
+                                }
+                                i if i == route_col && c != "—" && c != "-" => Span::styled(text, ACCENT),
+                                i if i == route_col => Span::styled(text, DIM),
+                                _ => Span::raw(text),
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                ))
+            })
+            .collect();
         let mut state = ListState::default().with_selected((selected < items.len()).then_some(selected));
-        f.render_stateful_widget(
-            List::new(items).block(boxed(title)).highlight_style(SEL),
-            area,
-            &mut state,
-        );
+        f.render_stateful_widget(sel_list(items), parts[1], &mut state);
         return;
     }
     let rows = app.run_rows();
@@ -967,10 +1111,9 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
                         (p, _) if p.is_empty() => " asking…",
                         _ => "",
                     };
-                    items.push(ListItem::new(Line::styled(
-                        format!(" Presets on {host}{note}"),
-                        BOLD,
-                    )));
+                    items.push(ListItem::new(Line::styled(format!(" {host} · presets (saved launch settings){note}"), BOLD)));
+                    let settings = if area.width >= 100 { format!("{:<24} ", "SETTINGS") } else { String::new() };
+                    items.push(ListItem::new(Line::styled(format!("  {:<22} {:<22} {settings}STATE", "PRESET", "MODEL ID"), HEAD)));
                     last = Some((host, true));
                 }
                 let (state, style) = preset_state(preset);
@@ -979,22 +1122,26 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
                 items.push(ListItem::new(Line::from(vec![
                     Span::styled(format!("  {:<22} ", truncate(&preset.alias, 22)), line_style),
                     Span::styled(format!("{:<22} ", truncate(&preset.served_name, 22)), line_style),
-                    Span::styled(format!("tp {:<2} ctx {:<6}", preset.tensor_parallel_size, preset.max_model_len), DIM),
-                    Span::styled(format!(" {state:<10}"), style),
+                    Span::styled(if area.width >= 100 { format!("{:<24} ", format!("{} GPU · context {}", preset.tensor_parallel_size, preset.max_model_len)) } else { String::new() }, DIM),
+                    Span::styled(format!("{} {state:<10}", theme::tone(state).glyph()), style),
                 ])));
             }
             RunRow::Workload(w) => {
                 if last != Some((w.host, false)) {
-                    items.push(ListItem::new(Line::styled(format!(" workloads on {}", w.host), BOLD)));
+                    if !items.is_empty() {
+                        items.push(ListItem::new(""));
+                    }
+                    items.push(ListItem::new(Line::styled(format!(" {} · services", w.host), BOLD)));
+                    items.push(ListItem::new(service_head(area.width, "  ")));
                     last = Some((w.host, false));
                     in_strata = false;
                 }
                 if w.is_strata() && !in_strata {
-                    items.push(ListItem::new(Line::styled("  Strata", BOLD)));
+                    items.push(ListItem::new(Line::styled("  Strata lanes", DIM)));
                     in_strata = true;
                 }
                 selectable.push(items.len());
-                items.push(workload_item(app, w.workload, w.stale, if in_strata { "    " } else { "  " }));
+                items.push(workload_item(app, w.host, w.workload, w.stale, "  ", area.width));
             }
         }
     }
@@ -1013,12 +1160,8 @@ fn draw_run(f: &mut Frame, app: &App, area: Rect) {
         }
     }
     let mut state = ListState::default().with_selected(selectable.get(app.run_sel).copied());
-    let list = List::new(items)
-        .block(boxed(
-            " Service controls by host · b models · p launch configurations · l logs ".into(),
-        ))
-        .highlight_style(SEL);
-    f.render_stateful_widget(list, area, &mut state);
+    let title = if app.show_configs { " Run · services and presets by device " } else { " Run · services by device " };
+    f.render_stateful_widget(sel_list(items).block(boxed(title.into())), area, &mut state);
 }
 
 // ---- Operations ---------------------------------------------------------
@@ -1034,7 +1177,7 @@ fn phase_mark(s: PhaseStatus) -> &'static str {
     }
 }
 
-fn op_line(app: &App, host: &str, op: &OperationView) -> Line<'static> {
+fn op_line(app: &App, host: &str, op: &OperationView, wide: bool) -> Line<'static> {
     let done = op
         .phases
         .iter()
@@ -1047,17 +1190,22 @@ fn op_line(app: &App, host: &str, op: &OperationView) -> Line<'static> {
         _ => Style::new(),
     };
     let ack = if !op.acknowledged && matches!(op.status.as_str(), "needs_attention" | "interrupted") {
-        "  [ack pending]"
+        "  · A acknowledges"
     } else {
         ""
     };
+    let tone = match op.status.as_str() {
+        "executing" | "admitted" | "cancel_requested" => theme::Tone::Unsure,
+        other => theme::tone(other),
+    };
     Line::from(vec![
+        Span::styled(format!("{} {:<16} ", tone.glyph(), theme::words(op.status.as_str())), status_style),
+        Span::styled(format!("{:<10} ", theme::words(&op.kind.to_string())), BOLD),
+        Span::raw(format!("{:<20} ", truncate(&op.workload, 20))),
         Span::raw(format!("{:<12} ", truncate(host, 12))),
-        Span::styled(app.fmt_time(op.created_at, "%m-%d %H:%M:%S "), DIM),
-        Span::raw(format!("{:<8} ", short(&op.id))),
-        Span::raw(format!("{:<10} {:<20} ", op.kind.to_string(), truncate(&op.workload, 20))),
-        Span::styled(format!("{:<16}", op.status.as_str()), status_style),
-        Span::raw(format!(" phases {done}/{}", op.phases.len())),
+        Span::styled(format!("{:<11}", app.ago(op.created_at)), DIM),
+        // A narrow screen keeps the result, the action and the place; the detail pane has the rest.
+        Span::styled(if wide { format!("step {done}/{}  {}", op.phases.len(), short(&op.id)) } else { String::new() }, DIM),
         Span::styled(ack.to_string(), BAD),
     ])
 }
@@ -1093,9 +1241,9 @@ fn op_detail(app: &App, host: &str, op: &OperationView, technical: bool) -> Vec<
     let mut lines = vec![
         Line::raw(format!(
             "{host} · {} {} — {}  (updated {})",
-            op.kind,
+            theme::words(&op.kind.to_string()),
             op.workload,
-            op.status,
+            theme::words(op.status.as_str()).to_lowercase(),
             app.ago(op.updated_at)
         )),
     ];
@@ -1238,22 +1386,26 @@ fn draw_ops(f: &mut Frame, app: &App, area: Rect) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(area);
-    let mut items: Vec<ListItem> = app.ops.iter().map(|(h, o)| ListItem::new(op_line(app, h, o))).collect();
+    let mut items: Vec<ListItem> = app.ops.iter().map(|(h, o)| ListItem::new(op_line(app, h, o, area.width >= 100))).collect();
     let errors = app.ops_errors.len();
     for (h, e) in &app.ops_errors {
         items.push(ListItem::new(Line::styled(format!("{h}: {e}"), STALE)));
     }
     if items.is_empty() {
-        items.push(ListItem::new(Line::styled("no operations", DIM)));
+        items.push(ListItem::new(Line::styled("No operations yet. Starts, stops and switches made through llmctl are listed here.", DIM)));
     }
     let skipped = stale_note(app);
-    let title = format!(" Operations ({}){skipped} ", app.ops.len());
+    let title = format!(" Operations · what llmctl did, newest first ({}){skipped} ", app.ops.len());
+    let block = boxed(title);
+    let inner = block.inner(parts[0]);
+    f.render_widget(block, parts[0]);
+    let top = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
+    f.render_widget(Paragraph::new(Line::styled(format!("{UNMARKED}{:<18} {:<10} {:<20} {:<12} {:<11}{}", "RESULT", "ACTION", "SERVICE", "DEVICE", "STARTED", if area.width >= 100 { "PROGRESS  ID" } else { "" }), HEAD)), top[0]);
     let mut state = ListState::default().with_selected((!app.ops.is_empty()).then_some(app.ops_sel));
-    let list = List::new(items).block(boxed(title)).highlight_style(SEL);
-    f.render_stateful_widget(list, parts[0], &mut state);
+    f.render_stateful_widget(sel_list(items), top[1], &mut state);
     let detail = match app.ops.get(app.ops_sel) {
         Some((h, o)) => op_detail(app, h, o, app.ops_details),
-        None if errors > 0 => vec![Line::styled("some hosts did not answer (see above)", STALE)],
+        None if errors > 0 => vec![Line::styled("some devices did not answer (see above)", STALE)],
         None => vec![Line::styled("nothing selected", DIM)],
     };
     let inner = parts[1].inner(ratatui::layout::Margin::new(1, 1));
@@ -1295,12 +1447,12 @@ fn draw_logs(f: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
     if items.is_empty() {
-        items.push(ListItem::new(Line::styled("no workloads yet", DIM)));
+        items.push(ListItem::new(Line::styled("no services yet", DIM)));
     }
     let mut state = ListState::default()
         .with_selected((app.logs.picker_sel < targets.len()).then_some(app.logs.picker_sel));
     f.render_stateful_widget(
-        List::new(items).block(boxed(" Select source ".into())).highlight_symbol("→ ").highlight_style(SEL),
+        sel_list(items).block(boxed(" Select source ".into())),
         parts[0],
         &mut state,
     );
@@ -1420,6 +1572,13 @@ fn draw_gpu(f: &mut Frame, app: &App, area: Rect) {
         // each, the same lines `llmctl status` prints; no card rows.
         if let Some(m) = snap.and_then(|s| s.memory.as_ref()) {
             let over = matches!((g.memory.as_ref().and_then(|r| r.held_gib), m.budget_gib), (Some(h), Some(b)) if h > b as f64);
+            if let (Some(held), Some(budget)) = (g.memory.as_ref().and_then(|r| r.held_gib), m.budget_gib) {
+                lines.push(Line::from(vec![
+                    Span::raw("  memory  "),
+                    Span::styled(theme::bar(held, budget as f64, 30), theme::load_style(held, budget as f64)),
+                    Span::raw(format!("  {held:.0} of {budget} GiB held by models")),
+                ]));
+            }
             for (i, l) in llmctl_client::wire::MemoryResponse::lines(m.budget_gib, g.memory.as_ref()).into_iter().enumerate() {
                 let style = if i == 0 && over { BAD } else { Style::new() };
                 lines.push(Line::styled(format!("  {l}"), style));
@@ -1436,21 +1595,21 @@ fn draw_gpu(f: &mut Frame, app: &App, area: Rect) {
                         if !vram_note_shown {
                             vram_note_shown = true;
                             lines.push(Line::styled(
-                                "  (no per-card free VRAM on this host; the memory budget below is the picture)",
+                                "  (no per-card free VRAM on this device; the memory budget below is the picture)",
                                 DIM,
                             ));
                         }
                         "".to_string()
                     }
                     Some(m) => match m.get(&c.index) {
-                        Some(mib) => format!("free {:<9}", gib(*mib)),
+                        Some(mib) => format!("{:>9} free ", gib(*mib)),
                         // The map answered but not for this card: a real unknown.
-                        None => "free ?        ".into(),
+                        None => "        ? free ".into(),
                     },
                 };
-                let enrolled = if c.enrolled.is_empty() { "-".into() } else { c.enrolled.join(",") };
+                let enrolled = if c.enrolled.is_empty() { "nothing".into() } else { c.enrolled.join(", ") };
                 let foreign = if c.foreign.is_empty() {
-                    "-".to_string()
+                    "none".to_string()
                 } else {
                     c.foreign
                         .iter()
@@ -1463,8 +1622,9 @@ fn draw_gpu(f: &mut Frame, app: &App, area: Rect) {
                 };
                 let fstyle = if c.foreign.is_empty() { Style::new() } else { BAD };
                 lines.push(Line::from(vec![
-                    Span::raw(format!("  gpu {:<3} {free_s} services {enrolled} · ", c.index)),
-                    Span::styled(format!("other processes {foreign}"), fstyle),
+                    Span::styled(format!("  GPU {:<2}", c.index), BOLD),
+                    Span::raw(format!("{free_s}  used by {enrolled} · ")),
+                    Span::styled(format!("outside llmctl: {foreign}"), if c.foreign.is_empty() { DIM } else { fstyle }),
                 ]));
             }
         }
@@ -1497,14 +1657,14 @@ fn draw_gpu(f: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::raw(format!(
                 "  {} ({}): {} loaded{}",
                 e.workload,
-                e.engine_kind,
+                engine_label(&e.engine_kind),
                 loaded.len(),
                 if loaded.is_empty() { String::new() } else { format!(" — {}", loaded.join(", ")) }
             )));
         }
         if let Some(Ok(v)) = &g.vram {
             if !v.records.is_empty() {
-                lines.push(Line::styled("  Previous VRAM measurements", BOLD));
+                lines.push(Line::styled("  Measured VRAM use of each service and model (history)", BOLD));
             }
             for r in &v.records {
                 let per = r
@@ -1594,13 +1754,20 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
                     _ => None,
                 }).collect::<Vec<_>>();
                 if !variants.is_empty() {
-                    items.push(ListItem::new(Line::styled(format!("  [Strata · {} local variants]", variants.len()), BOLD)));
+                    items.push(ListItem::new(Line::styled(format!("  Strata · {} local variants", variants.len()), BOLD)));
                 }
-                for (variant, state) in variants {
-                    let label = strata_label(variant);
-                    let style = if *state == "Serving" { GOOD } else { line_style };
+                let labels: Vec<String> = variants.iter().map(|(v, _)| strata_label(v)).collect();
+                for ((variant, state), label) in variants.iter().zip(&labels) {
+                    // Two copies of one model read the same: the folder of the weights tells them apart.
+                    let folder = std::path::Path::new(&variant.weights).parent().map(|p| p.display().to_string()).unwrap_or_default();
+                    let place = if labels.iter().filter(|l| *l == label).count() > 1 { format!("  in {folder}") } else { String::new() };
+                    let tone = theme::tone(state);
                     selectable.push(items.len());
-                    items.push(ListItem::new(Line::styled(format!("    {state:<11} {label}"), style)));
+                    items.push(ListItem::new(Line::from(vec![
+                        Span::styled(format!("    {} {state:<11} ", tone.glyph()), if app.host_stale(&h.host) { STALE } else { tone.style() }),
+                        Span::styled(label.clone(), line_style),
+                        Span::styled(place, DIM),
+                    ])));
                 }
                 let mut last_store: Option<String> = None;
                 for m in &c.models {
@@ -1611,7 +1778,7 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
                     }
                     let store = m.store.clone().unwrap_or_else(|| "(no store)".into());
                     if last_store.as_deref() != Some(store.as_str()) {
-                        items.push(ListItem::new(Line::styled(format!("  [{store}]"), DIM)));
+                        items.push(ListItem::new(Line::styled(format!("  {store} store"), BOLD)));
                         last_store = Some(store);
                     }
                     let style = if m.enabled { line_style } else { DIM };
@@ -1691,14 +1858,14 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
         items.push(ListItem::new(Line::styled(format!(" {title}"), BOLD)));
         items.extend(lines.into_iter().map(ListItem::new));
     }
-    let title = format!(
-        " Catalog · fleet entries ({}){} · / Search [{}] ",
-        rows.len(),
-        stale_note(app),
-        app.catalog_query
-    );
+    let filter = if app.catalog_query.is_empty() && !(app.editing && app.screen == Screen::Catalog) {
+        String::new()
+    } else {
+        format!(" · filter: {}{}", app.catalog_query, if app.editing { "█" } else { "" })
+    };
+    let title = format!(" Catalog · model records and weights by device ({}){}{filter} ", rows.len(), stale_note(app));
     let mut state = ListState::default().with_selected(selectable.get(app.catalog_sel).copied());
-    let list = List::new(items).block(boxed(title)).highlight_style(SEL);
+    let list = sel_list(items).block(boxed(title));
     f.render_stateful_widget(list, parts[0], &mut state);
 
     let detail = match rows.get(app.catalog_sel) {
@@ -1720,7 +1887,7 @@ fn draw_catalog(f: &mut Frame, app: &App, area: Rect) {
                             RunRow::Workload(w) => Line::raw(format!("{enter} · service {}", w.workload.name)),
                         }
                     }
-                    None if app.host_stale(host) => Line::styled("Host offline · launch availability unknown", STALE),
+                    None if app.host_stale(host) => Line::styled("Device offline · launch availability unknown", STALE),
                     None if !app.presets.iter().any(|h| h.host == *host) =>
                         Line::styled("Checking launch configurations…", DIM),
                     None if app.presets.iter().any(|h| h.host == *host && h.result.is_err()) =>
@@ -1838,13 +2005,25 @@ pub fn fmt_seen(raw: &str) -> String {
     }
 }
 
+/// An audit row in words: a new pid under the same state is a restart. Enter shows both states whole.
+fn audit_change(what: &str, before: &str, after: &str) -> String {
+    let state = |s: &str| s.split_whitespace().next().unwrap_or("").to_owned();
+    let model = |s: &str| s.split_whitespace().find_map(|t| t.strip_prefix("model=")).map(|m| format!(" · {m}")).unwrap_or_default();
+    match (state(before).as_str(), state(after).as_str()) {
+        ("running", "running") if what == "unit" => format!("restarted outside llmctl{}", model(after)),
+        ("stopped", "running") => format!("started outside llmctl{}", model(after)),
+        ("running", "stopped") => format!("stopped outside llmctl{}", model(before)),
+        _ => format!("{what}: {before} → {after}"),
+    }
+}
+
 fn draw_audit(f: &mut Frame, app: &App, area: Rect) {
     let mut items: Vec<ListItem> = Vec::new();
     let mut selectable = Vec::new();
     let mut total = 0usize;
     let no_hosts = !app.hosts.is_empty() && app.hosts.iter().all(|h| h.is_stale());
     if app.audit.is_empty() {
-        let status = if no_hosts { "No reachable hosts" } else { "asking the agents…" };
+        let status = if no_hosts { "No reachable devices" } else { "asking the agents…" };
         items.push(ListItem::new(Line::styled(status, DIM)));
     }
     for h in &app.audit {
@@ -1853,41 +2032,38 @@ fn draw_audit(f: &mut Frame, app: &App, area: Rect) {
             Ok(fs) if fs.is_empty() => {
                 items.push(ListItem::new(Line::from(vec![
                     Span::styled(format!("{:<12}", h.host), BOLD),
-                    Span::styled(" no foreign writes", GOOD),
+                    Span::styled(" ✓ no changes outside llmctl", GOOD),
                 ])))
             }
             Ok(fs) => {
                 items.push(ListItem::new(Line::from(vec![
                     Span::styled(format!("{:<12}", h.host), BOLD),
-                    Span::styled(format!(" {} foreign write(s)", fs.len()), BAD),
+                    Span::styled(format!(" {} change{} outside llmctl", fs.len(), if fs.len() == 1 { "" } else { "s" }), STALE),
                 ])));
                 total += fs.len();
                 for x in fs {
                     selectable.push(items.len());
-                    items.push(ListItem::new(Line::raw(format!(
-                        "  {}  {:<16} {:<10} {} -> {}{}",
-                        app.fmt_time(x.observed_at, "%Y-%m-%d %H:%M:%S"),
-                        truncate(&x.workload, 16),
-                        x.what,
-                        fmt_seen(&x.before_state),
-                        fmt_seen(&x.after_state),
-                        x.actor.as_deref().map(|a| format!("  actor={a}")).unwrap_or_default()
-                    ))));
+                    items.push(ListItem::new(Line::from(vec![
+                        Span::styled(format!("  {}  ", app.fmt_time(x.observed_at, "%Y-%m-%d %H:%M:%S")), DIM),
+                        Span::styled(format!("{:<16} ", truncate(&x.workload, 16)), BOLD),
+                        Span::raw(audit_change(&x.what, &fmt_seen(&x.before_state), &fmt_seen(&x.after_state))),
+                        Span::styled(x.actor.as_deref().map(|a| format!("  by {a}")).unwrap_or_default(), DIM),
+                    ])));
                 }
             }
         }
     }
     let title = if no_hosts || (!app.audit.is_empty() && app.audit.iter().all(|h| h.result.is_err())) {
-        " Audit · Changes outside llmctl · hosts unavailable ".into()
+        " Audit · Changes outside llmctl · devices unavailable ".into()
     } else if app.audit.is_empty() {
         " Audit · Checking for changes outside llmctl… ".into()
     } else if app.audit.iter().any(|h| h.result.is_err()) {
-        format!(" Audit · Changes outside llmctl ({total} on responding hosts) ")
+        format!(" Audit · Changes outside llmctl ({total} on responding devices) ")
     } else {
-        format!(" Audit: foreign writes ({total}) · Changes outside llmctl{} ", stale_note(app))
+        format!(" Audit · changes made outside llmctl ({total}){} ", stale_note(app))
     };
     let mut state = ListState::default().with_selected(selectable.get(app.audit_sel).copied());
-    f.render_stateful_widget(List::new(items).block(boxed(title)).highlight_style(SEL), area, &mut state);
+    f.render_stateful_widget(sel_list(items).block(boxed(title)), area, &mut state);
 }
 
 // ---- modals -------------------------------------------------------------
@@ -1945,7 +2121,7 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                 .unwrap_or_else(|| "Current model state unavailable".into());
             let mut lines = vec![
                 Line::styled(model.clone(), BOLD),
-                Line::raw(format!("Host  {host}")),
+                Line::raw(format!("Device  {host}")),
                 Line::raw(format!("Service  {service}")),
                 Line::raw(format!("State  {state}")),
                 match app.gateway_route(host, service, model) {
@@ -1953,6 +2129,11 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                     None => Line::styled(format!("Gateway  no route serves this model · {} · ccl --list -v", crate::gateway::GATEWAY), DIM),
                 },
             ];
+            // Every gateway name that reaches this model: the relationship a client depends on.
+            let routes = app.routes_to(host, service, model);
+            if !routes.is_empty() {
+                lines.push(Line::from(vec![Span::raw("Routes  "), Span::styled(routes.join(", "), ACCENT)]));
+            }
             let metrics = app.serving_metrics.as_ref().filter(|m| {
                 m.key.host == *host && m.key.service == *service && m.key.model == *model
             });
@@ -2011,12 +2192,25 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
         ),
         Modal::Help => (
             format!(" Help · {} ", app.screen.title()),
-            vec![
-                Line::raw(Screen::ALL.iter().map(|s| format!("{} {}", s.key(), s.title())).collect::<Vec<_>>().join(" · ")),
-                Line::raw("Tab/←/→ next screen · / filter · r refresh · q quit"),
-                Line::styled("Keys on the selected row", BOLD),
-            ]
-            .into_iter()
+            Screen::ALL
+                .iter()
+                .map(|s| Line::from(vec![Span::styled(format!("{}  ", s.key()), KEY), Span::styled(format!("{:<12}", s.title()), if *s == app.screen { BOLD } else { Style::new() }), Span::styled(s.purpose(), DIM)]))
+                .chain([
+                    Line::default(),
+                    theme::hints("Tab/←/→ next screen · ↑↓ select · Enter open · Esc back"),
+                    theme::hints("/ filter · r refresh · ? help · q quit"),
+                    Line::default(),
+                    Line::styled("Words", BOLD),
+                    Line::from(vec![Span::styled("Device   ", ACCENT), Span::raw("a machine with an llmctl agent")]),
+                    Line::from(vec![Span::styled("Engine   ", ACCENT), Span::raw("the program that runs models: vLLM, Ollama, llama.cpp, MLX, Strata, Basalt")]),
+                    Line::from(vec![Span::styled("Service  ", ACCENT), Span::raw("one engine process on a device, started and stopped as a unit")]),
+                    Line::from(vec![Span::styled("Lane     ", ACCENT), Span::raw("one model a llama-swap or Strata service can load on demand")]),
+                    Line::from(vec![Span::styled("Preset   ", ACCENT), Span::raw("saved launch settings for a model on a vLLM service")]),
+                    Line::from(vec![Span::styled("Route    ", ACCENT), Span::raw("a gateway name a client sends as `model`; it points at one model on one device")]),
+                    Line::from(vec![Span::styled("● ○ ◐ ✗ ◇", ACCENT), Span::raw(" serving · startable · changing or unknown · needs you · not on this fleet")]),
+                    Line::default(),
+                    Line::styled("Keys on the selected row", BOLD),
+                ])
             .chain(match app.selected_actions() {
                 Some(acts) => acts
                     .key_table()
@@ -2057,7 +2251,7 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                     for hook in &p.hooks {
                         lines.push(Line::raw(format!("Hook: {hook}")));
                     }
-                    if app.host_stale(host) { lines.push(Line::styled(format!("Host offline · {verb} unavailable"), STALE)); }
+                    if app.host_stale(host) { lines.push(Line::styled(format!("Device offline · {verb} unavailable"), STALE)); }
                 }
                 Some(Ok(p)) => {
                     lines.push(Line::raw(p.reason.clone()));

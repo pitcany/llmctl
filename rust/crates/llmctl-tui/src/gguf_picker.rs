@@ -301,7 +301,7 @@ pub fn draw_picker(f: &mut Frame, state: &PickerState) {
     let area = f.area();
     let short_rev = &state.revision[..state.revision.len().min(12)];
     let header = Paragraph::new(Line::from(vec![
-        Span::styled("Host ", DIM),
+        Span::styled("Device ", DIM),
         Span::styled(state.host.clone(), BOLD),
         Span::styled("  Store ", DIM),
         Span::styled(state.store.clone(), BOLD),
@@ -549,7 +549,7 @@ where
                 total_bytes,
             } => {
                 state.notice =
-                    Some("Checking remaining transfer size on host… (Esc to cancel)".into());
+                    Some("Checking remaining transfer size on device… (Esc to cancel)".into());
                 terminal.draw(|f| draw_picker(f, &state))?;
                 let mut preview_fut = std::pin::pin!(preview(files.clone()));
                 let preview_result = loop {
@@ -709,7 +709,7 @@ mod tests {
             free_bytes: 1024, reserve_gib: 0, command: vec![], operation: None, replayed: false,
         }));
         let frame = render_picker(&picker, 80, 25);
-        for label in ["Host workstation", "Store archive", "weights-Q4_K_M.gguf", "destination",
+        for label in ["Device workstation", "Store archive", "weights-Q4_K_M.gguf", "destination",
             "Remaining fetch  256 B", "Download 1 file (256 B)"] {
             assert!(frame.contains(label), "{frame}");
         }

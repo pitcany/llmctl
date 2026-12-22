@@ -929,6 +929,11 @@ pub async fn open_engine(r: &mut llmctl_tui::Runner<TestBackend>, host: &str, en
     r.step(key(KeyCode::Enter)).unwrap();
 }
 
+/// Text with each run of spaces as one space: a table pads its columns, and the padding is not what a test checks.
+pub fn squash(text: &str) -> String {
+    text.lines().map(|l| l.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n")
+}
+
 /// The screen as text, trailing blanks cut (one line per terminal row).
 pub fn render(app: &App, w: u16, h: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();

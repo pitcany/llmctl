@@ -27,6 +27,15 @@ pub fn remote_bin() -> String {
 
 /// One spawned `ssh` carrying the bridge protocol on its stdio. Killing
 /// the child on drop guarantees no orphaned ssh after a client crash.
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Drop ssh's own diagnostics instead of writing them to our stderr. A full-screen
+/// client (the TUI) sets this: a line on stderr is drawn over its screen. The
+/// failure itself still comes back as the error of the call.
+pub fn quiet_ssh_stderr(quiet: bool) {
+    QUIET.store(quiet, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub struct BridgeProcess {
     child: Child,
     io: Join<ChildStdout, ChildStdin>,
@@ -47,6 +56,7 @@ impl BridgeProcess {
             .arg(remote)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(if QUIET.load(std::sync::atomic::Ordering::Relaxed) { Stdio::null() } else { Stdio::inherit() })
             .kill_on_drop(true)
             .spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");

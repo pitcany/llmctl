@@ -500,8 +500,8 @@ enum Command {
         #[command(subcommand)]
         cmd: HostCmd,
     },
-    /// The multi-host TUI (M5e): Hosts, Run, Operations, Logs, GPUs,
-    /// Audit. Reads every agent; writes only after a preview or a y/n.
+    /// The fleet TUI: Overview (opens first), Devices, Run, Operations, Logs,
+    /// GPUs/memory, Catalog, Audit. Reads every agent; writes only after a preview or a y/n.
     Tui {
         /// Refuse every write (run/stop/restart, cancel, acknowledge).
         #[arg(long)]

@@ -153,7 +153,7 @@ impl App {
                 }
                 let action = match self.target_row(t) {
                     None if t.workload.is_none() => Err(format!("{} · {}: this screen does not start it", t.model, t.state)),
-                    None => Err(format!("{} has no configured workload on {}", t.name, t.host)),
+                    None => Err(format!("{} has no configured service on {}", t.name, t.host)),
                     Some(row) => {
                         let acts = self.row_actions(&row);
                         let swap_load = matches!(&row, HostRow::Model(m) if m.engine == "llama_swap" && m.state == "Available");
@@ -202,7 +202,7 @@ impl App {
                 now,
             ),
             None => {
-                self.message = Some("Select a configured workload to open its logs".into());
+                self.message = Some("Select a configured service to open its logs".into());
                 Vec::new()
             }
         }

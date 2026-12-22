@@ -143,8 +143,8 @@ async fn fresh_launch_starts_on_devices_and_drills_down_without_writes() {
     settle(&mut r, T, "all three hosts observed", |r| r.app.hosts.len() == 3).await;
     let overview = screen_text(&r);
     assert!(overview.contains("workstation   3 engines · 3 services · 2 running"), "{overview}");
-    assert!(overview.contains("m5   2 engines · 2 services · 1 running"), "{overview}");
-    assert!(overview.contains("mbp2   does not answer"), "{overview}");
+    assert!(squash(&overview).contains("● m5 2 engines · 2 services · 1 running"), "{overview}");
+    assert!(squash(&overview).contains("◐ mbp2 does not answer"), "{overview}");
 
     // 2. workstation › llama.cpp: only this device is asked, and only its models are listed.
     open_engine(&mut r, "workstation", "llama_cpp").await;
@@ -176,7 +176,7 @@ async fn fresh_launch_starts_on_devices_and_drills_down_without_writes() {
     r.app.hosts_sel = setup_idx;
     let setup_detail = render(&r.app, 80, 25);
     assert!(setup_detail.contains("Evidence catalog record only"), "{setup_detail}");
-    assert!(setup_detail.contains("Missing  no launch service or workload configured"), "{setup_detail}");
+    assert!(setup_detail.contains("Missing  no launch service configured"), "{setup_detail}");
     r.step(key('p')).unwrap();
     r.step(key('s')).unwrap();
     r.step(key('u')).unwrap();
@@ -198,10 +198,10 @@ async fn fresh_launch_starts_on_devices_and_drills_down_without_writes() {
     assert!(r.app.engine_query.is_empty() && r.app.open_engine.as_deref() == Some("llama_cpp"));
     r.step(code(KeyCode::Esc)).unwrap();
     assert!(r.app.open_engine.is_none() && r.app.open_host.as_deref() == Some("workstation"));
-    assert!(screen_text(&r).contains("→ ▸ llama.cpp"), "{}", screen_text(&r));
+    assert!(screen_text(&r).contains("▶ ● llama.cpp"), "{}", screen_text(&r));
     r.step(code(KeyCode::Esc)).unwrap();
     assert!(r.app.open_host.is_none());
-    assert!(screen_text(&r).contains("→ ▸ workstation"), "{}", screen_text(&r));
+    assert!(screen_text(&r).contains("▶ ● workstation"), "{}", screen_text(&r));
 
     // 6. m5 › llama.cpp: 'p' on an Available stopped dedicated workload opens the preview, never auto-admits.
     open_engine(&mut r, "m5", "llama_cpp").await;
@@ -355,7 +355,7 @@ fn llama_swap_lanes_list_under_the_engine_their_cmd_starts() {
 
     let engines = render(&app, 80, 25);
     for row in ["ds4   2 models · 0 running", "MLX   4 models · 1 running", "llama.cpp   1 model · 0 running", "llama-swap (unknown engine)   1 model · 0 running"] {
-        assert!(engines.contains(row), "missing {row}:\n{engines}");
+        assert!(squash(&engines).contains(&squash(row)), "missing {row}:\n{engines}");
     }
     // The next poll also reads the catalog of the engines the lanes named.
     let kinds = |app: &App| -> Vec<String> {
@@ -444,8 +444,8 @@ async fn download_from_engines_reviews_then_submits_one_pinned_manifest_on_the_c
     r.step(code(KeyCode::Enter)).unwrap();
     assert!(screen_text(&r).contains("D Download model"));
     r.step(key('D')).unwrap();
-    if !screen_text(&r).contains("Host    m5") { r.step(code(KeyCode::Down)).unwrap(); }
-    assert!(screen_text(&r).contains("Host    m5"));
+    if !screen_text(&r).contains("Device  m5") { r.step(code(KeyCode::Down)).unwrap(); }
+    assert!(screen_text(&r).contains("Device  m5"));
     r.step(code(KeyCode::Enter)).unwrap();
     settle(&mut r, T, "compatible stores", |r| screen_text(r).contains("Type org/repo")).await;
     assert!(screen_text(&r).contains("Store   directory"));
@@ -456,7 +456,7 @@ async fn download_from_engines_reviews_then_submits_one_pinned_manifest_on_the_c
     r.step(code(KeyCode::Enter)).unwrap();
     settle(&mut r, T, "transfer size", |r| screen_text(r).contains("Download 1 file (64 B)")).await;
     let review = screen_text(&r);
-    for label in ["Host m5", "hf_cache", "weights-Q4.gguf", "/hf_cache/demo"] {
+    for label in ["Device m5", "hf_cache", "weights-Q4.gguf", "/hf_cache/demo"] {
         assert!(review.contains(label), "{review}");
     }
     assert!(remote.ops.lock().unwrap().is_empty());
@@ -530,7 +530,7 @@ fn download_guards_read_only_offline_and_cancelled_requests() {
     assert!(matches!(&press(&mut app, KeyCode::Enter)[..], [Request::Download { action: DownloadRequest::Listing(_), .. }]));
     app.on_msg(Msg::Download { attempt: current, result: DownloadReply::Listing(Err(ApiErr::api("http_404", "not found"))) }, Instant::now());
     let frame = render(&app, 80, 25);
-    assert!(frame.contains("Upgrade this host's agent") && frame.contains("org/demo"), "{frame}");
+    assert!(frame.contains("Upgrade this device's agent") && frame.contains("org/demo"), "{frame}");
     assert!(press(&mut app, KeyCode::Char('y')).is_empty()); // An older agent cannot fall back to whole-repo acquisition.
 }
 
@@ -624,7 +624,8 @@ fn a_section_title_is_not_a_row() {
         let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
         term.draw(|f| llmctl_tui::ui::draw(f, &app)).unwrap();
         let buf = term.backend().buffer();
-        let highlighted: Vec<String> = (0..buf.area.height)
+        // Row 0 is the tab bar, which marks the open screen the same way.
+        let highlighted: Vec<String> = (1..buf.area.height)
             .filter(|&y| (0..buf.area.width).any(|x| buf[(x, y)].modifier.contains(ratatui::style::Modifier::REVERSED)))
             .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
             .collect();
@@ -720,7 +721,7 @@ fn weights_on_disk_list_dim_under_the_engine_that_runs_them() {
     scan_done(&mut app, "m5", m5_scan(), vec![]);
     let engines = render(&app, 100, 30);
     for row in ["llama.cpp   1 model · 0 running · 1 on disk", "MLX   1 model · 0 running · 1 on disk", "vLLM   0 models · 0 running · 1 on disk"] {
-        assert!(engines.contains(row), "missing {row}:\n{engines}");
+        assert!(squash(&engines).contains(&squash(row)), "missing {row}:\n{engines}");
     }
     open_kind(&mut app, "mlx");
     assert_eq!(model_ids(&app), ["qwen35b-m5", "Qwen4-8B-4bit"]);
@@ -886,7 +887,7 @@ fn a_record_whose_engine_has_no_service_lists_under_its_engine() {
     gpt.source = gpt.path.clone();
     let inv = EngineInventory { hosts: [("mbp2".into(), HostEngineInventory { catalog: vec![gpt.clone()], ..Default::default() })].into() };
     app.on_msg(Msg::EngineModels { generation, kind: "ollama".into(), inventory: inv }, Instant::now());
-    assert!(render(&app, 100, 30).contains("llama.cpp   1 model · 0 running"), "{}", render(&app, 100, 30));
+    assert!(squash(&render(&app, 100, 30)).contains("llama.cpp 1 model · 0 running"), "{}", render(&app, 100, 30));
     scan_done(&mut app, "mbp2", vec![], vec![gpt]);
     open_kind(&mut app, "llama_cpp");
     let screen = render(&app, 100, 30);
@@ -953,7 +954,7 @@ fn other_weights_list_engineless_speech_image_and_ocr_weights_once() {
     assert_eq!(engine_kinds(&app), ["llama_cpp", "mlx", "other"]);
     let engines = render(&app, 100, 30);
     assert!(engines.contains("Other weights   4 weights · read-only"), "{engines}");
-    assert!(engines.contains("MLX   1 model · 0 running · 1 on disk"), "{engines}");
+    assert!(squash(&engines).contains("MLX 1 model · 0 running · 1 on disk"), "{engines}");
 
     // Opening it reads no engine: the rows come from the scan.
     app.hosts_sel = 2;
@@ -1037,10 +1038,11 @@ fn serving_rows_show_the_devices_path_and_hide_forwarders() {
     let mut app = m5_loaded_lanes();
     app.screen = Screen::Serving;
     let screen = render(&app, 80, 25);
-    assert!(screen.contains("→ m5 › MLX via llama-swap › qwen35b-m5 · loaded · llama-swap"), "{screen}");
+    // One table row: model, state, engine, service, gateway routes; the device is the heading above.
+    assert!(squash(&screen).contains("│▶ qwen35b-m5 ● Loaded MLX via l… llama-swap"), "{screen}");
     // 80 columns: the engine is cut, the model name stays whole.
-    assert!(screen.contains(&format!("m5 › ds4 via llama… › {LONG_LANE} · loaded · llama-swap")), "{screen}");
-    assert!(render(&app, 132, 25).contains(&format!("m5 › ds4 via llama-swap › {LONG_LANE} · loaded")));
+    assert!(squash(&screen).contains(&format!("{LONG_LANE} ● Loaded ds4 via l… llama-swap")), "{screen}");
+    assert!(squash(&render(&app, 132, 25)).contains(&format!("{LONG_LANE} ● Loaded ds4 via llama-swap llama-swap")));
     assert!(!screen.contains("qwen35b-m1"), "a forwarder lists on the device that runs its model\n{screen}");
 }
 
@@ -1051,7 +1053,7 @@ fn run_host_rows_show_the_devices_path_and_hide_forwarders() {
     app.screen = Screen::Run;
     app.browse = llmctl_tui::search::Browse::Hosts("qwen35b-m5".into());
     let screen = render(&app, 100, 25);
-    assert!(screen.contains("m5 › MLX via llama-swap › qwen35b-m5 · service llama-swap · Loaded"), "{screen}");
+    assert!(squash(&screen).contains("▶ m5 MLX via llama-swap qwen35b-m5 llama-swap ● Loaded"), "{screen}");
 }
 
 #[test]

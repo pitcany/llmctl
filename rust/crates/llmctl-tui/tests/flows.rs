@@ -264,10 +264,10 @@ async fn a_sleeping_host_shows_stale_from_the_cache_within_the_timeout() {
     assert!(m5.shown().is_some(), "cached observations must be shown");
     let text = screen_text(&r);
     assert!(text.contains("STALE"), "{text}");
-    assert!(text.contains("m5   does not answer · live models unknown"), "{text}");
+    assert!(squash(&text).contains("◐ m5 does not answer · live models unknown"), "{text}");
     assert!(!text.lines().any(|l| l.contains("llama-swap") && l.contains("stopped")), "a sleeping host is never 'stopped'");
     r.step(key('h')).unwrap();
-    assert!(screen_text(&r).contains("Host offline · current models unknown"));
+    assert!(screen_text(&r).contains("Device offline · current models unknown"));
     r.step(key('d')).unwrap();
 
     // Other screens skip it rather than wait on it.
@@ -360,7 +360,7 @@ async fn gpu_screen_gathers_lanes_and_engine_models_and_hosts_show_them_as_rows(
     // A Mac's pool from /v1/memory, the same lines as `llmctl status` (ADR-147 M3).
     assert!(text.contains("memory budget 104G held 39G free 65G"), "{text}");
     assert!(mac.calls().iter().any(|c| c == "memory"));
-    assert!(text.contains("llama-router (llama_cpp): 1 loaded — gpt-oss-120b"), "{text}");
+    assert!(text.contains("llama-router (llama.cpp): 1 loaded — gpt-oss-120b"), "{text}");
     // The running-lanes read is a dry run: nothing admitted.
     assert!(mac.calls().iter().any(|c| c == "lanes-running llama-swap qwen3-30b"));
     assert!(mac.ops.lock().unwrap().is_empty());
@@ -414,9 +414,9 @@ async fn audit_screen_lists_each_hosts_findings() {
     r.step(key('a')).unwrap();
     settle(&mut r, T, "audit", |r| r.app.audit.len() == 2).await;
     let text = screen_text(&r);
-    assert!(text.contains("Audit: foreign writes (1)"), "{text}");
-    assert!(text.contains("stopped -> running pid=77"), "{text}");
-    assert!(text.contains("no foreign writes"), "{text}");
+    assert!(text.contains("Audit · changes made outside llmctl (1)"), "{text}");
+    assert!(squash(&text).contains("ollama-gpu1 started outside llmctl"), "{text}");
+    assert!(text.contains("no changes outside llmctl"), "{text}");
 }
 
 // ---- M5e: the Run screen on presets, the Catalog screen ----------------------
@@ -747,7 +747,7 @@ async fn llama_cpp_service_and_model_controls_have_distinct_scopes_at_80x25() {
     assert_eq!(r.app.host_rows().len(), 1);
     assert!(screen_text(&r).contains("2 services · 2 running"));
     r.step(code(KeyCode::Enter)).unwrap();
-    assert!(r.app.host_rows().len() == 1 && screen_text(&r).contains("→ ▸ llama.cpp"), "{}", screen_text(&r));
+    assert!(r.app.host_rows().len() == 1 && screen_text(&r).contains("▶ ● llama.cpp"), "{}", screen_text(&r));
     r.step(code(KeyCode::Enter)).unwrap();
     settle(&mut r, T, "two router models", |r| r.app.host_rows().len() == 4).await;
     let frame = screen_text(&r);

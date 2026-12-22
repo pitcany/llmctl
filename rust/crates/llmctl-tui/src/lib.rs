@@ -19,6 +19,7 @@ pub mod gateway;
 pub mod gguf_picker;
 pub mod kind;
 pub mod search;
+pub mod theme;
 pub mod ui;
 pub mod worker;
 
@@ -165,8 +166,12 @@ pub async fn run(targets: Vec<HostTarget>, opts: Options) -> io::Result<()> {
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let _guard = handle.enter();
+        // ssh writes its warnings to stderr, which is this screen.
+        llmctl_client::bridge::quiet_ssh_stderr(true);
         let terminal = ratatui::init();
         let mut runner = Runner::new(targets, &opts, terminal);
+        // Open on the fleet overview; `App::new` itself starts on Devices.
+        runner.app.screen = app::Screen::Serving;
         let favorites_path = favorites::path();
         if let Some(p) = &favorites_path {
             runner.app.favorites = favorites::load(p);

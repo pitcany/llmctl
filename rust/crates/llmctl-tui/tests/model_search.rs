@@ -1,7 +1,7 @@
 //! Selection identity and keyboard behavior with asynchronous fleet data.
 mod common;
 
-use common::{render, snapshot, workload, workstation_status};
+use common::{render, snapshot, squash, workload, workstation_status};
 use llmctl_core::OpKind;
 use llmctl_tui::app::{App, Msg, Request, Screen};
 use llmctl_tui::search::Browse;
@@ -89,9 +89,10 @@ fn quality_is_searchable_and_the_host_picker_names_the_launch_service() {
     assert!(render(&app, 80, 25).contains(&format!("{id} · Quality")));
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.browse, Browse::Hosts(id.into()));
-    assert!(render(&app, 132, 25).contains("workstation › Unspecified engine › qwen3.8-flash-next-strata · service flash · Available · service stopped · Start…"), "{}", render(&app, 132, 25));
+    let wide = squash(&render(&app, 132, 25));
+    assert!(wide.contains("▶ workstation Unspecified engine qwen3.8-flash-next-strata flash ○ Available · service stopped") && wide.contains("Enter Start…"), "{wide}");
     // On 80 columns the engine is cut, not the model.
-    assert!(render(&app, 80, 25).contains("workstation › Unspecified… › qwen3.8-flash-next-strata · service flash"), "{}", render(&app, 80, 25));
+    assert!(squash(&render(&app, 80, 25)).contains("▶ workstation Unspe… qwen3.8-flash-next-strata flash"), "{}", render(&app, 80, 25));
     assert!(matches!(press(&mut app, KeyCode::Enter).as_slice(),
         [Request::Plan { host, workload, .. }] if host == "workstation" && workload == "flash"));
 }
@@ -180,7 +181,7 @@ fn hosts_engine_drilldown_preserves_service_identity_and_escape_returns_to_the_g
     app.on_msg(Msg::Hosts(vec![snapshot("workstation", status.clone(), true)]), Instant::now());
     assert_eq!(app.screen, Screen::Hosts);
     press(&mut app, KeyCode::Char('h'));
-    assert!(render(&app, 80, 25).contains("qwen3.8-flash-next-strata · verified ready"));
+    assert!(squash(&render(&app, 80, 25)).contains("qwen3.8-flash-next-strata ● Verified ready"));
     press(&mut app, KeyCode::Char('d'));
     let overview = render(&app, 80, 25);
     assert!(overview.contains("workstation") && overview.contains("2 services · 1 running"), "{overview}");
@@ -207,10 +208,10 @@ fn hosts_engine_drilldown_preserves_service_identity_and_escape_returns_to_the_g
     press(&mut app, KeyCode::Esc);
     assert!(app.open_engine.is_none() && app.open_host.as_deref() == Some("workstation"));
     let engines = render(&app, 80, 25);
-    assert!(engines.contains("Devices · workstation ") && engines.contains("→ ▸ Strata"), "{engines}");
+    assert!(engines.contains("Devices · workstation ") && engines.contains("▶ ● Strata"), "{engines}");
     press(&mut app, KeyCode::Esc);
     assert!(app.open_host.is_none());
-    assert!(render(&app, 80, 25).contains("→ ▸ workstation"));
+    assert!(render(&app, 80, 25).contains("▶ ● workstation"));
 }
 
 #[test]
@@ -356,7 +357,7 @@ fn serving_inspection_tracks_the_exact_service_across_refreshes() {
     app.on_msg(update(&["first", "second"]), Instant::now());
     press(&mut app, KeyCode::Down);
     app.on_msg(update(&["second", "first"]), Instant::now());
-    assert!(render(&app, 80, 25).contains("→ workstation › Unspecified engine › Shared/Chat · verified ready · second"), "{}", render(&app, 80, 25));
+    assert!(squash(&render(&app, 80, 25)).contains("▶ Shared/Chat ● Verified ready Unspecified engine second"), "{}", render(&app, 80, 25));
     assert!(press(&mut app, KeyCode::Enter).is_empty());
     let info = render(&app, 80, 25);
     for text in ["Model information · read only", "Service  second", "State  Serving"] {
@@ -556,7 +557,7 @@ fn a_profile_variant_previews_and_runs_with_its_profile_and_a_lane_never_does() 
     let want = ProfileRequest { env_source: "/etc/strata.env.x".into(), model: "flash-x-strata".into() };
     let rows = app.variant_hosts("flash-x");
     assert!(rows.len() == 1 && rows[0].profile.as_ref() == Some(&want) && rows[0].workload.as_deref() == Some("vllm-engine"), "{rows:?}");
-    assert!(render(&app, 160, 20).contains("Start…"), "{}", render(&app, 160, 20));
+    assert!(render(&app, 160, 20).contains("Enter Preview switch"), "{}", render(&app, 160, 20));
     // Stop and unload keys do not reach the unit, which serves another model now.
     assert!(press(&mut app, KeyCode::Char('s')).is_empty() && app.modal.is_none());
 

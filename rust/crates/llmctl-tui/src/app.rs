@@ -99,7 +99,7 @@ impl Screen {
 
     pub fn title(self) -> &'static str {
         match self {
-            Screen::Serving => "Serving",
+            Screen::Serving => "Overview",
             Screen::Hosts => "Devices",
             Screen::Run => "Run",
             Screen::Ops => "Operations",
@@ -107,6 +107,20 @@ impl Screen {
             Screen::Gpu => "GPUs/memory",
             Screen::Catalog => "Catalog",
             Screen::Audit => "Audit",
+        }
+    }
+
+    /// One line for Help: the question this screen answers.
+    pub fn purpose(self) -> &'static str {
+        match self {
+            Screen::Serving => "what serves now, where, and under which gateway routes",
+            Screen::Hosts => "each device, its engines, and every model it holds",
+            Screen::Run => "start, stop or switch a model or a service",
+            Screen::Ops => "what llmctl did, and what failed",
+            Screen::Logs => "the log of a service or a lane",
+            Screen::Gpu => "GPU and memory use, and what holds it",
+            Screen::Catalog => "model records, weights on disk, and presets",
+            Screen::Audit => "changes made to services outside llmctl",
         }
     }
 
@@ -931,6 +945,8 @@ impl App {
                     out.push(self.ops_request(now));
                 }
             }
+            // The overview names the operations that wait for the owner.
+            Screen::Serving if self.ops_pace.due(now, OPS_EVERY) => out.push(self.ops_request(now)),
             Screen::Audit if self.audit_pace.due(now, AUDIT_EVERY) => out.push(self.audit_request(now)),
             Screen::Gpu if self.gpu_pace.due(now, GPU_EVERY) => out.push(self.gpu_request(now)),
             Screen::Run if self.presets_pace.due(now, PRESETS_EVERY) => {
@@ -1141,6 +1157,10 @@ impl App {
         match self.screen {
             Screen::Hosts => out.extend(self.sync_lane_preview(false)),
             Screen::Serving => {
+                // A selection lost while another screen was open starts again at the top.
+                if self.serving_sel == usize::MAX {
+                    self.serving_sel = 0;
+                }
                 if !self.hosts_pace.in_flight() && self.service_models.is_empty() {
                     out.push(self.hosts_request(now, false));
                 }
@@ -1197,8 +1217,8 @@ impl App {
                             }
                         }
                         self.message = Some(match &preset.link {
-                            Some(link) => format!("Select workload {} on {host} to {kind} its engine.", link.workload),
-                            None => format!("Preset {alias} has no linked workload on {host}."),
+                            Some(link) => format!("Select service {} on {host} to {kind} its engine.", link.workload),
+                            None => format!("Preset {alias} has no linked service on {host}."),
                         });
                         Vec::new()
                     }
@@ -1347,7 +1367,7 @@ impl App {
                             .map(|h| h.name.clone())
                             .collect();
                         self.message = Some(if live.is_empty() {
-                            "no host answers: nothing to scan".into()
+                            "no device answers: nothing to scan".into()
                         } else {
                             format!("scanning the stores on {}…", live.join(", "))
                         });

@@ -174,7 +174,7 @@ fn run_groups_strata_and_previews_each_selected_workload() {
     app.hosts = vec![snapshot("workstation", status, true)];
     let text = render(&app, 80, 25);
     let mut lines = text.lines();
-    for label in ["workloads on workstation", "other", "  Strata", "glm53", "dsv41", "flash"] {
+    for label in ["workstation · services", "other", "  Strata lanes", "glm53", "dsv41", "flash"] {
         assert!(lines.any(|line| line.contains(label)), "missing or misplaced {label}: {text}");
     }
     assert_eq!(text.matches("  Strata").count(), 1);
@@ -202,7 +202,8 @@ fn stopped_workload_shows_its_configured_model_at_80_columns() {
     for screen in [Screen::Hosts, Screen::Run] {
         app.screen = screen;
         let text = render(&app, 80, 24);
-        assert!(text.contains("Starts model  qwen3.8-flash-next-strata"), "{text}");
+        let starts = if screen == Screen::Run { "starts qwen3.8-flash-next-strata" } else { "Starts model  qwen3.8-flash-next-strata" };
+        assert!(text.contains(starts), "{text}");
         assert!(!text.contains("qwen3.8-flash-next-strata ✓"), "{text}");
     }
 }
@@ -325,7 +326,7 @@ fn catalog_screen_lists_records_by_host_and_store_with_details() {
     app.catalog_sel = 1;
     let text = render(&app, W, H);
     assert!(text.contains("workstation"), "{text}");
-    assert!(text.contains("[hf-cache]"), "{text}");
+    assert!(text.contains("hf-cache store"), "{text}");
     assert!(text.contains("qwen3-coder:30b"), "{text}");
     assert!(text.contains("(disabled)"), "{text}");
     assert!(text.contains("Details"), "{text}");
@@ -622,7 +623,8 @@ fn digits_switch_screens_letters_still_work_and_filters_keep_digits() {
     let mut term = Terminal::new(TestBackend::new(80, 25)).unwrap();
     term.draw(|f| llmctl_tui::ui::draw(f, &app)).unwrap();
     let top: String = term.backend().buffer().content()[..80].iter().map(|c| c.symbol()).collect();
-    assert!(top.contains("1-8 screens"), "narrow header: {top}");
+    // Narrow: the open screen keeps its name, the others their digit.
+    assert!(top.contains("│ 1  2  3 Run  4  5  6  7  8 │") && top.contains("? help"), "narrow header: {top}");
 }
 
 /// M6: Enter on a catalog record with one launch target opens the start preview on Catalog.

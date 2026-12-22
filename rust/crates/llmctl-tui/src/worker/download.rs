@@ -7,7 +7,7 @@ impl Worker {
         let hf_limit = Duration::from_secs(190);
         let api = self
             .api(&host)
-            .ok_or_else(|| ApiErr::api("unknown_host", format!("Unknown host {host}")));
+            .ok_or_else(|| ApiErr::api("unknown_host", format!("Unknown device {host}")));
         let result = match action {
             DownloadRequest::Stores => DownloadReply::Stores(match api {
                 Ok(api) => bounded(self.timeout, api.stores()).await,

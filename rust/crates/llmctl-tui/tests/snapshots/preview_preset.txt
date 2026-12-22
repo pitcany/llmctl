@@ -26,5 +26,5 @@
                   │                                                                                              │
                   │                                                                                              │
                   └──────────────────────────────────────────────────────────────────────────────────────────────┘
-y Wait and switch · I Interrupt and switch now · Esc cancel
-d execution details · PgUp/PgDn scroll
+y Wait and switch · I Interrupt and switch now · Esc Cancel
+d Execution details · PgUp/PgDn Scroll

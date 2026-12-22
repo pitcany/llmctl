@@ -72,7 +72,7 @@ impl App {
                 text,
             };
             if host.is_stale() {
-                rows.push(notice(None, "Host offline · current models unknown".into()));
+                rows.push(notice(None, "Device offline · current models unknown".into()));
                 continue;
             }
             let start = rows.len();
@@ -172,11 +172,11 @@ impl App {
                     model,
                 },
                 state: ServingMetricsState::Unavailable(if stale {
-                    "host offline".into()
+                    "device offline".into()
                 } else if unknown_obs {
-                    "workload state unknown".into()
+                    "service state unknown".into()
                 } else {
-                    "workload not running".into()
+                    "service not running".into()
                 }),
                 in_flight: false,
                 last_req: None,
@@ -236,11 +236,11 @@ impl App {
             if let Some(m) = &mut self.serving_metrics {
                 m.in_flight = false;
                 m.state = ServingMetricsState::Unavailable(if stale {
-                    "host offline".into()
+                    "device offline".into()
                 } else if unknown_obs {
-                    "workload state unknown".into()
+                    "service state unknown".into()
                 } else {
-                    "workload stopped".into()
+                    "service stopped".into()
                 });
             }
             self.serving_metrics_generation += 1;

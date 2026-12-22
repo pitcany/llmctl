@@ -180,7 +180,7 @@ impl App {
                 };
                 if self.read_only || self.host_stale(&host) {
                     self.message = Some(format!(
-                        "Download unavailable on {host}. Check host status and writable mode."
+                        "Download unavailable on {host}. Check device status and writable mode."
                     ));
                     return Vec::new();
                 }
@@ -306,7 +306,7 @@ impl Download {
         }
         let (host, workload) = &self.targets[self.target];
         let mut lines = vec![
-            Line::raw(format!("Host    {host}")),
+            Line::raw(format!("Device  {host}")),
             Line::raw(format!("Service {workload}")),
             Line::raw(""),
         ];
@@ -318,7 +318,7 @@ impl Download {
                     self.targets.len()
                 )));
                 lines.push(Line::raw(
-                    "↑↓ select host and service · Enter choose store · Esc cancel",
+                    "↑↓ select device and service · Enter choose store · Esc cancel",
                 ));
             }
             Stage::Stores => lines.push(Line::raw("Reading stores… · Esc cancel")),
@@ -351,7 +351,7 @@ impl Download {
 
 fn download_error(e: ApiErr) -> String {
     if e.is_route_not_found() {
-        "Upgrade this host's agent to download selected GGUF files.".into()
+        "Upgrade this device's agent to download selected GGUF files.".into()
     } else {
         e.to_string()
     }

@@ -1,13 +1,13 @@
- llmctl  1 Devices  2 Serving  3 Run  4 Operations  5 Logs  6 GPUs/memory  7 Catalog  8 Audit  WRITABLE
-┌ Run · Choose a model · / Search [] ──────────────────────────────────────────────────────────────────────────────────────────────┐
-│llama3:latest     Loaded        workstation/ollama-gpu1                  -                                                        │
-│qwen3.8-27b       Serving       workstation/vllm-engine                  -                                                        │
-│qwen4-35b         Loaded        m5/llama-swap, workstation/llama-router  fast                                                     │
-│qwen-qwen27b-awq  Available     workstation/vllm-engine                  -                                                        │
-│claude-x          Cloud         cloud/anthropic                          sonnet                                                   │
-│auto              Gateway only  m5/-                                     fleet-auto                                               │
-│only-a-record     Catalog only  workstation/-                            -                                                        │
-│                                                                                                                                  │
+ llmctl │ 1 Devices  2 Overview  3 Run  4 Operations  5 Logs  6 GPUs/memory  7 Catalog  8 Audit │ WRITABLE
+┌ Run · every model ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│  MODEL             STATE           DEVICE/SERVICE                           GATEWAY ROUTES                                       │
+│▶ llama3:latest     ● Loaded        workstation/ollama-gpu1                  -                                                    │
+│  qwen3.8-27b       ● Serving       workstation/vllm-engine                  -                                                    │
+│  qwen4-35b         ● Loaded        m5/llama-swap, workstation/llama-router  fast                                                 │
+│  qwen-qwen27b-awq  ○ Available     workstation/vllm-engine                  -                                                    │
+│  claude-x          ◇ Cloud         cloud/anthropic                          sonnet                                               │
+│  auto              ◇ Gateway only  m5/-                                     fleet-auto                                           │
+│  only-a-record     ◇ Catalog only  workstation/-                            -                                                    │
 │                                                                                                                                  │
 │                                                                                                                                  │
 │                                                                                                                                  │
@@ -27,4 +27,4 @@
 │                                                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-/ search · ↑↓ model · Enter deployments · b service controls
+Enter Where it can run · / Filter · ↑↓ Select · b Services

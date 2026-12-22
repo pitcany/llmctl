@@ -104,7 +104,7 @@ impl Worker {
                         bounded(self.timeout, api.lanes_swap_preview(workload.clone(), lane.clone()))
                             .await
                     }
-                    None => Err(ApiErr::transport(format!("unknown host {host}"))),
+                    None => Err(ApiErr::transport(format!("unknown device {host}"))),
                 };
                 self.send(Msg::LaneSwapPreview { generation, host, workload, lane, result });
             }
@@ -114,7 +114,7 @@ impl Worker {
                         bounded(self.timeout, api.workload_metrics(service.clone(), model.clone()))
                             .await
                     }
-                    None => Err(ApiErr::transport(format!("unknown host {host}"))),
+                    None => Err(ApiErr::transport(format!("unknown device {host}"))),
                 };
                 self.send(Msg::WorkloadMetrics { generation, host, service, model, result });
             }
@@ -233,14 +233,14 @@ impl Worker {
             }
             Request::Logs { gen, target, cursor } => {
                 let result = match self.api(&target.host) {
-                    None => Err(ApiErr::transport(format!("unknown host {}", target.host))),
+                    None => Err(ApiErr::transport(format!("unknown device {}", target.host))),
                     Some(api) => logs_page(api, &target, cursor, self.timeout).await,
                 };
                 self.send(Msg::Logs { gen, target, result });
             }
             Request::Plan { generation, host, kind, workload, profile } => {
                 let result = match self.api(&host) {
-                    None => Err(ApiErr::transport(format!("unknown host {host}"))),
+                    None => Err(ApiErr::transport(format!("unknown device {host}"))),
                     Some(api) => {
                         bounded(self.timeout, api.plan(plan_req(kind, &workload, profile))).await
                     }
@@ -284,7 +284,7 @@ impl Worker {
             Request::InterruptSwitch { host, id } => {
                 let result = match self.api(&host) {
                     Some(api) => bounded(WRITE_TIMEOUT, api.interrupt_switch(id)).await,
-                    None => Err(ApiErr::transport(format!("unknown host {host}"))),
+                    None => Err(ApiErr::transport(format!("unknown device {host}"))),
                 };
                 self.send(Msg::WriteDone {
                     host,
@@ -294,14 +294,14 @@ impl Worker {
             }
             Request::Cancel { host, id } => {
                 let result = match self.api(&host) {
-                    None => Err(ApiErr::transport(format!("unknown host {host}"))),
+                    None => Err(ApiErr::transport(format!("unknown device {host}"))),
                     Some(api) => bounded(WRITE_TIMEOUT, api.cancel(id)).await,
                 };
                 self.send(Msg::WriteDone { host, what: "cancel", result });
             }
             Request::Ack { host, id } => {
                 let result = match self.api(&host) {
-                    None => Err(ApiErr::transport(format!("unknown host {host}"))),
+                    None => Err(ApiErr::transport(format!("unknown device {host}"))),
                     Some(api) => bounded(WRITE_TIMEOUT, api.acknowledge(id)).await,
                 };
                 self.send(Msg::WriteDone { host, what: "acknowledge", result });
@@ -317,14 +317,14 @@ impl Worker {
             Request::RefreshCatalog { hosts } => self.refresh_catalog(hosts).await,
             Request::PresetPlan { generation, host, alias } => {
                 let result = match self.api(&host) {
-                    None => Err(ApiErr::transport(format!("unknown host {host}"))),
+                    None => Err(ApiErr::transport(format!("unknown device {host}"))),
                     Some(api) => self.preset_plan(api, &host, &alias).await,
                 };
                 self.send(Msg::PresetPlanned { generation, host, alias, result: result.map(Box::new) });
             }
             Request::PresetSync { generation, host, alias } => {
                 let result = match self.api(&host) {
-                    None => Err(ApiErr::transport(format!("unknown host {host}"))),
+                    None => Err(ApiErr::transport(format!("unknown device {host}"))),
                     Some(api) => {
                         bounded(
                             WRITE_TIMEOUT,
@@ -354,7 +354,7 @@ impl Worker {
             }
             Request::ModelEnable { host, model, enabled } => {
                 let result = match self.api(&host) {
-                    None => Err(ApiErr::transport(format!("unknown host {host}"))),
+                    None => Err(ApiErr::transport(format!("unknown device {host}"))),
                     Some(api) => {
                         bounded(
                             WRITE_TIMEOUT,
@@ -389,7 +389,7 @@ impl Worker {
                     found.source.clone()
                 };
                 let result = match self.api(&host) {
-                    None => Err(ApiErr::transport(format!("unknown host {host}"))),
+                    None => Err(ApiErr::transport(format!("unknown device {host}"))),
                     Some(api) => {
                         bounded(
                             WRITE_TIMEOUT,
@@ -411,7 +411,7 @@ impl Worker {
             }
             Request::ModelScan { host } => {
                 let result = match self.api(&host) {
-                    None => Err(ApiErr::transport(format!("unknown host {host}"))),
+                    None => Err(ApiErr::transport(format!("unknown device {host}"))),
                     Some(api) => {
                         bounded(
                             WRITE_TIMEOUT,
@@ -482,7 +482,7 @@ impl Worker {
         let mut out = Vec::new();
         for (host, task) in tasks {
             let result = match task {
-                None => Err(format!("unknown host {host}")),
+                None => Err(format!("unknown device {host}")),
                 Some(t) => match t.await {
                     Ok(r) => r.map_err(|e| describe_read_error(&e)),
                     Err(e) => Err(format!("task failed: {e}")),
@@ -511,7 +511,7 @@ impl Worker {
         force: bool,
     ) {
         let Some(api) = self.api(&host) else {
-            self.send(Msg::Admitted { attempt, host: host.clone(), result: Err(ApiErr::transport(format!("unknown host {host}"))) });
+            self.send(Msg::Admitted { attempt, host: host.clone(), result: Err(ApiErr::transport(format!("unknown device {host}"))) });
             return;
         };
         match bounded(self.timeout, api.health()).await {

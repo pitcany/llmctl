@@ -27,7 +27,7 @@ impl Worker {
             idempotency_key: key.clone(),
         };
         let Some(api) = self.api(&host) else {
-            let error = ApiErr::api("unknown_host", format!("Unknown host {host}"));
+            let error = ApiErr::api("unknown_host", format!("Unknown device {host}"));
             self.send(if dry_run {
                 Msg::UnloadPlanned {
                     attempt,
@@ -71,7 +71,7 @@ impl Worker {
     /// lanes, plan the matrix set (as the CLI does), and name the reload.
     pub(super) async fn keep_plan(&self, host: &str, workload: String, lane: String, keep: Vec<String>)
         -> Result<(Vec<String>, EngineWrite), ApiErr> {
-        let api = self.api(host).ok_or_else(|| ApiErr::api("unknown_host", format!("Unknown host {host}")))?;
+        let api = self.api(host).ok_or_else(|| ApiErr::api("unknown_host", format!("Unknown device {host}")))?;
         let status = bounded(self.timeout, api.lanes_status(workload.clone())).await?;
         let preview = bounded(self.timeout, api.lanes_swap_preview(workload.clone(), lane.clone())).await?;
         let ids: std::collections::BTreeSet<&str> = status.lanes.iter().map(|l| l.id.as_str()).collect();
@@ -129,7 +129,7 @@ impl Worker {
     /// Submit one confirmed engine write with a fresh key and follow it.
     pub(super) async fn engine_write(&self, attempt: u64, host: String, write: EngineWrite) {
         let Some(api) = self.api(&host) else {
-            let error = ApiErr::api("unknown_host", format!("Unknown host {host}"));
+            let error = ApiErr::api("unknown_host", format!("Unknown device {host}"));
             self.send(Msg::Admitted { attempt, host, result: Err(error) });
             return;
         };

@@ -1,23 +1,23 @@
- llmctl  1 Devices  2 Serving  3 Run  4 Operations  5 Logs  6 GPUs/memory  7 Catalog  8 Audit  WRITABLE
-┌ Service controls by host · b models · p launch configurations · l logs ──────────────────────────────────────────────────────────┐
-│ Presets on workstation                                                                                                           │
-│  qwen27b                qwen-qwen27b           tp 2  ctx 262144 serving                                                          │
-│  qwen38-unc             qwen3.8-27b            tp 2  ctx 262144 drift                                                            │
-│ workloads on workstation                                                                                                         │
-│  vllm-engine          Running  Ready     intent running          qwen3.8-27b ✓                  managed  4 s ago                 │
-│  llama-router         Running  Ready     intent running          router ✓                       managed  4 s ago                 │
-│  ollama-gpu1          Stopped  NotReady  intent stopped (manual) -                              managed  4 s ago                 │
-│ workloads on m5                                                                                                                  │
-│  llama-swap           Running  Ready     intent running          -                              managed  4 s ago                 │
-│ workloads on mbp┌ preset qwen38-unc on workstation: preview ───────────────────────────────────────────────────┐                 │
-│  llama-swap     │no plan: preset_drift: profile does not render preset qwen38-unc (VLLM_MAX_MODEL_LEN);        │ [stale]         │
-│                 │`--sync` writes it                                                                            │                 │
-│                 │                                                                                              │                 │
-│                 │s syncs the profile env from the preset (a write), then plans again                           │                 │
+ llmctl │ 1 Devices  2 Overview  3 Run  4 Operations  5 Logs  6 GPUs/memory  7 Catalog  8 Audit │ WRITABLE
+┌ Run · services and presets by device ────────────────────────────────────────────────────────────────────────────────────────────┐
+│   workstation · presets (saved launch settings)                                                                                  │
+│    PRESET                 MODEL ID               SETTINGS                 STATE                                                  │
+│▶   qwen27b                qwen-qwen27b           2 GPU · context 262144   ● serving                                              │
+│    qwen38-unc             qwen3.8-27b            2 GPU · context 262144   ✗ drift                                                │
+│                                                                                                                                  │
+│   workstation · services                                                                                                         │
+│    SERVICE              STATE                    SERVING NOW                      WANTED             MANAGED BY       CHECKED    │
+│    vllm-engine          ● Running · ready        qwen3.8-27b ✓                    Running            llmctl           4 s ago    │
+│    llama-router         ● Running · ready        router ✓                         Running            llmctl           4 s ago    │
+│    ollama-gpu1  ┌ preset qwen38-unc on workstation: preview ───────────────────────────────────────────────────┐      4 s ago    │
+│                 │no plan: preset_drift: profile does not render preset qwen38-unc (VLLM_MAX_MODEL_LEN);        │                 │
+│   m5 · services │`--sync` writes it                                                                            │                 │
+│    SERVICE      │                                                                                              │      CHECKED    │
+│    llama-swap   │s syncs the profile env from the preset (a write), then plans again                           │      4 s ago    │
 │                 │n / esc close                                                                                 │                 │
-│                 └──────────────────────────────────────────────────────────────────────────────────────────────┘                 │
-│                                                                                                                                  │
-│                                                                                                                                  │
+│   mbp2 · service└──────────────────────────────────────────────────────────────────────────────────────────────┘                 │
+│    SERVICE              STATE                    SERVING NOW                      WANTED             MANAGED BY       CHECKED    │
+│    llama-swap           ◐ Running · stale        loaded models not read           Running            llmctl           4 s ago    │
 │                                                                                                                                  │
 │                                                                                                                                  │
 │                                                                                                                                  │
@@ -27,4 +27,4 @@
 │                                                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-Esc back
+Esc Back

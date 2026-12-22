@@ -645,7 +645,7 @@ impl App {
                         listed_ids.insert(w.model.clone());
                     }
                     let (state, state_detail) = if row.stale {
-                        ("Unknown", Some("host offline".into()))
+                        ("Unknown", Some("device offline".into()))
                     } else if w.observation_unknown {
                         ("Unknown", Some("observation unavailable".into()))
                     } else if verified.is_some() {
@@ -693,7 +693,7 @@ impl App {
                     }
                     listed_ids.insert(id.clone());
                     let (state, state_detail) = if row.stale {
-                        ("Unknown", Some("host offline".into()))
+                        ("Unknown", Some("device offline".into()))
                     } else if w.observation_unknown {
                         ("Unknown", Some("observation unavailable".into()))
                     } else if w.process.eq_ignore_ascii_case("stopped") {
@@ -779,7 +779,7 @@ impl App {
                         })
                     });
                     let (state, state_detail) = if host_stale {
-                        ("Unknown", Some("host offline".into()))
+                        ("Unknown", Some("device offline".into()))
                     } else if ambiguous_serving {
                         (
                             "Unknown",
@@ -840,7 +840,7 @@ impl App {
                 }
                 listed_ids.insert(p.served_name.clone());
                 let (state, state_detail, linked, missing) = if host_stale {
-                    ("Unknown", Some("host offline".into()), linked_row.is_some(), None)
+                    ("Unknown", Some("device offline".into()), linked_row.is_some(), None)
                 } else if linked_row.is_some() {
                     (
                         "Available",
@@ -1151,7 +1151,7 @@ impl App {
                         generation: self.lane_preview_generation,
                     },
                     state: LanePreviewState::Unavailable(
-                        "host offline · swap preview unavailable".into(),
+                        "device offline · swap preview unavailable".into(),
                     ),
                     offline: true,
                     observed_running: None,
@@ -1671,7 +1671,7 @@ impl App {
                         _ if owner.is_some() && on_server => {
                             format!("{} load is not in the TUI yet; use the llmctl CLI", engine_label(kind))
                         }
-                        _ => format!("no service on {} can start this model; add a preset or a workload", m.host),
+                        _ => format!("no service on {} can start this model; add a preset or a service", m.host),
                     })
                 });
                 let (stop_service, restart) = match owner {

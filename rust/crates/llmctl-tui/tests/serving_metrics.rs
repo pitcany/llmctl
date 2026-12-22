@@ -226,7 +226,7 @@ async fn serving_metrics_fetch_only_when_open_show_scope_zero_missing_and_drop_l
     assert!(timeout_frame.contains("no answer within 0.404 s"), "{timeout_frame}");
     assert!(!timeout_frame.contains("unavailable on this agent"), "{timeout_frame}");
 
-    // Unknown observation status reports "workload state unknown", not "workload stopped".
+    // Unknown observation status reports "service state unknown", not "service stopped".
     let mut unknown_status = status.clone();
     unknown_status.workloads[1].observation_unknown = true;
     r.app.on_msg(
@@ -234,8 +234,8 @@ async fn serving_metrics_fetch_only_when_open_show_scope_zero_missing_and_drop_l
         Instant::now(),
     );
     let unknown_frame = render(&r.app, 80, 25);
-    assert!(unknown_frame.contains("workload state unknown"), "{unknown_frame}");
-    assert!(!unknown_frame.contains("workload stopped"), "{unknown_frame}");
+    assert!(unknown_frame.contains("service state unknown"), "{unknown_frame}");
+    assert!(!unknown_frame.contains("service stopped"), "{unknown_frame}");
 
     // 3. Stopped workload clears the old sample immediately.
     let mut stopped_status = status.clone();
@@ -254,7 +254,7 @@ async fn serving_metrics_fetch_only_when_open_show_scope_zero_missing_and_drop_l
     ));
     let cleared = render(&r.app, 80, 25);
     assert!(!cleared.contains("Active slots  2"), "{cleared}");
-    assert!(cleared.contains("— (workload stopped)"), "{cleared}");
+    assert!(cleared.contains("— (service stopped)"), "{cleared}");
 
     // Restore running status and inspect shared router model -> labeled "Entire service".
     *fake.status.lock().unwrap() = status.clone();

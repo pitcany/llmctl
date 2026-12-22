@@ -1,23 +1,23 @@
- llmctl  1 Devices  2 Serving  3 Run  4 Operations  5 Logs  6 GPUs/memory  7 Catalog  8 Audit  WRITABLE
-┌ Service controls by host · b models · p launch configurations · l logs ──────────────────────────────────────────────────────────┐
-│ Presets on workstation                                                                                                           │
-│  qwen27b                qwen-qwen27b           tp 2  ctx 262144 serving                                                          │
-│  qwen38-unc             qwen3.8-27b            tp 2  ctx 262144 drift                                                            │
-│ workloads on workstation                                                                                                         │
-│  vllm-engine          Running  Ready     intent running          qwen3.8-27b ✓                  managed  4 s ago                 │
-│  llama-router         Running  Ready     intent running          router ✓                       managed  4 s ago                 │
-│  ollama-gpu1          Stopped  NotReady  intent stopped (manual) -                              managed  4 s ago                 │
-│ workloads on m5                                                                                                                  │
-│  llama-swap           Running  Ready     intent running          -                              managed  4 s ago                 │
-│ workloads on mbp2                                                                                                                │
-│  llama-swap           Running  Ready     intent running          -                              managed  4 s ago [stale]         │
+ llmctl │ 1 Devices  2 Overview  3 Run  4 Operations  5 Logs  6 GPUs/memory  7 Catalog  8 Audit │ WRITABLE
+┌ Run · services and presets by device ────────────────────────────────────────────────────────────────────────────────────────────┐
+│   workstation · presets (saved launch settings)                                                                                  │
+│    PRESET                 MODEL ID               SETTINGS                 STATE                                                  │
+│▶   qwen27b                qwen-qwen27b           2 GPU · context 262144   ● serving                                              │
+│    qwen38-unc             qwen3.8-27b            2 GPU · context 262144   ✗ drift                                                │
 │                                                                                                                                  │
+│   workstation · services                                                                                                         │
+│    SERVICE              STATE                    SERVING NOW                      WANTED             MANAGED BY       CHECKED    │
+│    vllm-engine          ● Running · ready        qwen3.8-27b ✓                    Running            llmctl           4 s ago    │
+│    llama-router         ● Running · ready        router ✓                         Running            llmctl           4 s ago    │
+│    ollama-gpu1          ○ Stopped                —                                Stopped (manual)   llmctl           4 s ago    │
 │                                                                                                                                  │
+│   m5 · services                                                                                                                  │
+│    SERVICE              STATE                    SERVING NOW                      WANTED             MANAGED BY       CHECKED    │
+│    llama-swap           ● Running · ready        loaded models not read           Running            llmctl           4 s ago    │
 │                                                                                                                                  │
-│                                                                                                                                  │
-│                                                                                                                                  │
-│                                                                                                                                  │
-│                                                                                                                                  │
+│   mbp2 · services                                                                                                                │
+│    SERVICE              STATE                    SERVING NOW                      WANTED             MANAGED BY       CHECKED    │
+│    llama-swap           ◐ Running · stale        loaded models not read           Running            llmctl           4 s ago    │
 │                                                                                                                                  │
 │                                                                                                                                  │
 │                                                                                                                                  │
@@ -27,4 +27,4 @@
 │                                                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-s stop service · enter run preset · ↑↓ select · q quit
+Enter Run preset · s Stop service · l Logs · b Models · p Presets

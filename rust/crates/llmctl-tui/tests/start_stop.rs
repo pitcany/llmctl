@@ -89,7 +89,7 @@ fn devices_footer_and_keys_follow_the_level() {
     press(&mut app, KeyCode::Enter);
     let engines = render(&app, 100, 25);
     assert!(engines.contains("Devices · workstation ") && engines.contains("Enter Open · r Refresh · ? Help · Esc Back"), "{engines}");
-    assert!(engines.contains("vLLM   1 model · 0 running"), "{engines}");
+    assert!(squash(&engines).contains("○ vLLM 1 model · 0 running"), "{engines}");
     press(&mut app, KeyCode::Char('/'));
     assert!(!app.editing);
     assert_eq!(press(&mut app, KeyCode::Char('s')), vec![]);
