@@ -657,3 +657,81 @@ fn catalog_enter_previews_the_start_and_esc_stays_on_catalog() {
     assert!(app.modal.is_none());
     assert_eq!(app.screen, Screen::Catalog);
 }
+
+/// The Overview with something to say: an operation that waits, a service up but not ready, a silent device.
+fn overview_app() -> App {
+    let mut app = base_app();
+    app.screen = Screen::Serving;
+    let mut status = workstation_status();
+    status.workloads.push(workload("embedder", "Running", "NotReady", "running", Some("bge-m3")));
+    // Told to run, found stopped: the WANTED column marks the difference.
+    status.workloads.push(workload("qwen4-35b-fp8", "Stopped", "NotReady", "running", None));
+    app.hosts[0] = snapshot("workstation", status, true);
+    app.ops = vec![("workstation".into(), op("0b5f2c9e-aaaa", OpKind::Run, "vllm-engine", OpStatus::NeedsAttention, &[("start vllm-engine", PhaseStatus::Failed)]))];
+    app.ops_answered = true;
+    app
+}
+
+#[test]
+fn overview_lists_what_needs_the_owner_above_the_models() {
+    let app = overview_app();
+    let wide = render(&app, W, H);
+    assert_snapshot("overview", &wide);
+    let narrow = render(&app, 80, 24);
+    assert_snapshot("overview_80", &narrow);
+    for screen in [&wide, &narrow] {
+        let text = squash(screen);
+        for want in ["Needs attention", "Run vllm-engine needs attention", "service embedder runs, not ready", "mbp2 does not answer · live state unknown · no answer within 10 s"] {
+            assert!(text.contains(want), "missing {want:?}\n{screen}");
+        }
+        assert!(!text.contains("Nothing needs attention"), "{screen}");
+        // The attention block stands above the column headings.
+        assert!(screen.find("Needs attention") < screen.find("MODEL"), "{screen}");
+    }
+}
+
+#[test]
+fn overview_gives_no_all_clear_before_the_agents_answer_or_when_operations_are_unread() {
+    let mut app = App::new(vec!["workstation".into()], true);
+    app.screen = Screen::Serving;
+    let first = render(&app, W, H);
+    assert!(first.contains("Checking devices and operations") && !first.contains("Nothing needs attention"), "{first}");
+    app.hosts = vec![snapshot("workstation", workstation_status(), true)];
+    let no_ops_yet = render(&app, W, H);
+    assert!(!no_ops_yet.contains("Nothing needs attention"), "{no_ops_yet}");
+    app.ops_answered = true;
+    assert!(render(&app, W, H).contains("Nothing needs attention"));
+    app.ops_errors = vec![("workstation".into(), "agent too old".into())];
+    let unread = render(&app, W, H);
+    assert!(unread.contains("operations not read: agent too old") && !unread.contains("Nothing needs attention"), "{unread}");
+}
+
+#[test]
+fn a_service_told_to_run_but_stopped_is_marked_in_the_wanted_column() {
+    let mut app = overview_app();
+    app.screen = Screen::Run;
+    let screen = render(&app, W, 40);
+    let row = screen.lines().find(|l| l.contains("qwen4-35b-fp8")).unwrap_or_else(|| panic!("{screen}"));
+    assert!(row.contains("Stopped") && row.contains("≠ Running"), "{row}");
+    let agreed = screen.lines().find(|l| l.contains("vllm-engine")).unwrap();
+    assert!(!agreed.contains('≠'), "{agreed}");
+}
+
+/// No screen may panic or draw outside a very small terminal: a tmux pane can be any size.
+#[test]
+fn every_screen_draws_at_tiny_sizes() {
+    for (w, h) in [(20, 5), (40, 8), (80, 10), (1, 1), (132, 3)] {
+        for screen in Screen::ALL {
+            for sel in [0, 3] {
+                let mut app = overview_app();
+                app.screen = screen;
+                app.serving_sel = sel;
+                app.browse = if sel == 0 { llmctl_tui::search::Browse::Workloads } else { llmctl_tui::search::Browse::Models };
+                let _ = render(&app, w, h);
+            }
+        }
+        let mut help = overview_app();
+        help.modal = Some(Modal::Help);
+        let _ = render(&help, w, h);
+    }
+}

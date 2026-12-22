@@ -122,7 +122,7 @@ impl App {
                 } else {
                     rows.push(notice(
                         Some(service),
-                        format!("{service} · {} · served model unverified", w.readiness),
+                        format!("{service} · {} · served model unverified", crate::theme::words(&w.readiness).to_lowercase()),
                     ));
                 }
             }

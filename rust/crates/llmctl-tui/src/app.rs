@@ -608,6 +608,8 @@ pub struct App {
     selected_model: Option<String>,
     pub ops: Vec<(String, OperationView)>,
     pub ops_errors: Vec<(String, String)>,
+    /// The agents answered the operations request at least once.
+    pub ops_answered: bool,
     pub ops_sel: usize,
     pub ops_details: bool,
     pub ops_scroll: u16,
@@ -660,6 +662,7 @@ impl App {
             hosts: Vec::new(),
             hosts_sel: 0,
             serving_sel: 0,
+            ops_answered: false,
             serving_scroll: Default::default(),
             service_models: BTreeMap::new(),
             open_engine: None,
@@ -2123,6 +2126,7 @@ impl App {
             }
             Msg::Ops(per_host) => {
                 self.ops_pace.finish();
+                self.ops_answered = true;
                 let mut ops = Vec::new();
                 let mut errors = Vec::new();
                 for h in per_host {

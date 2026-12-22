@@ -249,7 +249,7 @@ fn boxed(title: String) -> Block<'static> {
 
 /// A list whose selected row carries the mark and the selection style, on every screen.
 fn sel_list<'a>(items: Vec<ListItem<'a>>) -> List<'a> {
-    List::new(items).highlight_style(SEL).highlight_symbol(MARK).highlight_spacing(ratatui::widgets::HighlightSpacing::Always)
+    List::new(items).highlight_style(SEL.fg(ratatui::style::Color::Reset)).highlight_symbol(MARK).highlight_spacing(ratatui::widgets::HighlightSpacing::Always)
 }
 
 // ---- Hosts --------------------------------------------------------------
@@ -327,19 +327,29 @@ fn attention_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         .ops
         .iter()
         .filter(|(_, o)| !o.acknowledged && matches!(o.status.as_str(), "needs_attention" | "interrupted"))
-        .map(|(h, o)| format!("{h} · {} {} {} · {} · open 4 Operations", theme::words(&o.kind.to_string()), o.workload, theme::words(o.status.as_str()).to_lowercase(), app.ago(o.updated_at)))
+        .map(|(h, o)| format!("{h} · {} {} {} · {} · press 4", theme::words(&o.kind.to_string()), o.workload, theme::words(o.status.as_str()).to_lowercase(), app.ago(o.updated_at)))
         .collect();
     for host in app.hosts.iter().filter(|h| !h.is_stale()) {
         for w in host.shown().into_iter().flat_map(|s| &s.workloads) {
             let ready = w.readiness.to_ascii_lowercase().replace('_', "");
             if !w.observation_unknown && w.process.eq_ignore_ascii_case("running") && matches!(ready.as_str(), "notready" | "failed") {
-                found.push(format!("{} · service {} runs but is not ready · l opens its logs on 3 Run", host.name, w.name));
+                found.push(format!("{} · service {} runs, not ready · press 3 for logs", host.name, w.name));
             }
         }
     }
-    let stale: Vec<&str> = app.hosts.iter().filter(|h| h.is_stale()).map(|h| h.name.as_str()).collect();
-    if found.is_empty() && stale.is_empty() {
-        return vec![Line::from(vec![Span::styled(" ✓ ", GOOD), Span::styled("Nothing needs attention", DIM)])];
+    // A device that does not answer, with the cause its agent connection gave.
+    let stale: Vec<String> = app.hosts.iter().filter(|h| h.is_stale()).map(|h| match &h.observation {
+        crate::fleet::HostObservation::Offline { error, .. } if !error.is_empty() => format!("{} does not answer · live state unknown · {error}", h.name),
+        _ => format!("{} does not answer · live state unknown", h.name),
+    }).collect();
+    let unread: Vec<String> = app.ops_errors.iter().map(|(h, e)| format!("{h} · operations not read: {e}")).collect();
+    if found.is_empty() && stale.is_empty() && unread.is_empty() {
+        // No all-clear before the devices and their operations answered.
+        return vec![if app.hosts.is_empty() || !app.ops_answered {
+            Line::styled(" ◐ Checking devices and operations…", DIM)
+        } else {
+            Line::from(vec![Span::styled(" ✓ ", GOOD), Span::styled("Nothing needs attention", DIM)])
+        }];
     }
     let mut lines = vec![Line::styled(" Needs attention", BAD.patch(BOLD))];
     let more = found.len().saturating_sub(4);
@@ -347,7 +357,7 @@ fn attention_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     if more > 0 {
         lines.push(Line::styled(format!("     and {more} more on 4 Operations"), DIM));
     }
-    lines.extend(stale.iter().map(|h| Line::from(vec![Span::styled("   ◐ ", STALE), Span::raw(format!("{h} does not answer · its live state is unknown"))])));
+    lines.extend(stale.iter().chain(&unread).map(|t| Line::from(vec![Span::styled("   ◐ ", STALE), Span::raw(theme::clip(t, width.saturating_sub(5)))])));
     lines
 }
 
@@ -376,7 +386,8 @@ fn draw_serving(f: &mut Frame, app: &App, area: Rect) {
     let table: Vec<Vec<String>> = rows.iter().filter_map(cells).collect();
     // The model ID is the last to be cut: it is what a client sends.
     let w = theme::widths(&table, &heads, &[48, 16, 22, 22, 60], &[(4, 6), (2, 10), (3, 8), (2, 6), (0, 16)], width.saturating_sub(4));
-    let mut lines = attention_lines(app, width);
+    let attention = attention_lines(app, width);
+    let mut lines: Vec<Line> = Vec::new();
     let mut entry_index = 0;
     let mut selected_line = None;
     for row in &rows {
@@ -394,7 +405,7 @@ fn draw_serving(f: &mut Frame, app: &App, area: Rect) {
                 } else {
                     (if running > 0 { theme::Tone::Up } else { theme::Tone::Idle }, format!("{running} of {} services running", services.len()))
                 };
-                lines.push(Line::default());
+                if !lines.is_empty() { lines.push(Line::default()); }
                 lines.push(Line::from(vec![
                     Span::styled(format!(" {} ", tone.glyph()), tone.style()),
                     Span::styled(host.to_string(), BOLD),
@@ -403,7 +414,7 @@ fn draw_serving(f: &mut Frame, app: &App, area: Rect) {
             }
             ServingRow::Notice { text, .. } => {
                 let line = Line::styled(format!("{marker}  {}", theme::clip(text, width.saturating_sub(4))), DIM);
-                lines.push(if selected { line.style(SEL) } else { line });
+                lines.push(if selected { theme::selected(line) } else { line });
             }
             ServingRow::Model { .. } => {
                 let c = cells(row).expect("a model row");
@@ -416,19 +427,25 @@ fn draw_serving(f: &mut Frame, app: &App, area: Rect) {
                     Span::raw(pad(3)),
                     Span::styled(theme::clip(&c[4], w[4]), if c[4] == "—" { DIM } else { ACCENT }),
                 ]);
-                lines.push(if selected { line.style(SEL) } else { line });
+                lines.push(if selected { theme::selected(line) } else { line });
             }
         }
     }
     if rows.is_empty() { lines.push(Line::styled(" Contacting fleet agents…", DIM)); }
-    let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
+    // What needs the owner comes first; it never takes more than half of a short screen.
+    let top = (attention.len() as u16 + 1).min(inner.height / 2);
+    let parts = Layout::vertical([Constraint::Length(top), Constraint::Length(1), Constraint::Min(0)]).split(inner);
+    f.render_widget(Paragraph::new(attention), parts[0]);
     let heads: Vec<String> = heads.iter().map(|h| h.to_string()).collect();
-    f.render_widget(Paragraph::new(Line::styled(format!("    {}", theme::row(&heads, &w)), HEAD)), parts[0]);
+    f.render_widget(Paragraph::new(Line::styled(format!("    {}", theme::row(&heads, &w)), HEAD)), parts[1]);
+    let parts = [parts[1], parts[2]];
     let height = parts[1].height;
     let mut scroll = app.serving_scroll.get().min((lines.len() as u16).saturating_sub(height));
     if let Some(y) = selected_line {
         // Keep the device heading of the first row on screen.
-        scroll = scroll.clamp(y.saturating_sub(height.saturating_sub(1)), y.saturating_sub(2));
+        // The selected row wins over the heading when the body has fewer than 3 rows.
+        let low = y.saturating_sub(height.saturating_sub(1));
+        scroll = scroll.clamp(low, y.saturating_sub(2).max(low));
     }
     app.serving_scroll.set(scroll);
     f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), parts[1]);
@@ -1710,8 +1727,7 @@ fn strata_label(variant: &llmctl_client::catalog::StrataVariant) -> String {
     if name == "pack" {
         name = path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or(name);
     }
-    let stem = name.strip_suffix(".gguf").unwrap_or(name);
-    let short = stem.rsplit_once("-00001-of-").map_or(stem, |(base, _)| base);
+    let short = crate::app::hosts::weights_name(name);
     match &variant.served_name {
         Some(id) => format!("{short} · {id}"),
         None => short.to_owned(),
@@ -2009,8 +2025,9 @@ pub fn fmt_seen(raw: &str) -> String {
 fn audit_change(what: &str, before: &str, after: &str) -> String {
     let state = |s: &str| s.split_whitespace().next().unwrap_or("").to_owned();
     let model = |s: &str| s.split_whitespace().find_map(|t| t.strip_prefix("model=")).map(|m| format!(" · {m}")).unwrap_or_default();
+    let pid = |s: &str| s.split_whitespace().find_map(|t| t.strip_prefix("pid=")).map(str::to_owned);
     match (state(before).as_str(), state(after).as_str()) {
-        ("running", "running") if what == "unit" => format!("restarted outside llmctl{}", model(after)),
+        ("running", "running") if what == "unit" && pid(before).is_some() && pid(before) != pid(after) => format!("restarted outside llmctl{}", model(after)),
         ("stopped", "running") => format!("started outside llmctl{}", model(after)),
         ("running", "stopped") => format!("stopped outside llmctl{}", model(before)),
         _ => format!("{what}: {before} → {after}"),
@@ -2207,7 +2224,7 @@ fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
                     Line::from(vec![Span::styled("Lane     ", ACCENT), Span::raw("one model a llama-swap or Strata service can load on demand")]),
                     Line::from(vec![Span::styled("Preset   ", ACCENT), Span::raw("saved launch settings for a model on a vLLM service")]),
                     Line::from(vec![Span::styled("Route    ", ACCENT), Span::raw("a gateway name a client sends as `model`; it points at one model on one device")]),
-                    Line::from(vec![Span::styled("● ○ ◐ ✗ ◇", ACCENT), Span::raw(" serving · startable · changing or unknown · needs you · not on this fleet")]),
+                    Line::from(vec![Span::styled("● ○ ◐ ✗ ◇", ACCENT), Span::raw(" serving · startable · changing or unknown · needs you · cannot start here")]),
                     Line::default(),
                     Line::styled("Keys on the selected row", BOLD),
                 ])
@@ -2503,5 +2520,20 @@ fn truncate(s: &str, n: usize) -> String {
         let mut out: String = s.chars().take(n.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::audit_change;
+
+    #[test]
+    fn an_audit_row_says_restarted_only_for_a_new_pid() {
+        assert_eq!(audit_change("unit", "running pid=100 model=qwen", "running pid=200 model=qwen"), "restarted outside llmctl · qwen");
+        // The same process with another model is no restart: both states are shown.
+        assert_eq!(audit_change("unit", "running pid=100 model=a", "running pid=100 model=b"), "unit: running pid=100 model=a → running pid=100 model=b");
+        assert_eq!(audit_change("unit", "stopped", "running pid=7 model=qwen"), "started outside llmctl · qwen");
+        assert_eq!(audit_change("unit", "running pid=7 model=qwen", "stopped"), "stopped outside llmctl · qwen");
+        assert_eq!(audit_change("lanes", "running pid=812", "running pid=812"), "lanes: running pid=812 → running pid=812");
     }
 }

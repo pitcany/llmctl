@@ -241,7 +241,7 @@ fn short_name(path: &str) -> &str {
 }
 
 /// A weights file as the owner names the model: no `.gguf`, no `-00001-of-NNNNN` of a split set.
-fn weights_name(path: &str) -> &str {
+pub(crate) fn weights_name(path: &str) -> &str {
     let name = short_name(path);
     let stem = name.strip_suffix(".gguf").unwrap_or(name);
     stem.rsplit_once("-00001-of-").map_or(stem, |(base, _)| base)

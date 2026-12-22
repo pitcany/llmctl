@@ -1,0 +1,24 @@
+ llmctl │ 1  2 Overview  3  4 !1  5  6  7  8 │ WRITABLE  ? help
+┌ Overview · models serving now ───────────────────────────────────────────────┐
+│ Needs attention                                                              │
+│   ✗ workstation · Run vllm-engine needs attention · 30 s ago · press 4       │
+│   ✗ workstation · service embedder runs, not ready · press 3 for logs        │
+│   ◐ mbp2 does not answer · live state unknown · no answer within 10 s: aslee…│
+│                                                                              │
+│    MODEL        STATE             ENGINE              SERVICE       ROUTES   │
+│ ● workstation  3 of 5 services running                                       │
+│▶   qwen3.8-27b  ● Verified ready  Unspecified engine  vllm-engine   —        │
+│    router       ● Verified ready  Unspecified engine  llama-router  —        │
+│    embedder · not ready · served model unverified                            │
+│                                                                              │
+│ ● m5  1 of 1 services running                                                │
+│    llama-swap · checking loaded models…                                      │
+│                                                                              │
+│ ◐ mbp2  does not answer                                                      │
+│    Device offline · current models unknown                                   │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+Enter Inspect · s Stop… · T Restart… · l Logs · / Find a model · d Services · r
+Refresh

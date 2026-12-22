@@ -15,6 +15,12 @@ pub const ACCENT: Style = Style::new().fg(Color::Cyan);
 pub const KEY: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
 pub const HEAD: Style = Style::new().fg(Color::DarkGray).add_modifier(Modifier::BOLD);
 pub const SEL: Style = Style::new().add_modifier(Modifier::REVERSED);
+
+/// A hand-drawn selected row: one reverse-video bar. A colored cell under reverse video
+/// becomes a dark block with dark text, so the row gives up its colors; the glyphs stay.
+pub fn selected(line: Line<'static>) -> Line<'static> {
+    Line::styled(line.spans.iter().map(|s| s.content.as_ref()).collect::<String>(), SEL.add_modifier(Modifier::BOLD))
+}
 /// Before the selected row of every list; two cells, as [`UNMARKED`].
 pub const MARK: &str = "▶ ";
 pub const UNMARKED: &str = "  ";
@@ -61,8 +67,9 @@ pub fn tone(state: &str) -> Tone {
     match state.to_ascii_lowercase().replace(['_', ' '], "").as_str() {
         "serving" | "loaded" | "verifiedready" | "ready" | "running" | "succeeded" | "healthy" => Tone::Up,
         "available" | "stopped" | "notloaded" | "cancelled" => Tone::Idle,
-        "needssetup" | "failed" | "needsattention" | "interrupted" | "notready" | "drift" => Tone::Down,
-        "cloud" | "gatewayonly" | "catalogonly" | "disabled" => Tone::Info,
+        "failed" | "needsattention" | "interrupted" | "notready" | "drift" => Tone::Down,
+        // Nothing is wrong and nothing can start here: weights without a service, a preset without one.
+        "needssetup" | "unlinked" | "noprofile" | "-" | "cloud" | "gatewayonly" | "catalogonly" | "disabled" => Tone::Info,
         _ => Tone::Unsure,
     }
 }
