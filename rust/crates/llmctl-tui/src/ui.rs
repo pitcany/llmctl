@@ -333,7 +333,7 @@ fn attention_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         for w in host.shown().into_iter().flat_map(|s| &s.workloads) {
             let ready = w.readiness.to_ascii_lowercase().replace('_', "");
             if !w.observation_unknown && w.process.eq_ignore_ascii_case("running") && matches!(ready.as_str(), "notready" | "failed") {
-                found.push(format!("{} · service {} runs, not ready · press 3 for logs", host.name, w.name));
+                found.push(format!("{} · service {} runs, not ready · press 5 for logs", host.name, w.name));
             }
         }
     }
@@ -355,7 +355,7 @@ fn attention_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let more = found.len().saturating_sub(4);
     lines.extend(found.into_iter().take(4).map(|t| Line::from(vec![Span::styled("   ✗ ", BAD), Span::raw(theme::clip(&t, width.saturating_sub(5)))])));
     if more > 0 {
-        lines.push(Line::styled(format!("     and {more} more on 4 Operations"), DIM));
+        lines.push(Line::styled(format!("     and {more} more operations or services"), DIM));
     }
     lines.extend(stale.iter().chain(&unread).map(|t| Line::from(vec![Span::styled("   ◐ ", STALE), Span::raw(theme::clip(t, width.saturating_sub(5)))])));
     lines
@@ -434,6 +434,13 @@ fn draw_serving(f: &mut Frame, app: &App, area: Rect) {
     if rows.is_empty() { lines.push(Line::styled(" Contacting fleet agents…", DIM)); }
     // What needs the owner comes first; it never takes more than half of a short screen.
     let top = (attention.len() as u16 + 1).min(inner.height / 2);
+    let mut attention = attention;
+    // A cut list says so: one visible line must not read as the only problem.
+    if usize::from(top) < attention.len() && top > 0 {
+        let hidden = attention.len() + 1 - usize::from(top);
+        attention.truncate(usize::from(top) - 1);
+        attention.push(Line::styled(format!("   … and {hidden} more · make the window taller"), BAD));
+    }
     let parts = Layout::vertical([Constraint::Length(top), Constraint::Length(1), Constraint::Min(0)]).split(inner);
     f.render_widget(Paragraph::new(attention), parts[0]);
     let heads: Vec<String> = heads.iter().map(|h| h.to_string()).collect();
@@ -554,6 +561,10 @@ fn draw_hosts(f: &mut Frame, app: &App, area: Rect) {
                 // A service row (llama.cpp router, unread llama-swap) sorts with chat.
                 _ => Some(0),
             };
+            // Pinned rows come first; without a title the next section title looks like a stray line.
+            if n == 0 && section.is_none() {
+                items.push(ListItem::new(Line::styled("  Favorites and recent starts", DIM)));
+            }
             if section != last_section {
                 if let Some(g) = section.filter(|g| n > 0 || *g != 0) {
                     let title = if g == 4 {

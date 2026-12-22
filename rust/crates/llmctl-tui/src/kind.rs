@@ -80,7 +80,7 @@ pub fn group(kind: ModelKind) -> u8 {
 
 pub fn group_title(group: u8) -> &'static str {
     match group {
-        0 => "Chat",
+        0 => "Chat models",
         1 => "Embeddings and rerankers",
         2 => "Speech, image and OCR",
         _ => "Other",

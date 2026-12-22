@@ -64,12 +64,12 @@ impl Tone {
 
 /// The tone of a model or service state word, as the screens and `llmctl models` print it.
 pub fn tone(state: &str) -> Tone {
-    match state.to_ascii_lowercase().replace(['_', ' '], "").as_str() {
+    match state.to_ascii_lowercase().replace(['_', ' ', '-'], "").as_str() {
         "serving" | "loaded" | "verifiedready" | "ready" | "running" | "succeeded" | "healthy" => Tone::Up,
         "available" | "stopped" | "notloaded" | "cancelled" => Tone::Idle,
         "failed" | "needsattention" | "interrupted" | "notready" | "drift" => Tone::Down,
         // Nothing is wrong and nothing can start here: weights without a service, a preset without one.
-        "needssetup" | "unlinked" | "noprofile" | "-" | "cloud" | "gatewayonly" | "catalogonly" | "disabled" => Tone::Info,
+        "needssetup" | "unlinked" | "noprofile" | "" | "cloud" | "gatewayonly" | "catalogonly" | "disabled" => Tone::Info,
         _ => Tone::Unsure,
     }
 }

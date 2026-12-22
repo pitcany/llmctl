@@ -735,3 +735,16 @@ fn every_screen_draws_at_tiny_sizes() {
         let _ = render(&help, w, h);
     }
 }
+
+#[test]
+fn a_short_overview_says_that_more_needs_attention() {
+    let screen = render(&overview_app(), 80, 9);
+    assert!(screen.contains("more · make the window taller"), "{screen}");
+}
+
+#[test]
+fn every_preset_state_has_a_deliberate_mark() {
+    use llmctl_tui::theme::{tone, Tone};
+    for s in ["no-profile", "unlinked", "-", "Needs setup"] { assert!(matches!(tone(s), Tone::Info), "{s}"); }
+    assert!(matches!(tone("drift"), Tone::Down) && matches!(tone("serving"), Tone::Up) && matches!(tone("ready"), Tone::Up));
+}

@@ -599,7 +599,7 @@ fn models_list_by_kind_under_favorites_and_recent_starts() {
         assert!(screen.contains(title), "missing {title}:\n{screen}");
     }
     // The first section has no title of its own.
-    let chat_title = |s: &str| s.lines().any(|l| l.trim_matches(|c| c == '│' || c == ' ') == "Chat");
+    let chat_title = |s: &str| s.lines().any(|l| l.trim_matches(|c| c == '│' || c == ' ') == "Chat models");
     assert!(!chat_title(&screen), "{screen}");
     assert!(screen.contains("Ollama · reranker · Available"), "{screen}");
 
@@ -608,6 +608,8 @@ fn models_list_by_kind_under_favorites_and_recent_starts() {
     // Below a favorite, the chat section gets its title.
     let screen = render(&app, 100, 40);
     assert!(chat_title(&screen), "{screen}");
+    // The pinned rows above it have a title too, so "Chat models" does not read as a stray line.
+    assert!(screen.find("Favorites and recent starts") < screen.find("Chat models"), "{screen}");
 }
 
 #[test]

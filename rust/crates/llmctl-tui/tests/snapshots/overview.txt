@@ -2,7 +2,7 @@
 ┌ Overview · models serving now ───────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ Needs attention                                                                                                                  │
 │   ✗ workstation · Run vllm-engine needs attention · 30 s ago · press 4                                                           │
-│   ✗ workstation · service embedder runs, not ready · press 3 for logs                                                            │
+│   ✗ workstation · service embedder runs, not ready · press 5 for logs                                                            │
 │   ◐ mbp2 does not answer · live state unknown · no answer within 10 s: asleep or unreachable (LLMCTL_NEXT_STATUS_TIMEOUT_S sets …│
 │                                                                                                                                  │
 │    MODEL        STATE             ENGINE              SERVICE       GATEWAY ROUTES                                               │
