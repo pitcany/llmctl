@@ -240,8 +240,15 @@ fn short_name(path: &str) -> &str {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
 }
 
+/// A weights file as the owner names the model: no `.gguf`, no `-00001-of-NNNNN` of a split set.
+fn weights_name(path: &str) -> &str {
+    let name = short_name(path);
+    let stem = name.strip_suffix(".gguf").unwrap_or(name);
+    stem.rsplit_once("-00001-of-").map_or(stem, |(base, _)| base)
+}
+
 fn strata_variant_tag(weights: &str, pack: Option<&str>) -> String {
-    let base = short_name(weights);
+    let base = weights_name(weights);
     match pack {
         Some(p) if !p.is_empty() => format!("{base} · pack {}", short_name(p)),
         _ => base.to_string(),
@@ -746,7 +753,7 @@ impl App {
                     let id = v
                         .served_name
                         .clone()
-                        .unwrap_or_else(|| short_name(&v.weights).to_string());
+                        .unwrap_or_else(|| weights_name(&v.weights).to_string());
                     listed_ids.insert(id.clone());
                     let serving_owner = (!host_stale).then(|| {
                         v.workloads.iter().find_map(|wn| {
@@ -1794,5 +1801,22 @@ impl App {
             on_yes: Request::EngineWrite { attempt, host, write },
         });
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    #[test]
+    fn a_split_set_is_named_without_its_shard_suffix() {
+        let w = "/m/Q/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf";
+        assert_eq!(weights_name(w), "Qwen3.8-Flash-Next-UD-Q4_K_XL");
+        assert_eq!(
+            strata_variant_tag(w, Some("/d/packs/unsloth-ud-q4_k_xl")),
+            "Qwen3.8-Flash-Next-UD-Q4_K_XL · pack unsloth-ud-q4_k_xl"
+        );
+        assert_eq!(weights_name("/m/flash.gguf"), "flash");
+        assert_eq!(weights_name("/m/fp4-checkpoint/"), "fp4-checkpoint");
     }
 }
