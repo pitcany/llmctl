@@ -255,6 +255,10 @@ pub(crate) async fn reference_texts(state: &AppState) -> Vec<(String, String)> {
     let lanes_dir = state.paths.data_dir.join("lanes");
     if let Ok(mut entries) = tokio::fs::read_dir(&lanes_dir).await {
         while let Ok(Some(e)) = entries.next_entry().await {
+            // Backups beside the store (`<workload>.json.pre-...`) name old weights.
+            if !e.file_name().to_string_lossy().ends_with(".json") {
+                continue;
+            }
             let Ok(bytes) = tokio::fs::read(e.path()).await else { continue };
             let Ok(store) = serde_json::from_slice::<crate::lanes::LaneStore>(&bytes) else { continue };
             for lane in &store.records.lanes {

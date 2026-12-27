@@ -3543,7 +3543,7 @@ fn recipes_are_set_and_cleared_and_a_record_is_forgotten_by_verbs() {
 fn stores_are_declared_and_weights_removed_only_when_nothing_names_them() {
     let dir = tempfile::tempdir().expect("tempdir");
     let hub = dir.path().join("hub");
-    for repo in ["models--org--tiny", "models--org--used"] {
+    for repo in ["models--org--tiny", "models--org--used", "models--org--laned"] {
         let blobs = hub.join(repo).join("blobs");
         std::fs::create_dir_all(&blobs).unwrap();
         std::fs::write(blobs.join("weights.bin"), vec![7u8; 4096]).unwrap();
@@ -3563,6 +3563,19 @@ fn stores_are_declared_and_weights_removed_only_when_nothing_names_them() {
         "revision": 1
     }});
     std::fs::write(dir.path().join("inventory.json"), inv.to_string()).unwrap();
+    // The live lane records name org/laned; an old backup beside them names org/tiny.
+    let lanes = dir.path().join("lanes");
+    std::fs::create_dir_all(&lanes).unwrap();
+    for (file, model) in [("swap.json", "org/laned"), ("swap.json.pre-reimport-20261216", "org/tiny")] {
+        let store = serde_json::json!({
+            "workload": "swap", "config_path": "/x/config.yaml", "file_digest": "sha256:0",
+            "revision": 1, "updated_at": "2026-12-16T00:00:00Z",
+            "records": {"top_order": ["models"], "globals": [], "lanes": [
+                {"id": "lane-a", "engine_kind": "mtplx", "fields": [["cmd", format!("srv --model {model}")]]}
+            ]}
+        });
+        std::fs::write(lanes.join(file), store.to_string()).unwrap();
+    }
     let child = start_daemon_in(dir.path(), &[]);
     let socket = dir.path().join("control.sock");
     let run = |args: &[&str]| {
@@ -3600,7 +3613,12 @@ fn stores_are_declared_and_weights_removed_only_when_nothing_names_them() {
     assert_eq!(code, Some(4), "{text}");
     assert!(hub.join("models--org--used").exists());
 
-    // Not in use: a preview with a token, and nothing is gone yet.
+    let (code, text) = run(&["model", "rm", "hf:org/laned", "--store", "hub"]);
+    assert_eq!(code, Some(4), "{text}");
+    assert!(text.contains("lane lane-a of swap runs it"), "{text}");
+
+    // Not in use (only a backup of the lane records names it): a preview
+    // with a token, and nothing is gone yet.
     let (code, text) = run(&["model", "rm", "hf:org/tiny", "--store", "hub"]);
     assert_eq!(code, Some(0), "{text}");
     assert!(text.contains("nothing references it") && text.contains("--confirm "), "{text}");
