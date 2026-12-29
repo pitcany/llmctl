@@ -205,6 +205,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = DevPaths::new(tmp.path(), None);
         drop(UnixListener::bind(&paths.socket).unwrap());
+        // A child that another test forks can hold a copy of the listener until its
+        // exec. The socket is stale only when the last copy is closed.
+        while UnixStream::connect(&paths.socket).await.is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
         let owner = ControlSocket::claim(&paths).await.unwrap();
         fs::remove_file(&paths.socket).unwrap();
         fs::write(&paths.socket, b"keep").unwrap();
