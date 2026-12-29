@@ -43,7 +43,7 @@ pub struct BridgeProcess {
 
 impl BridgeProcess {
     /// `ssh <alias> <remote> llmctl-next bridge` with piped stdio; ssh's
-    /// own diagnostics stay on our stderr, never in the protocol stream.
+    /// own diagnostics go to our stderr, never in the protocol stream.
     pub fn spawn_ssh(alias: &str) -> std::io::Result<Self> {
         let remote = format!("{} bridge", remote_bin());
         Self::spawn_ssh_cmd(alias, &remote)
@@ -51,14 +51,26 @@ impl BridgeProcess {
 
     /// Same, with an explicit remote command line (drills).
     pub fn spawn_ssh_cmd(alias: &str, remote: &str) -> std::io::Result<Self> {
-        let mut child = Command::new("ssh")
-            .arg(alias)
-            .arg(remote)
+        let mut cmd = Command::new("ssh");
+        cmd.arg(alias).arg(remote);
+        Self::start(cmd)
+    }
+
+    /// The child never gets our own stderr: ssh sets O_NONBLOCK on it, and that
+    /// flag belongs to the open file, not to one process. With `2>&1` our stdout is
+    /// the same file, so a full pipe made `println!` panic. We relay its lines.
+    fn start(mut cmd: Command) -> std::io::Result<Self> {
+        let quiet = QUIET.load(std::sync::atomic::Ordering::Relaxed);
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if QUIET.load(std::sync::atomic::Ordering::Relaxed) { Stdio::null() } else { Stdio::inherit() })
+            .stderr(if quiet { Stdio::null() } else { Stdio::piped() })
             .kill_on_drop(true)
             .spawn()?;
+        if let Some(stderr) = child.stderr.take() {
+            let mut from = std::fs::File::from(stderr.into_owned_fd()?);
+            std::thread::spawn(move || std::io::copy(&mut from, &mut std::io::stderr()));
+        }
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         Ok(Self {
@@ -148,6 +160,21 @@ impl Service<Uri> for BridgeConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ssh makes its stderr non-blocking; that must not reach our own stderr.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_child_does_not_share_our_stderr() {
+        use tokio::io::AsyncReadExt;
+        let mut cmd = Command::new("readlink");
+        cmd.arg("/proc/self/fd/2");
+        let mut child = BridgeProcess::start(cmd).unwrap();
+        let mut theirs = String::new();
+        child.read_to_string(&mut theirs).await.unwrap();
+        let ours = std::fs::read_link("/proc/self/fd/2").unwrap();
+        assert!(theirs.starts_with("pipe:"), "{theirs}");
+        assert_ne!(theirs.trim(), ours.to_string_lossy());
+    }
 
     #[tokio::test]
     async fn bridge_relay_through_cat() {
